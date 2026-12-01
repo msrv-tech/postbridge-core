@@ -1276,6 +1276,7 @@ def service_publication_analytics(
     platform: str | None = Query(None, max_length=32),
     channel_id: str | None = Query(None, max_length=36),
     content_id: str | None = Query(None, max_length=36),
+    title_query: str | None = Query(None, max_length=160),
     content_format: Literal["post", "video"] | None = None,
     metric: str | None = Query(None, max_length=32),
     tenant_id: str = Depends(require_service_tenant),
@@ -1284,7 +1285,8 @@ def service_publication_analytics(
     from postbridge.services.publication_analytics import report
 
     return report(session, tenant_id, days=days, limit=limit, offset=offset, platform=platform,
-                  channel_id=channel_id, content_id=content_id, content_format=content_format, metric=metric)
+                  channel_id=channel_id, content_id=content_id, title_query=title_query,
+                  content_format=content_format, metric=metric)
 
 
 @router.post("/internal/service/content-items/postbridge", include_in_schema=False)

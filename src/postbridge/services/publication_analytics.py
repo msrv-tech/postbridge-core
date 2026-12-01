@@ -11,7 +11,7 @@ import httpx
 from sqlalchemy import BigInteger, and_, case, cast, func, or_, select
 from sqlalchemy.orm import Session
 
-from postbridge.domain.errors import ConfigurationError
+from postbridge.domain.errors import ConfigurationError, ValidationError
 from postbridge.integrations.analytics import AnalyticsUnavailable, Observation
 from postbridge.integrations.analytics_links import publication_link
 from postbridge.integrations.bluesky.analytics import read_many as bluesky
@@ -36,6 +36,7 @@ from postbridge.models.domain import (
     ChannelAudienceOrm, ChannelCredentialOrm, ChannelOrm, ContentItemOrm, PublicationAnalyticsOrm,
     PublicationPlanOrm, PublicationTargetOrm,
 )
+from postbridge.services.publication_target_executor import _resolve_target_channel_slug
 
 logger = logging.getLogger(__name__)
 READERS = {
@@ -154,7 +155,8 @@ def claim_due(session: Session, now: datetime, *, limit: int = 16) -> list[Claim
                  state, state.target_id == target.id).where(
         target.status == "published", target.external_post_id.is_not(None), target.external_post_id != "",
         ChannelOrm.status == "connected", target.platform.in_(platforms), published_at <= now - DUE_AGE,
-        or_(state.target_id.is_(None), state.external_post_id != target.external_post_id, state.next_attempt_at <= now),
+        or_(state.target_id.is_(None), state.external_post_id != target.external_post_id, state.next_attempt_at <= now,
+            and_(target.platform == "vk", state.status == "pending", state.next_attempt_at.is_(None))),
     )
     claims = []
     # Separate the paid pool so exhausting its cap cannot starve other platforms.
@@ -192,7 +194,13 @@ def _connection(session, tenant_id, platform, channel_id):
     if platform not in PUBLIC and (credential is None or credential.status != "active"):
         raise AnalyticsUnavailable("permission_required")
     decoded = decode_publish_credentials_for_platform(platform, credential) if credential and credential.status == "active" else None
-    return channel.external_id or "", decoded
+    label = channel.external_id or ""
+    if platform == "vk":
+        try:
+            label = _resolve_target_channel_slug(channel)
+        except ValidationError:
+            label = ""
+    return label, decoded
 
 
 def save_sample(session, claim, observation, now, *, retry_after=None):
@@ -362,7 +370,7 @@ def _audience_report(session, tenant_id, now, days, platform, channel_id):
 
 
 def report(session, tenant_id, *, days, offset, limit, platform=None, channel_id=None, content_id=None,
-           content_format=None, metric=None, now=None):
+           title_query=None, content_format=None, metric=None, now=None):
     now = now or datetime.now(UTC)
     target, plan, item, state = PublicationTargetOrm, PublicationPlanOrm, ContentItemOrm, PublicationAnalyticsOrm
     when = func.coalesce(target.published_at, target.created_at)
@@ -375,6 +383,8 @@ def report(session, tenant_id, *, days, offset, limit, platform=None, channel_id
     for given, column in ((platform, target.platform), (channel_id, target.channel_id), (content_id, item.id)):
         if given:
             filters.append(column == given)
+    if title_query and title_query.strip():
+        filters.append(item.title.icontains(title_query.strip(), autoescape=True))
     if content_format:
         filters.append(is_video if content_format == "video" else ~is_video)
     query = select(target, item, ChannelOrm, state, is_video.label("is_video"), _has_access().label("has_access")).join(

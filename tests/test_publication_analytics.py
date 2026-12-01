@@ -1,5 +1,6 @@
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
@@ -11,6 +12,7 @@ from postbridge.integrations.analytics import AnalyticsUnavailable, Observation,
 from postbridge.integrations.bluesky.analytics import read_many as bluesky
 from postbridge.integrations.facebook.analytics import read_many as facebook
 from postbridge.integrations.mastodon.analytics import read_many as mastodon
+from postbridge.integrations.vk.analytics import read_many as vk
 from postbridge.models.domain import (
     ChannelCredentialOrm, ChannelOrm, ContentItemOrm, PublicationAnalyticsOrm, PublicationPlanOrm,
     PublicationTargetOrm, TenantOrm,
@@ -60,7 +62,67 @@ def test_receipts_are_collected_once_per_day_and_report_is_tenant_scoped(monkeyp
         assert result["channels"] == [{"id": "one-channel", "title": "one channel", "platform": "mastodon"}]
         assert item["url"] == "https://mastodon.social/@sample/1234"
         assert report(session, "one", days=30, offset=0, limit=10, content_id="two-post", now=NOW)["items"] == []
+        assert report(session, "one", days=30, offset=0, limit=10, title_query="ONE TIT", now=NOW)["items"]
+        assert report(session, "one", days=30, offset=0, limit=10, title_query="two title", now=NOW)["items"] == []
+        assert report(session, "one", days=30, offset=0, limit=10, title_query="%", now=NOW)["items"] == []
         assert session.get(PublicationAnalyticsOrm, "three-target") is None
+
+
+@pytest.mark.parametrize("configured_destination", ["vk/123", None])
+def test_vk_samples_use_the_publishing_destination_or_resolve_an_alias(monkeypatch, configured_destination):
+    sessions = seeded()
+    monkeypatch.setenv("POSTBRIDGE_PUBLICATION_ANALYTICS_ENABLED", "1")
+    monkeypatch.delenv("POSTBRIDGE_DISABLED_PLATFORMS", raising=False)
+    with sessions.begin() as session:
+        channel = session.get(ChannelOrm, "one-channel")
+        channel.platform, channel.external_id = "vk", "metro_news"
+        if configured_destination:
+            channel.config_json = '{"target_channel":"vk/123"}'
+            session.add(PublicationAnalyticsOrm(target_id="one-target", external_post_id="1234",
+                                                 status="pending", history=[]))
+        session.get(PublicationTargetOrm, "one-target").platform = "vk"
+        session.add(ChannelCredentialOrm(id="vk-cred", tenant_id="one", channel_id=channel.id,
+                                         auth_type="bearer", status="active"))
+    credentials = SimpleNamespace(access_token="group-token", user_access_token="user-token")
+    monkeypatch.setattr("postbridge.services.publication_analytics.decode_publish_credentials_for_platform",
+                        lambda _platform, _row: credentials)
+    calls = []
+
+    def transport(request):
+        params = parse_qs(request.content.decode())
+        assert params["access_token"] == ["user-token"]
+        calls.append(request.url.path)
+        if request.url.path.endswith("/groups.getById"):
+            assert params["group_ids"] == ["metro_news"]
+            return httpx.Response(200, json={"response": {"groups": [{"id": 123}]}})
+        assert params["posts"] == ["-123_1234"]
+        return httpx.Response(200, json={"response": {"items": [
+            {"owner_id": -123, "id": 1234, "views": {"count": 90}, "likes": {"count": 0}},
+            {"owner_id": -456, "id": 1234, "views": {"count": 99}},
+        ]}})
+
+    def read_vk(_client, creds, ids, channel):
+        with httpx.Client(transport=httpx.MockTransport(transport)) as client:
+            return vk(client, creds, ids, channel)
+
+    monkeypatch.setattr("postbridge.services.publication_analytics.READERS", {"vk": (read_vk, 25)})
+    assert collect_due(sessions, now=lambda: NOW) == 1
+    with sessions() as session:
+        [item] = report(session, "one", days=30, offset=0, limit=10, now=NOW)["items"]
+        assert item["latest"]["metrics"] == {"views": 90, "likes": 0}
+        assert item["url"] == "https://vk.com/wall-123_1234"
+    expected = ["/method/wall.getById"] if configured_destination else [
+        "/method/groups.getById", "/method/wall.getById",
+    ]
+    assert calls == expected
+
+
+def test_vk_invalid_read_token_is_reported_as_missing_permission():
+    credentials = SimpleNamespace(access_token="group-token", user_access_token="expired-token")
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, json={"error": {"error_code": 5}}))
+    with httpx.Client(transport=transport) as client, pytest.raises(AnalyticsUnavailable) as error:
+        vk(client, credentials, ["1234"], "-123")
+    assert error.value.reason == "permission_required"
 
 
 def test_replaced_receipt_cannot_keep_old_counts(monkeypatch):
