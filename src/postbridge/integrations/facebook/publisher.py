@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import time
 import httpx
 
 from postbridge.api.schemas import FacebookCredentials
 from postbridge.config import Settings, get_settings
 from postbridge.domain.errors import ConfigurationError, ExternalApiError
 from postbridge.domain.models import PostPayload
-from postbridge.integrations.media_download import media_urls
+from postbridge.integrations.media_download import article_media_error, article_media_type, media_urls
 
 FACEBOOK_GRAPH_BASE = "https://graph.facebook.com"
 FACEBOOK_TEXT_LIMIT = 63206
@@ -80,7 +81,12 @@ class FacebookPublisher:
         payload: PostPayload,
         token: str,
     ) -> httpx.Response:
-        urls = media_urls(payload, limit=FACEBOOK_MAX_ATTACHED_MEDIA)
+        article = payload.article_media is not None
+        urls = media_urls(payload, limit=FACEBOOK_MAX_ATTACHED_MEDIA + int(article))
+        if article and len(urls) > FACEBOOK_MAX_ATTACHED_MEDIA:
+            raise article_media_error("facebook", "UNSUPPORTED", "The article exceeds Facebook's attachment limit")
+        videos = {url for url in urls if (article_media_type(payload, url, source="facebook") == "video/mp4"
+                  if article else _is_video_url(url))}
         text = _trim_text(payload.text)
         if not urls:
             response = client.post(
@@ -91,7 +97,7 @@ class FacebookPublisher:
             return response
         if len(urls) == 1:
             media_url = urls[0]
-            if _is_video_url(media_url):
+            if media_url in videos:
                 response = client.post(
                     f"{FACEBOOK_GRAPH_BASE}/{version}/{page_id}/videos",
                     data={
@@ -100,6 +106,9 @@ class FacebookPublisher:
                         "access_token": token,
                     },
                 )
+                response.raise_for_status()
+                if article:
+                    self._wait_for_article_video(client, version, response, token, payload.on_provider_acceptance)
             else:
                 response = client.post(
                     f"{FACEBOOK_GRAPH_BASE}/{version}/{page_id}/photos",
@@ -114,11 +123,11 @@ class FacebookPublisher:
             return response
 
         attached_media: list[str] = []
+        if videos:
+            if article:
+                raise article_media_error("facebook", "UNSUPPORTED", "Send one MP4 per Facebook post")
+            raise ConfigurationError("Facebook multi-media publishing supports photos only; use one video per post.")
         for media_url in urls:
-            if _is_video_url(media_url):
-                raise ConfigurationError(
-                    "Facebook multi-media publishing supports photos only; use one video per post."
-                )
             photo = client.post(
                 f"{FACEBOOK_GRAPH_BASE}/{version}/{page_id}/photos",
                 data={
@@ -132,6 +141,8 @@ class FacebookPublisher:
             photo_id = photo_data.get("id") if isinstance(photo_data, dict) else None
             if photo_id is not None:
                 attached_media.append(f'{{"media_fbid":"{photo_id}"}}')
+            elif article:
+                raise article_media_error("facebook", "UPLOAD_ERROR", "Facebook did not acknowledge a photo attachment")
         response = client.post(
             f"{FACEBOOK_GRAPH_BASE}/{version}/{page_id}/feed",
             data={
@@ -142,6 +153,39 @@ class FacebookPublisher:
         )
         response.raise_for_status()
         return response
+
+    def _wait_for_article_video(self, client, version, response, token, on_acceptance):
+        body = response.json()
+        video_id = body.get("id") if isinstance(body, dict) else None
+        if not isinstance(video_id, (str, int)) or not str(video_id).isascii() or not str(video_id).isdigit():
+            raise ExternalApiError(
+                code="EXTERNAL_API_FACEBOOK_VIDEO_ACK_UNKNOWN", message="Facebook did not return a video identifier",
+                source="facebook", retryable=False, details={},
+            )
+        if on_acceptance is not None:
+            on_acceptance(str(video_id))
+        try:
+            for attempt in range(6):
+                current = client.get(f"{FACEBOOK_GRAPH_BASE}/{version}/{video_id}", params={"fields": "status"},
+                                     headers={"Authorization": f"Bearer {token}"}, timeout=5.0)
+                current.raise_for_status()
+                body = current.json()
+                state = body.get("status", {}) if isinstance(body, dict) else {}
+                if isinstance(state, dict) and state.get("video_status") == "ready":
+                    phase = state.get("publishing_phase") or {}
+                    if isinstance(phase, dict) and phase.get("status", "complete") in {"complete", "completed"}:
+                        return
+                if isinstance(state, dict) and state.get("video_status") == "error":
+                    break
+                if attempt < 5:
+                    time.sleep(2)
+        except (httpx.HTTPError, ValueError):
+            pass
+        raise ExternalApiError(
+            code="EXTERNAL_API_FACEBOOK_VIDEO_PROCESSING_UNCONFIRMED",
+            message="Facebook accepted this video but did not confirm it was ready. Check its status before resending.",
+            source="facebook", retryable=False, details={"external_post_id": str(video_id)},
+        )
 
     def _credentials_from_env(self) -> FacebookCredentials:
         return FacebookCredentials(

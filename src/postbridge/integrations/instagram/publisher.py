@@ -11,7 +11,7 @@ from postbridge.config import Settings, get_settings
 from postbridge.domain.errors import ConfigurationError, ExternalApiError
 from postbridge.domain.models import PostPayload
 from postbridge.integrations.instagram.rule_post_text import INSTAGRAM_CAPTION_LIMIT
-from postbridge.integrations.media_download import media_urls
+from postbridge.integrations.media_download import article_media_error, article_media_type, media_urls
 
 INSTAGRAM_GRAPH_BASE = "https://graph.facebook.com"
 INSTAGRAM_MAX_CAROUSEL_ITEMS = 10
@@ -122,9 +122,17 @@ class InstagramPublisher:
             raise ConfigurationError("Missing Instagram access token for publishing.")
         user_id = _instagram_user_id(target_channel, creds)
         version = creds.graph_api_version or self.settings.meta_graph_api_version
-        urls = media_urls(payload, limit=INSTAGRAM_MAX_CAROUSEL_ITEMS)
+        article = payload.article_media is not None
+        urls = media_urls(payload, limit=INSTAGRAM_MAX_CAROUSEL_ITEMS + int(article))
         if not urls:
             raise ConfigurationError("Instagram publishing requires an image or video media_url.")
+        if article and len(urls) > INSTAGRAM_MAX_CAROUSEL_ITEMS:
+            raise article_media_error("instagram", "UNSUPPORTED", "The article exceeds Instagram's carousel limit")
+        videos = {url for url in urls if (article_media_type(payload, url, source="instagram") == "video/mp4"
+                  if article else _is_video_url(url))}
+        if article and videos and len(urls) != 1:
+            raise article_media_error("instagram", "UNSUPPORTED", "Send one MP4 for an Instagram Reel")
+        dispatching = False
         try:
             with httpx.Client(timeout=httpx.Timeout(90.0, connect=15.0)) as client:
                 creation_id = self._create_container(
@@ -132,6 +140,7 @@ class InstagramPublisher:
                     version=version,
                     user_id=user_id,
                     urls=urls,
+                    videos=videos,
                     caption=_trim_caption(payload.text),
                     token=creds.access_token,
                     target_channel=target_channel,
@@ -143,14 +152,21 @@ class InstagramPublisher:
                     token=creds.access_token,
                     target_channel=target_channel,
                 )
+                dispatching = True
                 publish = client.post(
                     f"{INSTAGRAM_GRAPH_BASE}/{version}/{user_id}/media_publish",
                     data={"creation_id": creation_id, "access_token": creds.access_token},
                 )
                 publish.raise_for_status()
         except httpx.HTTPStatusError as exc:
+            if article and not dispatching:
+                status = exc.response.status_code
+                raise article_media_error("instagram", "PREPARE_ERROR", f"Instagram media preparation failed (HTTP {status})",
+                                          retryable=status == 429 or status >= 500) from exc
             raise _instagram_error(exc, target_channel) from exc
         except httpx.RequestError as exc:
+            if article and not dispatching:
+                raise article_media_error("instagram", "PREPARE_ERROR", "Could not prepare Instagram media", retryable=True) from exc
             raise ExternalApiError(
                 code="EXTERNAL_API_INSTAGRAM_REQUEST_ERROR",
                 message="Instagram Graph API transport error",
@@ -169,6 +185,7 @@ class InstagramPublisher:
         version: str,
         user_id: str,
         urls: list[str],
+        videos: set[str],
         caption: str,
         token: str,
         target_channel: str,
@@ -181,8 +198,8 @@ class InstagramPublisher:
                 data={
                     "caption": caption,
                     "access_token": token,
-                    **({"media_type": "REELS"} if _is_video_url(urls[0]) else {}),
-                    ("video_url" if _is_video_url(urls[0]) else "image_url"): urls[0],
+                    **({"media_type": "REELS"} if urls[0] in videos else {}),
+                    ("video_url" if urls[0] in videos else "image_url"): urls[0],
                 },
                 target_channel=target_channel,
             )
@@ -190,7 +207,7 @@ class InstagramPublisher:
 
         children: list[str] = []
         for url in urls:
-            if _is_video_url(url):
+            if url in videos:
                 raise ConfigurationError(
                     "Instagram carousel publishing supports image URLs in Core today."
                 )
@@ -248,7 +265,7 @@ class InstagramPublisher:
                 message="Instagram media container response did not include id.",
                 source="instagram",
                 retryable=False,
-                details={"target_channel": target_channel},
+                details={"target_channel": target_channel, "publication_outcome": "not_sent"},
             )
         return str(creation_id)
 
@@ -269,15 +286,21 @@ class InstagramPublisher:
             response.raise_for_status()
             data = response.json()
             status = str(data.get("status_code") or "").upper() if isinstance(data, dict) else ""
-            if status in {"FINISHED", "PUBLISHED"}:
+            if status == "FINISHED":
                 return
-            if status == "ERROR":
+            if status == "PUBLISHED":
+                raise ExternalApiError(
+                    code="EXTERNAL_API_INSTAGRAM_DELIVERY_UNKNOWN",
+                    message="Instagram already marks this container as published; reconcile before sending again.",
+                    source="instagram", retryable=False, details={"target_channel": target_channel},
+                )
+            if status in {"ERROR", "EXPIRED"}:
                 raise ExternalApiError(
                     code="EXTERNAL_API_INSTAGRAM_CONTAINER_ERROR",
                     message="Instagram media container processing failed.",
                     source="instagram",
                     retryable=False,
-                    details={"target_channel": target_channel, "creation_id": creation_id},
+                    details={"target_channel": target_channel, "creation_id": creation_id, "publication_outcome": "not_sent"},
                 )
             if attempt + 1 < INSTAGRAM_CONTAINER_POLL_ATTEMPTS:
                 time.sleep(INSTAGRAM_CONTAINER_POLL_DELAY_SECONDS)
@@ -286,7 +309,7 @@ class InstagramPublisher:
             message="Instagram media container was not ready before the publish timeout.",
             source="instagram",
             retryable=True,
-            details={"target_channel": target_channel, "creation_id": creation_id},
+            details={"target_channel": target_channel, "creation_id": creation_id, "publication_outcome": "not_sent"},
         )
 
     def _credentials_from_env(self) -> InstagramCredentials:

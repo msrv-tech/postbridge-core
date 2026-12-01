@@ -88,7 +88,12 @@ def serve_media(path: str, download: bool = False) -> Response:
             raise HTTPException(status_code=502, detail="error.http.media_unavailable") from exc
         headers = {"Cache-Control": "public, max-age=31536000, immutable"}
         if download:
-            headers["Content-Disposition"] = 'attachment; filename="postbridge-video.mp4"' if content_type == "video/mp4" else 'attachment; filename="postbridge-media"'
+            filename = {
+                "video/mp4": "postbridge-video.mp4",
+                "image/jpeg": "postbridge-image.jpg",
+                "image/jpg": "postbridge-image.jpg",
+            }.get(content_type, "postbridge-media")
+            headers["Content-Disposition"] = f'attachment; filename="{filename}"'
         return Response(
             content=content,
             media_type=content_type,

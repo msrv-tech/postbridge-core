@@ -1783,6 +1783,8 @@ def _selfhost_immediate_live_sync_jobs(
     row: ContentItemOrm,
     source_channel_id: str | None,
 ) -> list[dict[str, Any]]:
+    from postbridge.services.live_sync_publish_service import article_bridge_supported
+
     src_uuid = source_channel_id or _infer_postbridge_live_sync_source_channel_id(
         session,
         tenant_id=row.tenant_id,
@@ -1822,6 +1824,8 @@ def _selfhost_immediate_live_sync_jobs(
     for bridge in bridges:
         target = session.get(ChannelOrm, bridge.target_channel_id)
         if target is None or target.tenant_id != row.tenant_id or not _channel_can_write(target):
+            continue
+        if not article_bridge_supported(target.platform, bridge.settings_json):
             continue
         adaptation = adapt_post_for_bridge(
             session,

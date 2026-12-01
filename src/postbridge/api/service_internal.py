@@ -7,7 +7,7 @@ import os
 from typing import Any, Literal
 import secrets
 from datetime import UTC, datetime
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
@@ -35,6 +35,7 @@ from postbridge.models.domain import (
     ChannelCredentialOrm,
     ChannelOrm,
     ContentItemOrm,
+    MediaAssetOrm,
     MediaGenerationJobOrm,
     PublicationTargetOrm,
     RssFeedOrm,
@@ -1448,6 +1449,36 @@ def delete_postbridge_content(
     delete_postbridge_content_item(session, row=row)
     session.commit()
     return Response(status_code=204)
+
+
+class ServiceMediaMetadataBody(BaseModel):
+    asset_ids: list[UUID] = Field(max_length=125)
+
+
+class ServiceMediaMetadataItem(BaseModel):
+    id: str
+    content_type: str
+    byte_size: int
+
+
+class ServiceMediaMetadataResponse(BaseModel):
+    items: list[ServiceMediaMetadataItem]
+
+
+@router.post("/internal/service/media/metadata", include_in_schema=False)
+def service_media_metadata(
+    body: ServiceMediaMetadataBody,
+    tenant_id: str = Depends(require_service_tenant),
+    session: Session = Depends(get_db_session),
+) -> ServiceMediaMetadataResponse:
+    if not get_settings().core_service_token:
+        raise ValidationError(code="AUTH_UNAUTHORIZED", message="Core service authentication is not configured")
+    asset_ids = list(dict.fromkeys(str(asset_id) for asset_id in body.asset_ids))
+    rows = session.execute(select(MediaAssetOrm.id, MediaAssetOrm.content_type, MediaAssetOrm.byte_size).where(
+        MediaAssetOrm.tenant_id == tenant_id, MediaAssetOrm.id.in_(asset_ids)))
+    items = {row.id: ServiceMediaMetadataItem(id=row.id, content_type=row.content_type, byte_size=row.byte_size)
+             for row in rows}
+    return ServiceMediaMetadataResponse(items=[items[asset_id] for asset_id in asset_ids if asset_id in items])
 
 
 @router.post("/internal/service/media/upload", include_in_schema=False)

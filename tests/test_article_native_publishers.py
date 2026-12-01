@@ -1,0 +1,273 @@
+"""Native article delivery tests with no real provider or media network calls."""
+
+from urllib.parse import parse_qs
+
+import httpx
+import pytest
+import requests
+
+from postbridge.api.schemas import (
+    BlueskyCredentials, FacebookCredentials, InstagramCredentials, MastodonCredentials, MaxCredentials,
+    TelegramCredentials, VKCredentials, XCredentials,
+)
+from postbridge.domain.errors import ExternalApiError
+from postbridge.domain.models import ManagedPostMedia, PostPayload
+from postbridge.integrations.bluesky.publisher import BlueskyPublisher
+from postbridge.integrations.facebook.publisher import FacebookPublisher
+from postbridge.integrations.instagram.publisher import InstagramPublisher
+from postbridge.integrations.mastodon.publisher import MastodonPublisher
+from postbridge.integrations.max.publisher import MaxPublisher
+from postbridge.integrations.telegram.publisher import TelegramPublisher
+from postbridge.integrations.vk.publisher import VKPublisher
+from postbridge.integrations.x.publisher import XPublisher
+
+MEDIA_URL = "https://postbridge.example.test/core/media/ee90a563-d6b0-4fe5-9f04-96a619bd98bd"
+JPEG = b"\xff\xd8\xffimage"
+MP4 = b"\x00\x00\x00\x10ftypmp42\x00\x00\x00\x00"
+HTTPX_CLIENT = httpx.Client
+
+
+@pytest.fixture
+def payload(monkeypatch):
+    objects = {"cover": JPEG, "video": MP4}
+    reads = []
+
+    def read(key, *, max_bytes):
+        reads.append((key, max_bytes))
+        return objects[key]
+
+    monkeypatch.setattr("postbridge.integrations.media_download.read_media_object", read)
+
+    def make(kind):
+        mime = "image/jpeg" if kind == "cover" else "video/mp4"
+        return PostPayload("article", "Caption", media_url=MEDIA_URL,
+                           article_media={MEDIA_URL: ManagedPostMedia(kind, mime, len(objects[kind]))})
+
+    return make, reads
+
+
+def mock_httpx(monkeypatch, provider, handler):
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(f"postbridge.integrations.{provider}.publisher.httpx.Client",
+                        lambda **kw: HTTPX_CLIENT(transport=transport, **kw))
+    monkeypatch.setattr("time.sleep", lambda _: None)
+
+
+def test_instagram_native_video_waits_for_reel_container(monkeypatch, payload):
+    make, reads = payload
+    calls = []
+
+    def handle(request):
+        calls.append((request.method, request.url.path))
+        if request.url.path.endswith("/media"):
+            form = parse_qs(request.content.decode())
+            assert form["media_type"] == ["REELS"]
+            assert form["video_url"] == [MEDIA_URL]
+            assert "image_url" not in form
+            return httpx.Response(200, json={"id": "creation"})
+        if request.url.path.endswith("/creation"):
+            return httpx.Response(200, json={"status_code": "IN_PROGRESS" if len(calls) == 2 else "FINISHED"})
+        assert request.url.path.endswith("/media_publish")
+        assert len(calls) == 4
+        return httpx.Response(200, json={"id": "published"})
+
+    mock_httpx(monkeypatch, "instagram", handle)
+    creds = InstagramCredentials(access_token="test-token", instagram_user_id="123", graph_api_version="v25.0")
+    assert InstagramPublisher().publish_post("123", make("video"), creds) == "published"
+    assert reads == []
+    assert [method for method, _ in calls] == ["POST", "GET", "GET", "POST"]
+
+
+@pytest.mark.parametrize("kind", ["cover", "video"])
+def test_facebook_article_chooses_native_api_and_waits_for_playable_video(monkeypatch, payload, kind):
+    make, _ = payload
+    calls, accepted = [], []
+
+    def handle(request):
+        calls.append(request)
+        if request.method == "POST":
+            form = parse_qs(request.content.decode())
+            if kind == "cover":
+                assert request.url.path.endswith("/photos") and form["url"] == [MEDIA_URL]
+                return httpx.Response(200, json={"id": "456"})
+            assert request.url.path.endswith("/videos") and form["file_url"] == [MEDIA_URL]
+            return httpx.Response(200, json={"id": "123"})
+        assert accepted == ["123"] and request.url.path.endswith("/123")
+        return httpx.Response(200, json={"status": {"video_status": "processing" if len(calls) == 2 else "ready"}})
+
+    mock_httpx(monkeypatch, "facebook", handle)
+    post = make(kind)
+    post.on_provider_acceptance = accepted.append
+    assert FacebookPublisher().publish_post("123", post, FacebookCredentials(page_access_token="test-token")) == (
+        "456" if kind == "cover" else "123"
+    )
+    assert [request.method for request in calls] == (["POST"] if kind == "cover" else ["POST", "GET", "GET"])
+
+
+@pytest.mark.parametrize("status", [202, 403])
+def test_mastodon_waits_or_reports_missing_media_scope(monkeypatch, payload, status):
+    make, reads = payload
+    calls = []
+
+    def handle(request):
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/api/v2/media":
+            assert b'filename="postbridge-media.mp4"' in request.content
+            assert b"video/mp4" in request.content
+            return httpx.Response(status, json={"id": "12"} if status == 202 else {"error": "scope"})
+        if request.url.path == "/api/v1/media/12":
+            return httpx.Response(206 if len(calls) == 2 else 200, json={"id": "12"})
+        assert request.url.path == "/api/v1/statuses"
+        assert b"media_ids%5B%5D=12" in request.content
+        return httpx.Response(200, json={"id": "345"})
+
+    mock_httpx(monkeypatch, "mastodon", handle)
+    creds = MastodonCredentials(access_token="test-token", instance_url="https://mastodon.example.test")
+    publisher = MastodonPublisher()
+    if status == 403:
+        with pytest.raises(ExternalApiError) as error:
+            publisher.publish_post("mastodon", make("video"), creds)
+        assert error.value.code == "EXTERNAL_API_MASTODON_MEDIA_PERMISSION_REQUIRED"
+        assert error.value.details["publication_outcome"] == "not_sent"
+        assert calls == [("POST", "/api/v2/media")]
+    else:
+        assert publisher.publish_post("mastodon", make("video"), creds) == "345"
+        assert calls == [("POST", "/api/v2/media"), ("GET", "/api/v1/media/12"),
+                         ("GET", "/api/v1/media/12"), ("POST", "/api/v1/statuses")]
+    assert reads == [("video", len(MP4))]
+
+
+@pytest.mark.parametrize("kind", ["cover", "video"])
+def test_max_native_attachment_and_bounded_not_ready_retry(monkeypatch, payload, kind):
+    make, reads = payload
+    calls = []
+
+    class Reply:
+        def __init__(self, status, body=None, text=""):
+            self.status_code, self.body, self.text = status, body, text
+
+        def json(self):
+            return self.body
+
+        def raise_for_status(self):
+            assert 200 <= self.status_code < 300
+
+    def send(url, **kw):
+        calls.append(url)
+        assert kw["allow_redirects"] is False
+        if url.endswith("/uploads"):
+            assert kw["params"] == {"type": "video"}
+            return Reply(200, {"url": "https://omub.okcdn.ru/upload.do?sig=fixture", "token": "video-token"})
+        if "/upload.do" in url:
+            assert kw["files"] == {"data": ("postbridge-media.mp4", MP4, "video/mp4")}
+            return Reply(200, text="<retval>1</retval>")
+        assert url.endswith("/messages")
+        if kind == "cover":
+            assert kw["json"]["attachments"] == [{"type": "image", "payload": {"url": MEDIA_URL}}]
+        else:
+            assert kw["json"]["attachments"] == [{"type": "video", "payload": {"token": "video-token"}}]
+            if calls.count(url) == 1:
+                return Reply(400, {"code": "attachment.not.ready"})
+        return Reply(200, {"message": {"body": {"mid": "mx-123"}}})
+
+    monkeypatch.setattr("postbridge.integrations.max.publisher.requests.post", send)
+    monkeypatch.setattr("postbridge.integrations.max.publisher.time.sleep", lambda _: None)
+    creds = MaxCredentials(base_url="https://platform-api2.max.ru", token="test-token")
+    assert MaxPublisher().publish_post("-1234", make(kind), creds) == "mx-123"
+    assert sum(url.endswith("/messages") for url in calls) == (1 if kind == "cover" else 2)
+    assert reads == ([] if kind == "cover" else [("video", len(MP4))])
+
+
+def test_max_does_not_retry_lost_final_ack(monkeypatch, payload):
+    make, _ = payload
+    calls = []
+
+    def send(url, **kw):
+        calls.append(url)
+        raise requests.ReadTimeout("Stub lost final ACK")
+
+    monkeypatch.setattr("postbridge.integrations.max.publisher.requests.post", send)
+    with pytest.raises(ExternalApiError) as error:
+        MaxPublisher().publish_post("-1234", make("cover"), MaxCredentials(base_url="https://max.test", token="test"))
+    assert "publication_outcome" not in error.value.details
+    assert calls == ["https://max.test/messages"]
+
+
+@pytest.mark.parametrize("kind", ["cover", "video"])
+def test_bluesky_embeds_only_ready_native_blob(monkeypatch, payload, kind):
+    make, reads = payload
+    calls = []
+    did = "did:plc:fixture"
+    blob = {"$type": "blob", "mimeType": "video/mp4" if kind == "video" else "image/jpeg",
+            "ref": {"$link": "blob-cid"}, "size": len(MP4 if kind == "video" else JPEG)}
+
+    def handle(request):
+        endpoint = request.url.path.split("/")[-1]
+        calls.append(endpoint)
+        if endpoint == "com.atproto.server.createSession":
+            return httpx.Response(200, json={"did": did, "accessJwt": "session", "didDoc": {
+                "id": did, "service": [{"id": "#atproto_pds", "type": "AtprotoPersonalDataServer",
+                                        "serviceEndpoint": "https://pds.example.test"}],
+            }})
+        if endpoint == "com.atproto.server.getServiceAuth":
+            lxm = request.url.params["lxm"]
+            assert request.headers["authorization"] == "Bearer session"
+            assert request.url.params["aud"] == (
+                "did:web:pds.example.test" if lxm == "com.atproto.repo.uploadBlob" else "did:web:video.bsky.app"
+            )
+            return httpx.Response(200, json={"token": lxm})
+        if endpoint == "app.bsky.video.uploadVideo":
+            assert request.url.host == "video.bsky.app"
+            assert request.headers["authorization"] == "Bearer com.atproto.repo.uploadBlob"
+            assert request.content == MP4 and request.headers["content-type"] == "video/mp4"
+            return httpx.Response(200, json={"jobStatus": {"did": did, "jobId": "job", "state": "JOB_STATE_ENCODING"}})
+        if endpoint == "app.bsky.video.getJobStatus":
+            assert request.url.params["jobId"] == "job"
+            assert request.headers["authorization"] == "Bearer app.bsky.video.getJobStatus"
+            return httpx.Response(200, json={"jobStatus": {
+                "did": did, "jobId": "job", "state": "JOB_STATE_COMPLETED", "blob": blob,
+            }})
+        if endpoint == "com.atproto.repo.uploadBlob":
+            assert request.content == JPEG and request.headers["content-type"] == "image/jpeg"
+            return httpx.Response(200, json={"blob": blob})
+        assert endpoint == "com.atproto.repo.createRecord"
+        import json
+        embed = json.loads(request.content)["record"]["embed"]
+        assert embed == ({"$type": "app.bsky.embed.video", "video": blob} if kind == "video"
+                         else {"$type": "app.bsky.embed.images", "images": [{"alt": "", "image": blob}]})
+        return httpx.Response(200, json={"uri": f"at://{did}/app.bsky.feed.post/123"})
+
+    mock_httpx(monkeypatch, "bluesky", handle)
+    creds = BlueskyCredentials(identifier="stub.test", app_password="test-token", service_url="https://pds.example.test")
+    assert BlueskyPublisher().publish_post("stub.test", make(kind), creds) == f"at://{did}/app.bsky.feed.post/123"
+    assert calls.count("com.atproto.repo.createRecord") == 1
+    assert reads == [(kind, len(MP4 if kind == "video" else JPEG))]
+
+
+def test_no_native_media_url_fetch_or_fallback_for_unmanaged_attachment(monkeypatch):
+    def fail(*args, **kwargs):
+        pytest.fail("No network reads or sends for unverified article media")
+
+    monkeypatch.setattr(TelegramPublisher, "_request_bot_api", fail)
+    monkeypatch.setattr("postbridge.integrations.media_download.read_media_object", fail)
+    post = PostPayload("article", "Caption", media_url="http://169.254.169.254/cover.jpg", article_media={})
+    with pytest.raises(ExternalApiError) as error:
+        TelegramPublisher().publish_post("@stub", post, TelegramCredentials(bot_token="test"))
+    assert error.value.details["publication_outcome"] == "not_sent"
+
+
+def test_vk_without_user_upload_token_and_x_media_scope_do_not_send_text(monkeypatch, payload):
+    make, _ = payload
+
+    def handle(request):
+        assert request.url.path == "/2/media/upload"
+        return httpx.Response(401, json={"title": "Unauthorized"})
+
+    mock_httpx(monkeypatch, "x", handle)
+    with pytest.raises(ExternalApiError) as x_error:
+        XPublisher().publish_post("stub", make("cover"), XCredentials(access_token="test-token"))
+    with pytest.raises(ExternalApiError) as vk_error:
+        VKPublisher().publish_post("1234", make("cover"), VKCredentials(access_token="group-token"))
+    assert x_error.value.code == "EXTERNAL_API_X_MEDIA_PERMISSION_REQUIRED"
+    assert vk_error.value.code == "EXTERNAL_API_VK_MEDIA_PERMISSION_REQUIRED"
+    assert all(error.value.details["publication_outcome"] == "not_sent" for error in (x_error, vk_error))

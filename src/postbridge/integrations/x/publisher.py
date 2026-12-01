@@ -8,7 +8,7 @@ from postbridge.api.schemas import XCredentials
 from postbridge.config import Settings, get_settings
 from postbridge.domain.errors import ConfigurationError, ExternalApiError
 from postbridge.domain.models import PostPayload
-from postbridge.integrations.media_download import download_media, media_urls
+from postbridge.integrations.media_download import article_media_error, article_media_type, download_media, media_urls, read_article_media
 from postbridge.integrations.x.rule_post_text import X_TEXT_LIMIT
 
 X_API_BASE = "https://api.x.com"
@@ -86,19 +86,24 @@ class XPublisher:
         target_channel: str,
     ) -> list[str]:
         ids: list[str] = []
-        for url in media_urls(payload, limit=X_MAX_MEDIA_ITEMS):
-            media = download_media(
-                client,
-                url,
-                source="x",
-                target_channel=target_channel,
-                max_bytes=X_MAX_MEDIA_BYTES,
-            )
+        article = payload.article_media is not None
+        urls = media_urls(payload, limit=X_MAX_MEDIA_ITEMS + int(article))
+        if article and (len(urls) > X_MAX_MEDIA_ITEMS
+                        or any(article_media_type(payload, url, source="x") == "video/mp4" for url in urls)):
+            raise article_media_error("x", "UNSUPPORTED", "This X connection requires a separate video upload flow for MP4")
+        for url in urls:
+            if article:
+                media = read_article_media(payload, url, source="x", max_bytes=5_000_000)
+            else:
+                media = download_media(client, url, source="x", target_channel=target_channel,
+                                       max_bytes=X_MAX_MEDIA_BYTES)
             response = client.post(
                 f"{X_API_BASE}/2/media/upload",
                 headers={"Authorization": headers["Authorization"]},
                 files={"media": (media.filename, media.data, media.content_type)},
             )
+            if article and response.status_code in {401, 403}:
+                raise article_media_error("x", "PERMISSION_REQUIRED", "Reconnect X with media upload access")
             response.raise_for_status()
             data_obj = response.json()
             data = data_obj.get("data") if isinstance(data_obj, dict) else None
@@ -109,6 +114,8 @@ class XPublisher:
             )
             if media_id is not None:
                 ids.append(str(media_id))
+            elif article:
+                raise article_media_error("x", "UPLOAD_ERROR", "X did not acknowledge a media attachment")
         return ids
 
 

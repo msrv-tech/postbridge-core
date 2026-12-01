@@ -8,13 +8,22 @@ from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
 
-from postbridge.domain.errors import PostbridgeError
-from postbridge.models.domain import ChannelOrm
+from postbridge.domain.errors import PostbridgeError, ValidationError
+from postbridge.models.domain import ChannelOrm, ContentItemOrm
 from postbridge.integrations.platform_policy import assert_channel_enabled, disabled_platforms
+from postbridge.integrations.registry import get_platform_capabilities
+from postbridge.services.bridge_adaptation import _settings_dict
 from postbridge.services.publication_planning import create_content_with_plan_and_targets
+from postbridge.services.postbridge_workspace_content import SOURCE_TYPE, _dump_extra, _load_extra
 from postbridge.storage.batch_import_run_store import BatchImportRunStore
 
 logger = logging.getLogger(__name__)
+
+
+def article_bridge_supported(platform: str, settings: object = None) -> bool:
+    capabilities = get_platform_capabilities(platform)
+    return bool(capabilities and capabilities.live_sync_publish_supported
+                and _settings_dict(settings).get("video_delivery") is None)
 
 
 @dataclass(slots=True)
@@ -49,6 +58,17 @@ def ingest_live_sync_publication(
     reject_unapproved_route(session, tenant_id, content_id=post_data.get("source_post_id"),
         urls=[post_data.get("media_url"), *(post_data.get("media_urls") or [])])
     source_post_id = post_data.get("source_post_id") or str(post_data.get("message_id", ""))
+    article = session.get(ContentItemOrm, source_post_id) if isinstance(source_post_id, str) and source_post_id else None
+    article_source = article is not None and article.tenant_id == tenant_id and article.source_type == SOURCE_TYPE
+    article_meta = None
+    if article_source:
+        destination = session.get(ChannelOrm, target_core_channel_id)
+        if destination and not article_bridge_supported(destination.platform):
+            raise ValidationError(code="VALIDATION_ARTICLE_TARGET_UNSUPPORTED",
+                                  message="This destination requires a separately approved video publication")
+        # The queue payload cannot grant native-media provenance to an imported post.
+        link = _load_extra(article.body_structured_json).get("link_url") or post_data.get("link_url")
+        article_meta = _dump_extra({"article_delivery": True, "link_url": link if isinstance(link, str) else None})
     text = post_data.get("text") or post_data.get("caption") or ""
     media_url = post_data.get("media_url")
     media_urls = post_data.get("media_urls")
@@ -75,6 +95,7 @@ def ingest_live_sync_publication(
             source_type="imported",
             title=None,
             body_markdown=body,
+            body_structured_json=article_meta,
             content_status="ready",
             plan_strategy="immediate",
             plan_status="scheduled",

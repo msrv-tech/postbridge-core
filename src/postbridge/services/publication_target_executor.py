@@ -14,21 +14,23 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import unquote
 from uuid import uuid4
 
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from postbridge.domain.errors import InternalError, PostbridgeError, ValidationError
-from postbridge.domain.models import PostPayload
-from postbridge.infrastructure.media_storage import managed_s3_media_asset_id, read_bounded_s3_media_object
+from postbridge.domain.models import ManagedPostMedia, PostPayload
+from postbridge.infrastructure.media_storage import managed_media_url, managed_s3_media_asset_id, read_bounded_s3_media_object
 from postbridge.integrations.base import TargetPublisher
+from postbridge.integrations.media_download import media_urls
 from postbridge.integrations.platform_policy import assert_channel_enabled, disabled_platforms
 from postbridge.integrations.channel_credentials import load_channel_credential_row
 from postbridge.integrations.registry import decode_publish_credentials_for_platform, get_publisher
 from postbridge.integrations.telegram.photo_validation import has_decodable_photo_frame
 from postbridge.services.publication_delivery_state import (
-    SAFE_OUTCOMES, UNKNOWN_CODE, UNKNOWN_MESSAGE, begin_text_dispatch,
+    SAFE_OUTCOMES, UNKNOWN_CODE, UNKNOWN_MESSAGE, begin_text_dispatch, checkpoint_provider_acceptance,
     mark_text_failure, retry_is_proven_safe, text_delivery_state,
     text_failure_outcome, write_text_delivery,
 )
@@ -311,6 +313,32 @@ def _set_telegram_managed_image_type(session: Session, tenant_id: str, post: Pos
         return
 
 
+def _set_article_media(session: Session, content: ContentItemOrm, post: PostPayload) -> None:
+    from postbridge.config import get_settings
+    from postbridge.services.postbridge_workspace_content import SOURCE_TYPE, _load_extra
+
+    extra = _load_extra(content.body_structured_json)
+    if content.source_type != SOURCE_TYPE and extra.get("article_delivery") is not True:
+        return
+    post.link_url = extra.get("link_url") if isinstance(extra.get("link_url"), str) else None
+    post.article_media = {}
+    settings = get_settings()
+    local_base = (settings.media_base_url or "").rstrip("/") + "/"
+    for url in media_urls(post, limit=32):
+        asset_id = managed_s3_media_asset_id(url)
+        if asset_id:
+            asset = session.get(MediaAssetOrm, asset_id)
+        elif settings.media_storage_type == "local" and settings.media_base_url and url.startswith(local_base):
+            key = unquote(url.removeprefix(local_base))
+            asset = session.scalar(select(MediaAssetOrm).where(
+                MediaAssetOrm.tenant_id == content.tenant_id, MediaAssetOrm.object_key == key).limit(1))
+        else:
+            continue
+        if (asset and asset.tenant_id == content.tenant_id and asset.byte_size > 0
+                and url == managed_media_url(asset.id, asset.object_key)):
+            post.article_media[url] = ManagedPostMedia(asset.object_key, asset.content_type, asset.byte_size)
+
+
 class PublicationTargetExecutor:
     """Публикация одного publication_target через TargetPublisher."""
 
@@ -398,11 +426,13 @@ class PublicationTargetExecutor:
         try:
             post = approved_payload(self.session, target, content, render, check_time=not resuming_video) or _build_post_payload(
                 content_item_id=content_item_id_for_payload, render=render, content=content)
+            if not video_approval and content is not None:
+                _set_article_media(self.session, content, post)
             photo_approval = False
             if target.platform == "telegram" and not video_approval:
                 from postbridge.services.editorial_photo import approved_album
                 photo_approval = approved_album(self.session, target, content, post)
-                if not photo_approval:
+                if not photo_approval and post.article_media is None:
                     _set_telegram_managed_image_type(self.session, target.tenant_id, post)
             slug = _resolve_target_channel_slug(channel)
             cred_row = load_channel_credential_row(self.session, channel.id, target.tenant_id)
@@ -430,6 +460,9 @@ class PublicationTargetExecutor:
         receipt = None
         if not video_approval:
             begin_text_dispatch(self.session, target_id, text_attempt_id)
+            if target.platform == "facebook" and post.article_media is not None:
+                post.on_provider_acceptance = lambda external_id: checkpoint_provider_acceptance(
+                    self.session, target_id, text_attempt_id, external_id)
         try:
             if video_approval and target.platform in {"youtube", "instagram", "tiktok"}:
                 delivery = VideoDeliveryContext(self.session, target_id, video_approval.snapshot)

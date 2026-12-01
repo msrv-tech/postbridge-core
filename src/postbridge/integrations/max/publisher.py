@@ -3,6 +3,7 @@
 import io
 import logging
 import re
+import time
 from urllib.parse import urlparse
 
 import requests
@@ -11,6 +12,7 @@ from postbridge.api.schemas import MaxCredentials
 from postbridge.config import Settings, get_settings
 from postbridge.domain.errors import ConfigurationError, ExternalApiError
 from postbridge.domain.models import PostPayload
+from postbridge.integrations.media_download import article_media_error, article_media_type, media_urls, read_article_media
 
 logger = logging.getLogger(__name__)
 
@@ -66,14 +68,12 @@ class MaxPublisher:
         params = {"chat_id": chat_id}
 
         try:
-            response = requests.post(
-                url,
-                params=params,
-                json=body,
-                headers=headers,
-                timeout=self.settings.max_api_timeout_seconds,
-            )
-            response.raise_for_status()
+            if payload.article_media is not None and body.get("attachments"):
+                response = self._send_article_message(url, params, body, headers)
+            else:
+                response = requests.post(url, params=params, json=body, headers=headers,
+                                         timeout=self.settings.max_api_timeout_seconds)
+                response.raise_for_status()
         except requests.HTTPError as exc:
             resp = exc.response
             raise ExternalApiError(
@@ -112,6 +112,46 @@ class MaxPublisher:
         if mid is not None:
             return str(mid)
         return None
+
+    def _send_article_message(self, url, params, body, headers):
+        for delay in (1, 2, 4, None):
+            response = requests.post(url, params=params, json=body, headers=headers,
+                                     timeout=self.settings.max_api_timeout_seconds, allow_redirects=False)
+            if response.status_code in {400, 409, 422}:
+                try:
+                    error = response.json()
+                except ValueError:
+                    error = None
+                if isinstance(error, dict) and error.get("code") == "attachment.not.ready":
+                    if delay is None:
+                        raise article_media_error("max", "NOT_READY", "MAX did not finish processing the attachment")
+                    time.sleep(delay)
+                    continue
+            response.raise_for_status()
+            if not 200 <= response.status_code < 300:
+                raise requests.HTTPError("Unexpected MAX response", response=response)
+            return response
+
+    def _upload_article_video(self, creds: MaxCredentials, payload: PostPayload, url: str) -> str:
+        media = read_article_media(payload, url, source="max", max_bytes=50_000_000)
+        try:
+            response = requests.post(f"{creds.base_url.rstrip('/')}/uploads", params={"type": "video"},
+                                     headers={"Authorization": creds.token}, timeout=15, allow_redirects=False)
+            if not 200 <= response.status_code < 300:
+                raise ValueError("Unexpected MAX upload initialization response")
+            upload = response.json()
+            destination = urlparse(upload["url"])
+            token = upload["token"]
+            if (destination.scheme != "https" or destination.netloc != "omub.okcdn.ru"
+                    or destination.path != "/upload.do" or not isinstance(token, str) or not token):
+                raise ValueError("Unexpected MAX upload receipt")
+            response = requests.post(destination.geturl(), files={"data": (media.filename, media.data, media.content_type)},
+                                     timeout=60, allow_redirects=False)
+            if response.status_code != 200 or response.text.strip() != "<retval>1</retval>":
+                raise ValueError("MAX did not acknowledge the video upload")
+        except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+            raise article_media_error("max", "UPLOAD_ERROR", "Could not upload native video to MAX") from exc
+        return token
 
     def _resolve_chat_id(self, creds: MaxCredentials, target_channel: str) -> int:
         if _is_numeric_chat_id(target_channel):
@@ -234,6 +274,17 @@ class MaxPublisher:
     def _build_message_body(self, creds: MaxCredentials, payload: PostPayload) -> dict:
         text = payload.text or ""
         attachments: list[dict] = []
+
+        if payload.article_media is not None:
+            urls = media_urls(payload, limit=13)
+            if len(urls) > 12:
+                raise article_media_error("max", "UNSUPPORTED", "MAX supports up to 12 native attachments")
+            for url in urls:
+                if article_media_type(payload, url, source="max") == "video/mp4":
+                    attachments.append({"type": "video", "payload": {"token": self._upload_article_video(creds, payload, url)}})
+                else:
+                    attachments.append({"type": "image", "payload": {"url": url}})
+            return {"text": text, **({"attachments": attachments} if attachments else {})}
 
         urls: list[str] = []
         if payload.media_urls:

@@ -7,9 +7,13 @@ from pathlib import PurePosixPath
 from urllib.parse import urlparse
 
 import httpx
+from botocore.exceptions import BotoCoreError, ClientError
 
 from postbridge.domain.errors import ExternalApiError
 from postbridge.domain.models import PostPayload
+from postbridge.infrastructure.media_storage import read_media_object
+
+_ARTICLE_MEDIA_EXTENSIONS = {"image/jpeg": ".jpg", "image/png": ".png", "video/mp4": ".mp4"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +45,40 @@ def media_urls(payload: PostPayload, *, limit: int) -> list[str]:
 def filename_from_url(url: str) -> str:
     name = PurePosixPath(urlparse(url).path).name.strip()
     return name or "postbridge-media"
+
+
+def article_media_type(payload: PostPayload, url: str, *, source: str) -> str:
+    asset = (payload.article_media or {}).get(url)
+    content_type = asset.content_type if asset else ""
+    if content_type == "image/jpg":
+        content_type = "image/jpeg"
+    if content_type not in _ARTICLE_MEDIA_EXTENSIONS:
+        raise article_media_error(source, "UNSUPPORTED", "Expected a managed JPEG, PNG or MP4 attachment")
+    return content_type
+
+
+def article_media_error(source: str, suffix: str, message: str, *, retryable: bool = False) -> ExternalApiError:
+    return ExternalApiError(code=f"EXTERNAL_API_{source.upper()}_MEDIA_{suffix}", message=message, source=source,
+                            retryable=retryable, details={"publication_outcome": "not_sent"})
+
+
+def read_article_media(payload: PostPayload, url: str, *, source: str, max_bytes: int) -> DownloadedMedia:
+    content_type = article_media_type(payload, url, source=source)
+    asset = payload.article_media[url]
+    if not 0 < asset.byte_size <= max_bytes:
+        raise article_media_error(source, "TOO_LARGE", "The attachment exceeds the provider size limit")
+    try:
+        data = read_media_object(asset.object_key, max_bytes=asset.byte_size)
+    except (OSError, RuntimeError, BotoCoreError, ClientError) as exc:
+        raise article_media_error(source, "READ_ERROR", "Could not read the managed attachment", retryable=True) from exc
+    valid = {
+        "image/jpeg": lambda: data.startswith(b"\xff\xd8\xff"),
+        "image/png": lambda: data.startswith(b"\x89PNG\r\n\x1a\n"),
+        "video/mp4": lambda: len(data) >= 16 and data[4:8] == b"ftyp" and 16 <= int.from_bytes(data[:4]) <= len(data),
+    }
+    if len(data) != asset.byte_size or not valid[content_type]():
+        raise article_media_error(source, "INVALID", "The attachment bytes do not match its stored type and size")
+    return DownloadedMedia(url, data, content_type, "postbridge-media" + _ARTICLE_MEDIA_EXTENSIONS[content_type])
 
 
 def download_media(

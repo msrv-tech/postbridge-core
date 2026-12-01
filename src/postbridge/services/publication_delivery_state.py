@@ -84,6 +84,20 @@ def begin_text_dispatch(session, target_id, attempt_id):
     session.commit()
 
 
+def checkpoint_provider_acceptance(session, target_id, attempt_id, external_id):
+    target = session.scalar(select(PublicationTargetOrm).where(PublicationTargetOrm.id == target_id)
+                            .with_for_update().execution_options(populate_existing=True))
+    state = text_delivery_state(session, target_id)
+    if (target is None or target.status != "publishing" or state.get("attempt_id") != attempt_id
+            or state.get("outcome") != "dispatching"):
+        session.rollback()
+        raise ValidationError(code="VALIDATION_PUBLICATION_CLAIM_LOST",
+                              message="Publication claim changed while recording provider acceptance")
+    target.external_post_id = external_id
+    target.updated_at = datetime.now(UTC)
+    session.commit()
+
+
 def text_failure_outcome(error):
     # These explicit adapter assertions must describe the final publish boundary,
     # not a transport retry hint or an intermediate media-upload response.

@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from postbridge.models.domain import BridgeOrm, ChannelOrm, ContentItemOrm
 from postbridge.services.bridge_adaptation import adapt_post_for_bridge
 from postbridge.services.live_sync_queue import queue_live_sync_publish
+from postbridge.services.live_sync_publish_service import article_bridge_supported
 from postbridge.services.postbridge_workspace_content import (
     SOURCE_TYPE,
     _dump_extra,
@@ -236,6 +237,8 @@ def try_publish_scheduled_postbridge_item(
     for b in bridges:
         tgt = session.get(ChannelOrm, b.target_channel_id)
         if tgt is None or tgt.tenant_id != row.tenant_id or not is_platform_enabled(tgt.platform):
+            continue
+        if not article_bridge_supported(tgt.platform, b.settings_json):
             continue
         adaptation = adapt_post_for_bridge(
             session,

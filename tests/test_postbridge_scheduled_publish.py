@@ -6,11 +6,13 @@ import json
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+import httpx
 import pytest
 from sqlalchemy import select
 
 from postbridge.db import Base, ENGINE, SESSION_LOCAL, init_db
-from postbridge.models.domain import AgentRunOrm, BridgeOrm, ChannelOrm, ContentItemOrm, TenantOrm
+from postbridge.domain.errors import ExternalApiError
+from postbridge.models.domain import AgentRunOrm, BridgeOrm, ChannelOrm, ContentItemOrm, MediaAssetOrm, PublicationTargetOrm, TenantOrm
 from postbridge.services import postbridge_scheduled_publish as sched_mod
 from postbridge.services.postbridge_scheduled_publish import (
     process_due_scheduled_postbridge_publishes,
@@ -19,7 +21,7 @@ from postbridge.services.postbridge_scheduled_publish import (
 from postbridge.services.live_sync_publish_service import ingest_live_sync_publication
 from postbridge.services.publication_target_executor import PublicationTargetExecutor
 from postbridge.services.postbridge_workspace_content import _load_extra
-from postbridge.workers.tasks import process_scheduled_postbridge_publishes_task
+from postbridge.workers.tasks import process_publication_target_task, process_scheduled_postbridge_publishes_task
 
 
 @pytest.fixture(autouse=True)
@@ -301,6 +303,95 @@ def test_scheduled_ai_text_survives_live_sync_ingest_and_executor(
 
     assert len(fake.posts) == 1
     assert fake.posts[0].text == "Adapted MAX text\n\nhttps://x.test"
+
+
+@pytest.mark.parametrize(("mime", "method", "field", "ai_failure", "lose_ack"), [
+    ("image/jpeg", "sendPhoto", "photo", False, False),
+    ("image/jpeg", "sendPhoto", "photo", True, False),
+    ("video/mp4", "sendVideo", "video", True, True),
+])
+def test_scheduled_native_telegram_uses_managed_media_and_never_resends(
+    monkeypatch, mime, method, field, ai_failure, lose_ack,
+):
+    from postbridge.integrations.telegram.publisher import TelegramPublisher
+
+    tenant, content_id, source_id, target_id = _seed_scheduled_draft(
+        bridge_settings={"adaptation": {"mode": "ai_auto"}},
+    )
+    asset_id, youtube_id = str(uuid4()), str(uuid4())
+    base = "https://postbridge.example.test/core/media"
+    url = f"{base}/{asset_id}"
+    monkeypatch.setenv("MEDIA_STORAGE_TYPE", "s3")
+    monkeypatch.setenv("MEDIA_BASE_URL", base)
+    monkeypatch.setenv("S3_BUCKET", "fixture-bucket")
+    monkeypatch.setenv("S3_ACCESS_KEY", "fixture-access")
+    monkeypatch.setenv("S3_SECRET_KEY", "fixture-secret")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token")
+    with SESSION_LOCAL() as db:
+        target = db.get(ChannelOrm, target_id)
+        target.platform, target.external_id = "telegram", "@native_fixture"
+        row = db.get(ContentItemOrm, content_id)
+        extra = _load_extra(row.body_structured_json)
+        extra["content_plain"] = ("fallback 🚀 " * 460).strip()
+        row.body_structured_json = json.dumps({"postbridge_extra": extra})
+        row.media_url, row.media_urls = url, [url]
+        db.add(MediaAssetOrm(id=asset_id, tenant_id=tenant, object_key=f"fixture/{asset_id}",
+                             content_type=mime, byte_size=512))
+        db.add(ChannelOrm(id=youtube_id, tenant_id=tenant, platform="youtube", kind="destination",
+                          external_id="UCfixtures", title="Video only", status="connected"))
+        db.flush()
+        db.add(BridgeOrm(id=str(uuid4()), tenant_id=tenant, saas_user_id="u1", source_channel_id=source_id,
+                         target_channel_id=youtube_id, status="active", mode="live_sync"))
+        db.commit()
+
+    def generate(**_):
+        if ai_failure:
+            raise RuntimeError("Injected AI failure")
+        return "Generated 🚀 " * 145, {"total_tokens": 9}
+
+    monkeypatch.setattr("postbridge.services.bridge_adaptation._default_generator", generate)
+    queued, requests = [], []
+    monkeypatch.setattr(sched_mod, "queue_live_sync_publish", lambda **job: queued.append(job))
+
+    def send(path, body):
+        requests.append((path, body))
+        assert body[field] == url
+        assert len(body["caption"].encode("utf-16-le")) // 2 <= 1024
+        assert body["caption"].endswith("https://x.test") and body["caption"].count("https://x.test") == 1
+        assert ("fallback" if ai_failure else "Generated") in body["caption"]
+        if lose_ack:
+            raise httpx.ReadTimeout("Stub lost final response")
+        return "5321"
+
+    monkeypatch.setattr(TelegramPublisher, "_send_photo",
+                        lambda self, token, chat, photo, caption: send("sendPhoto", {"photo": photo, "caption": caption}))
+    monkeypatch.setattr(TelegramPublisher, "_send_video",
+                        lambda self, token, chat, video, caption: send("sendVideo", {"video": video, "caption": caption}))
+    monkeypatch.setattr(TelegramPublisher, "_send_document",
+                        lambda *args: pytest.fail("An article JPEG/MP4 must not use a document fallback"))
+    with SESSION_LOCAL() as db:
+        assert process_due_scheduled_postbridge_publishes(db) == 1
+        assert process_due_scheduled_postbridge_publishes(db) == 0
+    assert [job["target_platform"] for job in queued] == ["telegram"]
+    job = queued[0]
+    with SESSION_LOCAL() as db:
+        def ingest():
+            return ingest_live_sync_publication(db, tenant_id=tenant, target_core_channel_id=target_id,
+                source_channel=job["source_channel"], target_channel=job["target_channel"], target_platform="telegram",
+                post=job["post"], correlation_id="native-media-test")
+        result = ingest()
+        assert not result.skipped and result.target_id
+        assert ingest().skipped
+    if lose_ack:
+        with pytest.raises(ExternalApiError):
+            process_publication_target_task.run(result.target_id)
+    else:
+        assert process_publication_target_task.run(result.target_id) == 1
+    assert process_publication_target_task.run(result.target_id) == 0
+    with SESSION_LOCAL() as db:
+        target = db.get(PublicationTargetOrm, result.target_id)
+        assert (target.status, target.external_post_id) == (("unknown", None) if lose_ack else ("published", "5321"))
+    assert [path for path, _ in requests] == [method]
 
 
 def test_process_due_idempotent_second_tick(monkeypatch: pytest.MonkeyPatch) -> None:

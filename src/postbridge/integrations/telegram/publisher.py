@@ -15,6 +15,7 @@ from postbridge.api.schemas import TelegramCredentials
 from postbridge.config import Settings, get_settings
 from postbridge.domain.errors import ConfigurationError, ExternalApiError
 from postbridge.domain.models import PostPayload
+from postbridge.integrations.media_download import article_media_error, article_media_type, media_urls
 from postbridge.integrations.telegram.proxy_config import (
     httpx_proxy_arg,
     should_retry_telegram_bot_api_without_proxy,
@@ -40,6 +41,19 @@ def _chat_id_from_channel(target_channel: str) -> str:
 def _is_image_url(url: str) -> bool:
     path = (urlparse(url).path or "").lower()
     return any(path.endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".gif", ".webp"))
+
+
+def _caption(text: str, link_url: str | None) -> str:
+    limit = 1024
+    link = (link_url or "").strip()
+    link_units = len(link.encode("utf-16-le")) // 2
+    if link_units > limit:
+        raise article_media_error("telegram", "CAPTION_LINK_TOO_LONG", "The article link exceeds the Telegram caption limit")
+    body = text.replace(link, "").strip() if link else text.strip()
+    budget = max(0, limit - link_units - (2 if link else 0))
+    # Counting UTF-16 units is conservative for text containing astral characters.
+    prefix = body.encode("utf-16-le")[:budget * 2].decode("utf-16-le", errors="ignore").rstrip()
+    return "\n\n".join(part for part in (prefix, link) if part)
 
 
 class TelegramPublisher:
@@ -97,14 +111,25 @@ class TelegramPublisher:
 
         try:
             if payload.telegram_album:
-                return self._send_album(token, chat_id, payload.telegram_album, text)
+                return self._send_album(token, chat_id, payload.telegram_album, _caption(text, payload.link_url))
             if payload.media_type == "video":
-                return self._send_video(token, chat_id, payload.media_url or "", text)
+                return self._send_video(token, chat_id, payload.media_url or "", _caption(text, payload.link_url))
+            if payload.article_media is not None:
+                urls = media_urls(payload, limit=2)
+                if len(urls) > 1:
+                    raise article_media_error("telegram", "UNSUPPORTED", "This article bridge supports one native attachment")
+                if urls:
+                    url = urls[0]
+                    caption = _caption(text, payload.link_url)
+                    if article_media_type(payload, url, source="telegram") == "video/mp4":
+                        return self._send_video(token, chat_id, url, caption)
+                    return self._send_photo(token, chat_id, url, caption)
             media_url = payload.media_url or (payload.media_urls[0] if payload.media_urls else None)
             if media_url is not None:
+                caption = _caption(text, payload.link_url)
                 if payload.media_type == "image" or _is_image_url(media_url):
-                    return self._send_photo(token, chat_id, media_url, text)
-                return self._send_document(token, chat_id, media_url, text)
+                    return self._send_photo(token, chat_id, media_url, caption)
+                return self._send_document(token, chat_id, media_url, caption)
             return self._send_message(token, chat_id, text)
         except httpx.HTTPStatusError as exc:
             raise ExternalApiError(

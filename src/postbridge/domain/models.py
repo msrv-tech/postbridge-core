@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from datetime import datetime
@@ -12,6 +13,13 @@ class BatchImportRunStatus(StrEnum):
     PAUSED = "paused"
     COMPLETED = "completed"
     FAILED = "failed"
+
+
+@dataclass(slots=True)
+class ManagedPostMedia:
+    object_key: str
+    content_type: str
+    byte_size: int
 
 
 @dataclass(slots=True)
@@ -31,6 +39,9 @@ class PostPayload:
     tiktok_options: dict[str, Any] | None = None
     video_duration_seconds: float | None = None
     telegram_album: tuple[bytes, ...] | None = None
+    article_media: dict[str, ManagedPostMedia] | None = None
+    link_url: str | None = None
+    on_provider_acceptance: Callable[[str], None] | None = None
 
 
 @dataclass(slots=True)

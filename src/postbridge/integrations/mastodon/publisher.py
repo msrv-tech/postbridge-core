@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import time
+from urllib.parse import quote
+
 import httpx
 
 from postbridge.api.schemas import MastodonCredentials
 from postbridge.config import Settings, get_settings
 from postbridge.domain.errors import ConfigurationError, ExternalApiError
 from postbridge.domain.models import PostPayload
-from postbridge.integrations.media_download import download_media, media_urls
+from postbridge.integrations.media_download import (
+    article_media_error, article_media_type, download_media, media_urls, read_article_media,
+)
 from postbridge.integrations.mastodon.rule_post_text import MASTODON_TEXT_LIMIT
 
 _VALID_VISIBILITY = {"public", "unlisted", "private", "direct"}
@@ -44,6 +49,7 @@ class MastodonPublisher:
             raise ConfigurationError(
                 "MASTODON_VISIBILITY must be one of: public, unlisted, private, direct."
             )
+        dispatching = False
         try:
             with httpx.Client(timeout=httpx.Timeout(60.0, connect=15.0)) as client:
                 media_ids = self._upload_media(
@@ -59,6 +65,7 @@ class MastodonPublisher:
                 }
                 if media_ids:
                     data["media_ids[]"] = media_ids
+                dispatching = True
                 response = client.post(
                     f"{instance_url}/api/v1/statuses",
                     headers={"Authorization": f"Bearer {creds.access_token}"},
@@ -66,8 +73,17 @@ class MastodonPublisher:
                 )
                 response.raise_for_status()
         except httpx.HTTPStatusError as exc:
+            if not dispatching and payload.article_media is not None:
+                status = exc.response.status_code
+                if status in {401, 403}:
+                    raise article_media_error("mastodon", "PERMISSION_REQUIRED",
+                                              "Authorize the Mastodon connection with write:media") from exc
+                raise article_media_error("mastodon", "UPLOAD_ERROR", f"Mastodon media request failed (HTTP {status})",
+                                          retryable=status == 429 or status >= 500) from exc
             raise _mastodon_error(exc, target_channel) from exc
         except httpx.RequestError as exc:
+            if not dispatching and payload.article_media is not None:
+                raise article_media_error("mastodon", "UPLOAD_ERROR", "Could not prepare Mastodon media", retryable=True) from exc
             raise ExternalApiError(
                 code="EXTERNAL_API_MASTODON_REQUEST_ERROR",
                 message="Mastodon API transport error",
@@ -95,26 +111,46 @@ class MastodonPublisher:
         payload: PostPayload,
         target_channel: str,
     ) -> list[str]:
+        article = payload.article_media is not None
+        urls = media_urls(payload, limit=MASTODON_MAX_MEDIA_ITEMS + int(article))
+        if article:
+            types = [article_media_type(payload, url, source="mastodon") for url in urls]
+            if len(urls) > MASTODON_MAX_MEDIA_ITEMS or ("video/mp4" in types and len(types) > 1):
+                raise article_media_error("mastodon", "UNSUPPORTED", "Mastodon accepts one video or up to four images")
         ids: list[str] = []
-        for url in media_urls(payload, limit=MASTODON_MAX_MEDIA_ITEMS):
-            media = download_media(
-                client,
-                url,
-                source="mastodon",
-                target_channel=target_channel,
-                max_bytes=MASTODON_MAX_MEDIA_BYTES,
-            )
+        auth = {"Authorization": f"Bearer {access_token}"}
+        for url in urls:
+            if article:
+                media = read_article_media(payload, url, source="mastodon", max_bytes=MASTODON_MAX_MEDIA_BYTES)
+            else:
+                media = download_media(client, url, source="mastodon", target_channel=target_channel,
+                                       max_bytes=MASTODON_MAX_MEDIA_BYTES)
             response = client.post(
                 f"{instance_url}/api/v2/media",
-                headers={"Authorization": f"Bearer {access_token}"},
+                headers=auth,
                 files={"file": (media.filename, media.data, media.content_type)},
             )
             response.raise_for_status()
             data_obj = response.json()
             media_id = data_obj.get("id") if isinstance(data_obj, dict) else None
+            if media_id is None and article:
+                raise article_media_error("mastodon", "UPLOAD_ERROR", "Mastodon did not acknowledge the attachment")
             if media_id is not None:
+                if response.status_code == 202:
+                    self._wait_for_media(client, instance_url, auth, str(media_id))
                 ids.append(str(media_id))
         return ids
+
+    def _wait_for_media(self, client, instance_url, auth, media_id):
+        url = f"{instance_url}/api/v1/media/{quote(media_id, safe='')}"
+        for attempt in range(6):
+            response = client.get(url, headers=auth, timeout=5.0)
+            response.raise_for_status()
+            if response.status_code == 200:
+                return
+            if attempt < 5:
+                time.sleep(2)
+        raise article_media_error("mastodon", "NOT_READY", "Mastodon did not finish processing the attachment")
 
 
 def _mastodon_error(exc: httpx.HTTPStatusError, target_channel: str) -> ExternalApiError:

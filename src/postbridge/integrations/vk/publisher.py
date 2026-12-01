@@ -11,6 +11,7 @@ from postbridge.api.schemas import VKCredentials
 from postbridge.config import Settings, get_settings
 from postbridge.domain.errors import ConfigurationError, ExternalApiError
 from postbridge.domain.models import PostPayload
+from postbridge.integrations.media_download import article_media_error, article_media_type, media_urls, read_article_media
 
 VK_API_BASE = "https://api.vk.com/method"
 VK_API_VERSION = "5.199"
@@ -147,6 +148,7 @@ class VKPublisher:
         owner_id: int,
         image_urls: list[str],
         target_channel: str,
+        article_payload: PostPayload | None = None,
     ) -> str:
         """Загрузка фото на сервер VK и строка attachments для wall.post.
         photos.getWallUploadServer и saveWallPhoto требуют user token (групповой даёт error 27).
@@ -186,38 +188,43 @@ class VKPublisher:
             )
         parts: list[str] = []
         for image_url in image_urls:
-            try:
-                img_resp = client.get(image_url, follow_redirects=True, timeout=90.0)
-                img_resp.raise_for_status()
-            except httpx.HTTPStatusError as exc:
-                raise ExternalApiError(
-                    code="EXTERNAL_API_VK_IMAGE_DOWNLOAD_ERROR",
-                    message=(
-                        f"Не удалось скачать картинку для VK: HTTP {exc.response.status_code}"
-                    ),
-                    source="vk",
-                    retryable=exc.response.status_code in (408, 429, 500, 502, 503, 504),
-                    details={
-                        "target_channel": target_channel,
-                        "image_url": image_url[:500],
-                    },
-                ) from exc
-            except httpx.RequestError as exc:
-                raise ExternalApiError(
-                    code="EXTERNAL_API_VK_IMAGE_DOWNLOAD_ERROR",
-                    message=f"Ошибка сети при скачивании картинки для VK: {exc}",
-                    source="vk",
-                    retryable=True,
-                    details={"target_channel": target_channel, "image_url": image_url[:500]},
-                ) from exc
+            if article_payload is not None:
+                media = read_article_media(article_payload, image_url, source="vk", max_bytes=50_000_000)
+                fname, ctype, data = media.filename, media.content_type, media.data
+            else:
+                try:
+                    img_resp = client.get(image_url, follow_redirects=True, timeout=90.0)
+                    img_resp.raise_for_status()
+                except httpx.HTTPStatusError as exc:
+                    raise ExternalApiError(
+                        code="EXTERNAL_API_VK_IMAGE_DOWNLOAD_ERROR",
+                        message=(
+                            f"Не удалось скачать картинку для VK: HTTP {exc.response.status_code}"
+                        ),
+                        source="vk",
+                        retryable=exc.response.status_code in (408, 429, 500, 502, 503, 504),
+                        details={
+                            "target_channel": target_channel,
+                            "image_url": image_url[:500],
+                        },
+                    ) from exc
+                except httpx.RequestError as exc:
+                    raise ExternalApiError(
+                        code="EXTERNAL_API_VK_IMAGE_DOWNLOAD_ERROR",
+                        message=f"Ошибка сети при скачивании картинки для VK: {exc}",
+                        source="vk",
+                        retryable=True,
+                        details={"target_channel": target_channel, "image_url": image_url[:500]},
+                    ) from exc
 
-            fname, ctype = _photo_filename_for_upload(
-                image_url, img_resp.headers.get("content-type")
-            )
+                fname, ctype = _photo_filename_for_upload(
+                    image_url, img_resp.headers.get("content-type")
+                )
+                data = img_resp.content
             try:
                 up = client.post(
                     upload_url,
-                    files={"photo": (fname, img_resp.content, ctype)},
+                    files={"photo": (fname, data, ctype)},
                     timeout=90.0,
                 )
                 up.raise_for_status()
@@ -313,7 +320,15 @@ class VKPublisher:
             )
 
         owner_id = _parse_group_id(target_channel)
-        image_urls = _collect_image_urls(payload)
+        article = payload.article_media is not None
+        image_urls = media_urls(payload, limit=MAX_WALL_ATTACHMENTS + 1) if article else _collect_image_urls(payload)
+        if article and image_urls:
+            if len(image_urls) > MAX_WALL_ATTACHMENTS or any(
+                article_media_type(payload, url, source="vk") == "video/mp4" for url in image_urls
+            ):
+                raise article_media_error("vk", "UNSUPPORTED", "VK article attachments support wall photos only")
+            if not creds.user_access_token:
+                raise article_media_error("vk", "PERMISSION_REQUIRED", "VK wall photos require a user-authorized photo token")
         params: dict = {
             "owner_id": owner_id,
             "message": payload.text or "",
@@ -323,9 +338,15 @@ class VKPublisher:
         timeout = httpx.Timeout(120.0, connect=30.0)
         with httpx.Client(timeout=timeout) as client:
             if image_urls:
-                params["attachments"] = self._build_wall_photo_attachments(
-                    client, creds, owner_id, image_urls, target_channel
-                )
+                try:
+                    params["attachments"] = self._build_wall_photo_attachments(
+                        client, creds, owner_id, image_urls, target_channel, payload if article else None
+                    )
+                except ExternalApiError as exc:
+                    if article and (exc.details.get("vk_error_code") in {5, 7, 15, 27, 28}
+                                    or exc.details.get("status_code") in {401, 403}):
+                        raise article_media_error("vk", "PERMISSION_REQUIRED", "VK refused wall photo upload access") from exc
+                    raise
             resp = self._vk_api_post(
                 client, "wall.post", creds, params, target_channel
             )
