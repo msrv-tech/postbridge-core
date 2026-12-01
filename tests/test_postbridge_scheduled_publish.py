@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+import requests
 from sqlalchemy import select
 
 from postbridge.db import Base, ENGINE, SESSION_LOCAL, init_db
@@ -308,12 +309,14 @@ def test_scheduled_ai_text_survives_live_sync_ingest_and_executor(
 @pytest.mark.parametrize(("mime", "method", "field", "ai_failure", "lose_ack"), [
     ("image/jpeg", "sendPhoto", "photo", False, False),
     ("image/jpeg", "sendPhoto", "photo", True, False),
+    ("image/jpeg", "sendPhoto", "photo", True, True),
     ("video/mp4", "sendVideo", "video", True, True),
 ])
 def test_scheduled_native_telegram_uses_managed_media_and_never_resends(
     monkeypatch, mime, method, field, ai_failure, lose_ack,
 ):
     from postbridge.integrations.telegram.publisher import TelegramPublisher
+    from tests.test_telegram_managed_photo_integrity import _fixture_image
 
     tenant, content_id, source_id, target_id = _seed_scheduled_draft(
         bridge_settings={"adaptation": {"mode": "ai_auto"}},
@@ -321,6 +324,7 @@ def test_scheduled_native_telegram_uses_managed_media_and_never_resends(
     asset_id, youtube_id = str(uuid4()), str(uuid4())
     base = "https://postbridge.example.test/core/media"
     url = f"{base}/{asset_id}"
+    photo = _fixture_image("mjpeg") if mime == "image/jpeg" else None
     monkeypatch.setenv("MEDIA_STORAGE_TYPE", "s3")
     monkeypatch.setenv("MEDIA_BASE_URL", base)
     monkeypatch.setenv("S3_BUCKET", "fixture-bucket")
@@ -336,7 +340,7 @@ def test_scheduled_native_telegram_uses_managed_media_and_never_resends(
         row.body_structured_json = json.dumps({"postbridge_extra": extra})
         row.media_url, row.media_urls = url, [url]
         db.add(MediaAssetOrm(id=asset_id, tenant_id=tenant, object_key=f"fixture/{asset_id}",
-                             content_type=mime, byte_size=512))
+                             content_type=mime, byte_size=len(photo) if photo else 512))
         db.add(ChannelOrm(id=youtube_id, tenant_id=tenant, platform="youtube", kind="destination",
                           external_id="UCfixtures", title="Video only", status="connected"))
         db.flush()
@@ -355,7 +359,10 @@ def test_scheduled_native_telegram_uses_managed_media_and_never_resends(
 
     def send(path, body):
         requests.append((path, body))
-        assert body[field] == url
+        if path == "sendPhoto":
+            assert body[field] == ("postbridge-media.jpg", photo, "image/jpeg")
+        else:
+            assert body[field] == url
         assert len(body["caption"].encode("utf-16-le")) // 2 <= 1024
         assert body["caption"].endswith("https://x.test") and body["caption"].count("https://x.test") == 1
         assert ("fallback" if ai_failure else "Generated") in body["caption"]
@@ -363,8 +370,19 @@ def test_scheduled_native_telegram_uses_managed_media_and_never_resends(
             raise httpx.ReadTimeout("Stub lost final response")
         return "5321"
 
-    monkeypatch.setattr(TelegramPublisher, "_send_photo",
-                        lambda self, token, chat, photo, caption: send("sendPhoto", {"photo": photo, "caption": caption}))
+    def read(key, *, max_bytes):
+        assert key == f"fixture/{asset_id}" and max_bytes == len(photo)
+        return photo
+
+    def bot(self, method, endpoint, *, allow_direct_fallback, data, files):
+        assert method == "POST" and endpoint.endswith("/sendPhoto") and allow_direct_fallback is False
+        assert data["chat_id"] == "@native_fixture"
+        send("sendPhoto", {**data, **files})
+        return httpx.Response(200, request=httpx.Request(method, endpoint), json={"ok": True, "result": {"message_id": 5321}})
+
+    monkeypatch.setattr("postbridge.integrations.media_download.read_media_object", read)
+    monkeypatch.setattr(TelegramPublisher, "_request_bot_api", bot)
+    monkeypatch.setattr(TelegramPublisher, "_send_photo", lambda *args: pytest.fail("Do not send the article photo by URL"))
     monkeypatch.setattr(TelegramPublisher, "_send_video",
                         lambda self, token, chat, video, caption: send("sendVideo", {"video": video, "caption": caption}))
     monkeypatch.setattr(TelegramPublisher, "_send_document",
@@ -392,6 +410,86 @@ def test_scheduled_native_telegram_uses_managed_media_and_never_resends(
         target = db.get(PublicationTargetOrm, result.target_id)
         assert (target.status, target.external_post_id) == (("unknown", None) if lose_ack else ("published", "5321"))
     assert [path for path, _ in requests] == [method]
+
+
+@pytest.mark.parametrize("lose_ack", [False, True])
+def test_scheduled_max_image_upload_has_one_final_send(monkeypatch, lose_ack):
+    from tests.test_telegram_managed_photo_integrity import _fixture_image
+
+    tenant, content_id, _, channel_id = _seed_scheduled_draft()
+    photo = _fixture_image("mjpeg")
+    asset_id = str(uuid4())
+    base = "https://postbridge.example.test/core/media"
+    url = f"{base}/{asset_id}"
+    for key, value in {
+        "MEDIA_STORAGE_TYPE": "s3", "MEDIA_BASE_URL": base, "S3_BUCKET": "fixture",
+        "S3_ACCESS_KEY": "fixture", "S3_SECRET_KEY": "fixture",
+        "MAX_API_BASE_URL": "https://max.example.test", "MAX_API_TOKEN": "fixture",
+    }.items():
+        monkeypatch.setenv(key, value)
+    with SESSION_LOCAL() as db:
+        db.get(ChannelOrm, channel_id).external_id = "-1234"
+        row = db.get(ContentItemOrm, content_id)
+        row.media_url, row.media_urls = url, [url]
+        db.add(MediaAssetOrm(id=asset_id, tenant_id=tenant, object_key="owned-jpeg",
+                            content_type="image/jpeg", byte_size=len(photo)))
+        db.commit()
+    queued, requests_sent = [], []
+    monkeypatch.setattr(sched_mod, "queue_live_sync_publish", lambda **job: queued.append(job))
+
+    def read(key, *, max_bytes):
+        assert (key, max_bytes) == ("owned-jpeg", len(photo))
+        return photo
+
+    def post(endpoint, **kwargs):
+        requests_sent.append(endpoint)
+        assert kwargs["allow_redirects"] is False
+        if endpoint.endswith("/uploads"):
+            assert kwargs["params"] == {"type": "image"}
+            body = {"url": "https://iu.oneme.ru/uploadImage?r=fixture"}
+        elif "/uploadImage?" in endpoint:
+            assert kwargs["files"]["data"] == ("postbridge-media.jpg", photo, "image/jpeg")
+            body = {"photos": {"photo-id": {"token": "image-token"}}}
+        else:
+            assert endpoint.endswith("/messages") and kwargs["params"] == {"chat_id": -1234}
+            assert kwargs["json"]["attachments"] == [{"type": "image", "payload": {"token": "image-token"}}]
+            assert "https://x.test" in kwargs["json"]["text"]
+            if lose_ack:
+                raise requests.ReadTimeout("Stub lost final response")
+            body = {"message": {"recipient": {"chat_id": -1234},
+                                "body": {"mid": "mx-123", "attachments": [{"type": "image"}]}}}
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps(body).encode()
+        return response
+
+    monkeypatch.setattr("postbridge.integrations.media_download.read_media_object", read)
+    monkeypatch.setattr("postbridge.integrations.max.publisher.requests.post", post)
+    with SESSION_LOCAL() as db:
+        assert process_due_scheduled_postbridge_publishes(db) == 1
+        assert process_due_scheduled_postbridge_publishes(db) == 0
+    job = queued[0]
+    with SESSION_LOCAL() as db:
+        def ingest():
+            return ingest_live_sync_publication(db, tenant_id=tenant, target_core_channel_id=channel_id,
+                source_channel=job["source_channel"], target_channel=job["target_channel"], target_platform="max",
+                post=job["post"], correlation_id="native-max-test")
+        delivery = ingest()
+        assert delivery.target_id and not delivery.skipped
+        assert ingest().skipped
+
+    if lose_ack:
+        with pytest.raises(ExternalApiError):
+            process_publication_target_task.run(delivery.target_id)
+    else:
+        assert process_publication_target_task.run(delivery.target_id) == 1
+    assert process_publication_target_task.run(delivery.target_id) == 0
+    with SESSION_LOCAL() as db:
+        target = db.get(PublicationTargetOrm, delivery.target_id)
+        assert (target.status, target.external_post_id) == (("unknown", None) if lose_ack else ("published", "mx-123"))
+    assert requests_sent == [
+        "https://max.example.test/uploads", "https://iu.oneme.ru/uploadImage?r=fixture", "https://max.example.test/messages",
+    ]
 
 
 def test_process_due_idempotent_second_tick(monkeypatch: pytest.MonkeyPatch) -> None:

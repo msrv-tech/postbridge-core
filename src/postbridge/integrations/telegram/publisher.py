@@ -15,13 +15,17 @@ from postbridge.api.schemas import TelegramCredentials
 from postbridge.config import Settings, get_settings
 from postbridge.domain.errors import ConfigurationError, ExternalApiError
 from postbridge.domain.models import PostPayload
-from postbridge.integrations.media_download import article_media_error, article_media_type, media_urls
+from postbridge.integrations.media_download import (
+    DownloadedMedia, article_media_error, article_media_type, media_urls, read_article_media,
+)
+from postbridge.integrations.telegram.photo_validation import is_valid_telegram_photo
 from postbridge.integrations.telegram.proxy_config import (
     httpx_proxy_arg,
     should_retry_telegram_bot_api_without_proxy,
 )
 
 TG_BOT_API = "https://api.telegram.org/bot"
+_PHOTO_UPLOAD_MAX_BYTES = 10_000_000
 
 logger = logging.getLogger(__name__)
 
@@ -65,11 +69,13 @@ class TelegramPublisher:
     def __init__(self, settings: Settings | None = None):
         self.settings = settings or get_settings()
 
-    def _request_bot_api(self, method: str, url: str, **kwargs: object) -> httpx.Response:
+    def _request_bot_api(
+        self, method: str, url: str, *, allow_direct_fallback: bool = True, **kwargs: object,
+    ) -> httpx.Response:
         """HTTP-запрос к Bot API с опциональным прокси и одним фолбэком на прямой."""
         proxy_url = httpx_proxy_arg(self.settings.telegram_proxy_url)
         timeout = httpx.Timeout(self._BOT_API_TIMEOUT)
-        use_fallback = self.settings.telegram_proxy_fallback_direct
+        use_fallback = allow_direct_fallback and self.settings.telegram_proxy_fallback_direct
 
         def _once(proxy: str | None) -> httpx.Response:
             with httpx.Client(timeout=timeout, proxy=proxy) as client:
@@ -123,7 +129,10 @@ class TelegramPublisher:
                     caption = _caption(text, payload.link_url)
                     if article_media_type(payload, url, source="telegram") == "video/mp4":
                         return self._send_video(token, chat_id, url, caption)
-                    return self._send_photo(token, chat_id, url, caption)
+                    photo = read_article_media(payload, url, source="telegram", max_bytes=_PHOTO_UPLOAD_MAX_BYTES)
+                    if not is_valid_telegram_photo(photo.data, png=photo.content_type == "image/png"):
+                        raise article_media_error("telegram", "INVALID", "The managed photo does not meet Telegram image limits")
+                    return self._send_uploaded_photo(token, chat_id, photo, caption)
             media_url = payload.media_url or (payload.media_urls[0] if payload.media_urls else None)
             if media_url is not None:
                 caption = _caption(text, payload.link_url)
@@ -210,6 +219,18 @@ class TelegramPublisher:
         if isinstance(result, dict) and "message_id" in result:
             return str(result["message_id"])
         return None
+
+    def _send_uploaded_photo(self, token: str, chat_id: str, photo: DownloadedMedia, caption: str) -> str | None:
+        response = self._request_bot_api(
+            "POST", f"{TG_BOT_API}{token}/sendPhoto", allow_direct_fallback=False,
+            data={"chat_id": chat_id, "caption": caption},
+            files={"photo": (photo.filename, photo.data, photo.content_type)},
+        )
+        response.raise_for_status()
+        body = response.json()
+        result = body.get("result") if isinstance(body, dict) and body.get("ok") is True else None
+        message_id = result.get("message_id") if isinstance(result, dict) else None
+        return str(message_id) if type(message_id) is int and message_id > 0 else None
 
     def _send_document(
         self, token: str, chat_id: str, document_url: str, caption: str = ""

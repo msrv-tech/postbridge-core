@@ -10,8 +10,6 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import unquote
@@ -28,7 +26,7 @@ from postbridge.integrations.media_download import media_urls
 from postbridge.integrations.platform_policy import assert_channel_enabled, disabled_platforms
 from postbridge.integrations.channel_credentials import load_channel_credential_row
 from postbridge.integrations.registry import decode_publish_credentials_for_platform, get_publisher
-from postbridge.integrations.telegram.photo_validation import has_decodable_photo_frame
+from postbridge.integrations.telegram.photo_validation import is_valid_telegram_photo
 from postbridge.services.publication_delivery_state import (
     SAFE_OUTCOMES, UNKNOWN_CODE, UNKNOWN_MESSAGE, begin_text_dispatch, checkpoint_provider_acceptance,
     mark_text_failure, retry_is_proven_safe, text_delivery_state,
@@ -288,26 +286,12 @@ def _set_telegram_managed_image_type(session: Session, tenant_id: str, post: Pos
         or not 0 < asset.byte_size <= TELEGRAM_PHOTO_URL_MAX_BYTES
     ):
         return
-    from postbridge.services.video_media import inspect_media
-
     try:
         data = read_bounded_s3_media_object(asset.object_key, max_bytes=asset.byte_size)
         if len(data) != asset.byte_size or not data.startswith(_TELEGRAM_PHOTO_SIGNATURES[asset.content_type]):
             return
-        png = asset.content_type == "image/png"
-        with TemporaryDirectory(prefix="postbridge-telegram-photo-") as directory:
-            path = Path(directory) / ("photo.png" if png else "photo.jpg")
-            path.write_bytes(data)
-            metadata = inspect_media(path)
-            width, height = metadata["width"], metadata["height"]
-            if (
-                metadata["kind"] == "image"
-                and min(width, height) > 0
-                and width + height <= 10_000
-                and max(width, height) <= 20 * min(width, height)
-                and has_decodable_photo_frame(path, png=png)
-            ):
-                post.media_type = "image"
+        if is_valid_telegram_photo(data, png=asset.content_type == "image/png"):
+            post.media_type = "image"
     except (OSError, RuntimeError, ValidationError):
         # Classification failed before dispatch. Keep the existing document route.
         return

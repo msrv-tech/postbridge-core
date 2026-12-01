@@ -1,5 +1,8 @@
 """Native article delivery tests with no real provider or media network calls."""
 
+from email import policy
+from email.parser import BytesParser
+import json
 from urllib.parse import parse_qs
 
 import httpx
@@ -20,6 +23,7 @@ from postbridge.integrations.max.publisher import MaxPublisher
 from postbridge.integrations.telegram.publisher import TelegramPublisher
 from postbridge.integrations.vk.publisher import VKPublisher
 from postbridge.integrations.x.publisher import XPublisher
+from tests.test_telegram_managed_photo_integrity import _fixture_image
 
 MEDIA_URL = "https://postbridge.example.test/core/media/ee90a563-d6b0-4fe5-9f04-96a619bd98bd"
 JPEG = b"\xff\xd8\xffimage"
@@ -156,14 +160,23 @@ def test_max_native_attachment_and_bounded_not_ready_retry(monkeypatch, payload,
         calls.append(url)
         assert kw["allow_redirects"] is False
         if url.endswith("/uploads"):
+            if kind == "cover":
+                assert kw["params"] == {"type": "image"}
+                return Reply(200, {"url": "https://iu.oneme.ru/uploadImage?r=fixture"})
             assert kw["params"] == {"type": "video"}
             return Reply(200, {"url": "https://omub.okcdn.ru/upload.do?sig=fixture", "token": "video-token"})
+        if "/uploadImage" in url:
+            assert kw["files"] == {"data": ("postbridge-media.jpg", JPEG, "image/jpeg")}
+            assert kw["headers"] == {"Authorization": "test-token"}
+            return Reply(200, {"photos": {"photo-id": {"token": "image-token"}}})
         if "/upload.do" in url:
             assert kw["files"] == {"data": ("postbridge-media.mp4", MP4, "video/mp4")}
             return Reply(200, text="<retval>1</retval>")
         assert url.endswith("/messages")
         if kind == "cover":
-            assert kw["json"]["attachments"] == [{"type": "image", "payload": {"url": MEDIA_URL}}]
+            assert kw["json"]["attachments"] == [{"type": "image", "payload": {"token": "image-token"}}]
+            return Reply(200, {"message": {"recipient": {"chat_id": -1234},
+                                          "body": {"mid": "mx-123", "attachments": [{"type": "image"}]}}})
         else:
             assert kw["json"]["attachments"] == [{"type": "video", "payload": {"token": "video-token"}}]
             if calls.count(url) == 1:
@@ -175,22 +188,85 @@ def test_max_native_attachment_and_bounded_not_ready_retry(monkeypatch, payload,
     creds = MaxCredentials(base_url="https://platform-api2.max.ru", token="test-token")
     assert MaxPublisher().publish_post("-1234", make(kind), creds) == "mx-123"
     assert sum(url.endswith("/messages") for url in calls) == (1 if kind == "cover" else 2)
-    assert reads == ([] if kind == "cover" else [("video", len(MP4))])
+    assert reads == ([("cover", len(JPEG))] if kind == "cover" else [("video", len(MP4))])
 
 
-def test_max_does_not_retry_lost_final_ack(monkeypatch, payload):
+@pytest.mark.parametrize("outcome", ["lost_ack", "not_ready", "wrong_chat", "wrong_attachment", "missing_mid"])
+def test_max_image_sends_final_message_at_most_once(monkeypatch, payload, outcome):
     make, _ = payload
     calls = []
 
     def send(url, **kw):
         calls.append(url)
-        raise requests.ReadTimeout("Stub lost final ACK")
+        response = requests.Response()
+        response.status_code = 200
+        if url.endswith("/uploads"):
+            body = {"url": "https://iu.oneme.ru/uploadImage?apiToken=fixture"}
+        elif "/uploadImage?" in url:
+            body = {"photos": {"fixture-photo": {"token": "image-token"}}}
+        elif outcome == "lost_ack":
+            raise requests.ReadTimeout("Stub lost final ACK")
+        elif outcome == "not_ready":
+            response.status_code = 400
+            body = {"code": "attachment.not.ready"}
+        else:
+            body = {"message": {
+                "recipient": {"chat_id": -9999 if outcome == "wrong_chat" else -1234},
+                "body": {"mid": None if outcome == "missing_mid" else "mid-123",
+                         "attachments": [{"type": "file" if outcome == "wrong_attachment" else "image"}]},
+            }}
+        response._content = json.dumps(body).encode()
+        return response
+
+    monkeypatch.setattr("postbridge.integrations.max.publisher.requests.post", send)
+    publisher, creds = MaxPublisher(), MaxCredentials(base_url="https://max.test", token="test")
+    if outcome in {"lost_ack", "not_ready"}:
+        with pytest.raises(ExternalApiError) as error:
+            publisher.publish_post("-1234", make("cover"), creds)
+        if outcome == "lost_ack":
+            assert "publication_outcome" not in error.value.details
+        else:
+            assert error.value.code == "EXTERNAL_API_MAX_MEDIA_NOT_READY"
+            assert error.value.details["publication_outcome"] == "not_sent"
+    else:
+        assert publisher.publish_post("-1234", make("cover"), creds) is None
+    assert calls == ["https://max.test/uploads", "https://iu.oneme.ru/uploadImage?apiToken=fixture", "https://max.test/messages"]
+
+
+@pytest.mark.parametrize(("upload_url", "upload_status", "body", "count"), [
+    ("https://iu.oneme.ru.example.test/uploadImage?r=fixture", 200, {}, 1),
+    ("http://iu.oneme.ru/uploadImage?r=fixture", 200, {}, 1),
+    ("https://iu.oneme.ru/other?r=fixture", 200, {}, 1),
+    ("https://iu.oneme.ru/uploadImage?r=fixture", 302, {"photos": {"id": {"token": "image"}}}, 2),
+    ("https://iu.oneme.ru/uploadImage?r=fixture", 200, {"token": "not-an-image-upload-receipt"}, 2),
+    ("https://iu.oneme.ru/uploadImage?r=fixture", 200, {"photos": {"id": {}, "other": {"token": "ambiguous"}}}, 2),
+])
+def test_max_image_rejects_bad_upload_session_or_receipt_without_posting(
+    monkeypatch, payload, upload_url, upload_status, body, count,
+):
+    make, _ = payload
+    calls = []
+
+    def send(url, **kw):
+        assert kw["allow_redirects"] is False
+        calls.append(url)
+        response = requests.Response()
+        if url.endswith("/uploads"):
+            response.status_code = 200
+            response._content = json.dumps({"url": upload_url}).encode()
+        else:
+            assert url == upload_url
+            response.status_code = upload_status
+            response._content = json.dumps(body).encode()
+        return response
 
     monkeypatch.setattr("postbridge.integrations.max.publisher.requests.post", send)
     with pytest.raises(ExternalApiError) as error:
         MaxPublisher().publish_post("-1234", make("cover"), MaxCredentials(base_url="https://max.test", token="test"))
-    assert "publication_outcome" not in error.value.details
-    assert calls == ["https://max.test/messages"]
+    assert error.value.code == "EXTERNAL_API_MAX_MEDIA_UPLOAD_ERROR"
+    assert error.value.details["publication_outcome"] == "not_sent"
+    assert len(calls) == count
+    assert not any(url.endswith("/messages") for url in calls)
 
 
 @pytest.mark.parametrize("kind", ["cover", "video"])
@@ -231,7 +307,6 @@ def test_bluesky_embeds_only_ready_native_blob(monkeypatch, payload, kind):
             assert request.content == JPEG and request.headers["content-type"] == "image/jpeg"
             return httpx.Response(200, json={"blob": blob})
         assert endpoint == "com.atproto.repo.createRecord"
-        import json
         embed = json.loads(request.content)["record"]["embed"]
         assert embed == ({"$type": "app.bsky.embed.video", "video": blob} if kind == "video"
                          else {"$type": "app.bsky.embed.images", "images": [{"alt": "", "image": blob}]})
@@ -254,6 +329,60 @@ def test_no_native_media_url_fetch_or_fallback_for_unmanaged_attachment(monkeypa
     with pytest.raises(ExternalApiError) as error:
         TelegramPublisher().publish_post("@stub", post, TelegramCredentials(bot_token="test"))
     assert error.value.details["publication_outcome"] == "not_sent"
+
+
+@pytest.mark.parametrize(("codec", "mime", "extension"), [("mjpeg", "image/jpeg", "jpg"), ("png", "image/png", "png")])
+def test_telegram_article_photo_is_a_native_multipart_upload(monkeypatch, codec, mime, extension):
+    photo = _fixture_image(codec)
+    calls = []
+
+    def handle(request):
+        calls.append(request.url.path)
+        assert request.method == "POST"
+        assert request.url.host == "api.telegram.org" and request.url.path.endswith("/sendPhoto")
+        content_type = request.headers["content-type"]
+        wire = f"Content-Type: {content_type}\r\n\r\n".encode() + request.content
+        parts = {part.get_param("name", header="content-disposition"): part
+                 for part in BytesParser(policy=policy.default).parsebytes(wire).iter_parts()}
+        assert set(parts) == {"chat_id", "caption", "photo"}
+        assert parts["chat_id"].get_payload(decode=True) == b"@stub"
+        assert parts["caption"].get_payload(decode=True) == b"Caption\n\nhttps://article.example.test"
+        assert parts["photo"].get_filename() == f"postbridge-media.{extension}"
+        assert parts["photo"].get_content_type() == mime
+        assert parts["photo"].get_payload(decode=True) == photo
+        assert MEDIA_URL.encode() not in request.content
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 12}})
+
+    mock_httpx(monkeypatch, "telegram", handle)
+    def read(key, *, max_bytes):
+        assert (key, max_bytes) == ("managed-cover", len(photo))
+        return photo
+    monkeypatch.setattr("postbridge.integrations.media_download.read_media_object", read)
+    post = PostPayload("article", "Caption", media_url=MEDIA_URL, link_url="https://article.example.test",
+                       article_media={MEDIA_URL: ManagedPostMedia("managed-cover", mime, len(photo))})
+    assert TelegramPublisher().publish_post("@stub", post, TelegramCredentials(bot_token="test")) == "12"
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("damage", ["oversize", "truncated"])
+def test_telegram_rejects_bad_managed_photo_before_sending(monkeypatch, damage):
+    thumbnail = _fixture_image("mjpeg")[:-2]
+    size = 10_000_001 if damage == "oversize" else len(thumbnail)
+    reads = []
+    def read(key, *, max_bytes):
+        reads.append(max_bytes)
+        return thumbnail
+    monkeypatch.setattr("postbridge.integrations.media_download.read_media_object", read)
+    monkeypatch.setattr(TelegramPublisher, "_request_bot_api",
+                        lambda *args, **kwargs: pytest.fail("A bad managed photo must not reach Telegram"))
+    post = PostPayload("article", "Caption", media_url=MEDIA_URL,
+                       article_media={MEDIA_URL: ManagedPostMedia("cover", "image/jpeg", size)})
+    with pytest.raises(ExternalApiError) as error:
+        TelegramPublisher().publish_post("@stub", post, TelegramCredentials(bot_token="test"))
+    suffix = "TOO_LARGE" if damage == "oversize" else "INVALID"
+    assert error.value.code == f"EXTERNAL_API_TELEGRAM_MEDIA_{suffix}"
+    assert error.value.details["publication_outcome"] == "not_sent"
+    assert reads == ([] if damage == "oversize" else [len(thumbnail)])
 
 
 def test_vk_without_user_upload_token_and_x_media_scope_do_not_send_text(monkeypatch, payload):

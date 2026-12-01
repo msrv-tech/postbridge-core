@@ -4,6 +4,7 @@ import io
 import logging
 import re
 import time
+from collections import Counter
 from urllib.parse import urlparse
 
 import requests
@@ -15,6 +16,8 @@ from postbridge.domain.models import PostPayload
 from postbridge.integrations.media_download import article_media_error, article_media_type, media_urls, read_article_media
 
 logger = logging.getLogger(__name__)
+
+_IMAGE_UPLOAD_MAX_BYTES = 50_000_000
 
 _UPLOAD_TYPE_BY_EXT: dict[str, str] = {
     "jpg": "image",
@@ -66,10 +69,12 @@ class MaxPublisher:
         }
         body = self._build_message_body(creds, payload)
         params = {"chat_id": chat_id}
+        attachments = body.get("attachments") or []
+        article_image = payload.article_media is not None and any(item["type"] == "image" for item in attachments)
 
         try:
-            if payload.article_media is not None and body.get("attachments"):
-                response = self._send_article_message(url, params, body, headers)
+            if payload.article_media is not None and attachments:
+                response = self._send_article_message(url, params, body, headers, send_once=article_image)
             else:
                 response = requests.post(url, params=params, json=body, headers=headers,
                                          timeout=self.settings.max_api_timeout_seconds)
@@ -96,6 +101,8 @@ class MaxPublisher:
             ) from exc
 
         data = response.json()
+        if article_image:
+            return self._article_image_message_id(data, chat_id, attachments)
         if not isinstance(data, dict):
             return None
         msg = data.get("message")
@@ -113,8 +120,8 @@ class MaxPublisher:
             return str(mid)
         return None
 
-    def _send_article_message(self, url, params, body, headers):
-        for delay in (1, 2, 4, None):
+    def _send_article_message(self, url, params, body, headers, *, send_once=False):
+        for delay in ((None,) if send_once else (1, 2, 4, None)):
             response = requests.post(url, params=params, json=body, headers=headers,
                                      timeout=self.settings.max_api_timeout_seconds, allow_redirects=False)
             if response.status_code in {400, 409, 422}:
@@ -131,6 +138,53 @@ class MaxPublisher:
             if not 200 <= response.status_code < 300:
                 raise requests.HTTPError("Unexpected MAX response", response=response)
             return response
+
+    @staticmethod
+    def _article_image_message_id(data, chat_id, requested) -> str | None:
+        message = data.get("message") if isinstance(data, dict) else None
+        if not isinstance(message, dict):
+            return None
+        recipient, body = message.get("recipient"), message.get("body")
+        if not isinstance(recipient, dict) or recipient.get("chat_id") != chat_id or not isinstance(body, dict):
+            return None
+        mid, attachments = body.get("mid"), body.get("attachments")
+        if not isinstance(mid, str) or not mid.strip() or not isinstance(attachments, list):
+            return None
+        if any(not isinstance(item, dict) or not isinstance(item.get("type"), str) for item in attachments):
+            return None
+        acknowledged = Counter(item["type"] for item in attachments if item["type"] != "share")
+        expected = Counter(item["type"] for item in requested)
+        return mid if acknowledged == expected else None
+
+    def _upload_article_image(self, creds: MaxCredentials, payload: PostPayload, url: str) -> str:
+        media = read_article_media(payload, url, source="max", max_bytes=_IMAGE_UPLOAD_MAX_BYTES)
+        auth = {"Authorization": creds.token}
+        try:
+            response = requests.post(f"{creds.base_url.rstrip('/')}/uploads", params={"type": "image"},
+                                     headers=auth, timeout=15, allow_redirects=False)
+            if response.status_code != 200:
+                raise ValueError("Unexpected MAX image upload initialization response")
+            upload = response.json()
+            destination = urlparse(upload["url"])
+            if (destination.scheme != "https" or destination.netloc != "iu.oneme.ru"
+                    or destination.path != "/uploadImage" or not destination.query or destination.fragment):
+                raise ValueError("Unexpected MAX image upload destination")
+            response = requests.post(
+                destination.geturl(), headers=auth, files={"data": (media.filename, media.data, media.content_type)},
+                timeout=60, allow_redirects=False,
+            )
+            if response.status_code != 200:
+                raise ValueError("Unexpected MAX image upload response")
+            photos = response.json()["photos"]
+            if not isinstance(photos, dict) or len(photos) != 1:
+                raise ValueError("Unexpected MAX image upload receipt")
+            token = next(iter(photos.values()))["token"]
+            if not isinstance(token, str) or not token.strip():
+                raise ValueError("Missing MAX image token")
+        except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
+            # The signed upload destination must not enter the delivery log.
+            raise article_media_error("max", "UPLOAD_ERROR", "Could not upload native image to MAX") from None
+        return token
 
     def _upload_article_video(self, creds: MaxCredentials, payload: PostPayload, url: str) -> str:
         media = read_article_media(payload, url, source="max", max_bytes=50_000_000)
@@ -283,7 +337,7 @@ class MaxPublisher:
                 if article_media_type(payload, url, source="max") == "video/mp4":
                     attachments.append({"type": "video", "payload": {"token": self._upload_article_video(creds, payload, url)}})
                 else:
-                    attachments.append({"type": "image", "payload": {"url": url}})
+                    attachments.append({"type": "image", "payload": {"token": self._upload_article_image(creds, payload, url)}})
             return {"text": text, **({"attachments": attachments} if attachments else {})}
 
         urls: list[str] = []
