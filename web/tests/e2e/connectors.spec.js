@@ -554,6 +554,112 @@ async function mockPilotEditor(page, post) {
   })
 }
 
+for (const locale of ['ru', 'en']) test(`WooCommerce pilot ${locale} localizes the workspace flow and masks both Read credentials`, async ({ page }) => {
+  const copy = locale === 'ru' ? {
+    url: 'HTTPS-адрес магазина', connect: 'Подключить с ключом Read', search: 'Поиск товара', find: 'Найти товары',
+    noProducts: 'Товары не найдены.', failed: 'Не удалось выполнить запрос.', product: 'Товар',
+    variation: 'Вариант', price: 'Цена не указана', stock: 'Остаток · 0', create: 'Создать черновик',
+    retry: 'Повторить запрос', same: 'Повтор вернул тот же черновик.', photo: 'Фото импортировано',
+    open: 'Открыть черновик в редакторе', disconnect: 'Отключить магазин',
+  } : {
+    url: 'Store HTTPS URL', connect: 'Connect with a Read key', search: 'Search products', find: 'Find products',
+    noProducts: 'No products found.', failed: 'The request failed.', product: 'Product',
+    variation: 'Variation', price: 'Price unavailable', stock: 'Stock · 0', create: 'Create draft',
+    retry: 'Retry request', same: 'The retry returned the same draft.', photo: 'Photo imported',
+    open: 'Open draft in editor', disconnect: 'Disconnect store',
+  }
+  const store = { id: 'woo-fixture', store_url: 'https://store.example.test', status: 'active' }
+  const fixture = { store_url: store.store_url, consumer_key: 'fixture-key', consumer_secret: 'fixture-secret' }
+  const base = pilotWorkspaceApi + '/woocommerce/connections'
+  const connection = base + '/' + store.id
+  const post = { id: 'woo-fixture-draft', title: 'Canvas bag', content_md: 'Canvas bag from the storefront', status: 'draft' }
+  const writes = []
+  let connected = false
+  await mockApi(page, { authenticated: true, locale })
+  await mockPilotEditor(page, post)
+  await page.route('**/woocommerce/connections**', async route => {
+    const request = route.request()
+    const { pathname, searchParams } = new URL(request.url())
+    if (pathname === base && request.method() === 'GET') return route.fulfill({ json: { items: connected ? [store] : [] } })
+    if (pathname === base && request.method() === 'POST') {
+      expect(request.postDataJSON()).toEqual(fixture)
+      connected = true
+      return route.fulfill({ json: store, status: 201 })
+    }
+    if (pathname === connection + '/products') {
+      switch (searchParams.get('search')) {
+        case 'missing': return route.fulfill({ json: { items: [] } })
+        case 'offline': return route.abort('failed')
+        case 'refused': return route.fulfill({ status: 403, json: { code: 'WOO_READ_REFUSED' } })
+        default: return route.fulfill({ json: { items: [{ id: '42', type: 'variable', name: post.title }] } })
+      }
+    }
+    if (pathname === connection + '/products/42/variations') {
+      return route.fulfill({ json: { items: [{ id: '42:101', name: 'Large' }] } })
+    }
+    if (pathname === connection + '/selection/42%3A101') {
+      return route.fulfill({ json: { id: '42:101', name: 'Canvas bag · Large', price: null, stock: { quantity: 0 } } })
+    }
+    if (pathname === connection + '/drafts' && request.method() === 'POST') {
+      writes.push(request.postDataJSON())
+      return route.fulfill({ json: { ...draftResult(post.id), photo_status: 'imported' } })
+    }
+    if (pathname === connection && request.method() === 'DELETE') {
+      connected = false
+      return route.fulfill({ json: { status: 'revoked' } })
+    }
+    return route.fulfill({ status: 403, json: { code: 'ACCESS_DENIED' } })
+  })
+
+  await page.goto(pilotCatalogPath)
+  const pilot = page.getByRole('region', { name: 'WooCommerce' })
+  await expect(pilot.getByRole('heading', { name: 'WooCommerce' })).toBeVisible()
+  await pilot.getByLabel(copy.url).fill(fixture.store_url)
+  const key = pilot.getByLabel('Consumer Key')
+  const secret = pilot.getByLabel('Consumer Secret')
+  await expect(key).toHaveAttribute('type', 'password')
+  await expect(secret).toHaveAttribute('type', 'password')
+  await key.fill(fixture.consumer_key)
+  await secret.fill(fixture.consumer_secret)
+  await pilot.getByRole('button', { name: copy.connect }).click()
+  await expect(pilot.getByText(store.store_url)).toBeVisible()
+  await expect(key).toHaveCount(0)
+  await expect(secret).toHaveCount(0)
+  const search = async text => {
+    await pilot.getByLabel(copy.search).fill(text)
+    await pilot.getByRole('button', { name: copy.find }).click()
+  }
+  const status = pilot.getByRole('status')
+  await search('missing')
+  await expect(status).toHaveText(copy.noProducts)
+  await search('offline')
+  await expect(status).toHaveText(copy.failed)
+  await search('refused')
+  await expect(status).toHaveText('WOO_READ_REFUSED')
+  await search('bag')
+  await pilot.getByRole('combobox', { name: copy.product, exact: true }).selectOption('42')
+  await pilot.getByRole('combobox', { name: copy.variation, exact: true }).selectOption('42:101')
+  await expect(pilot.getByText(copy.price, { exact: true })).toBeVisible()
+  await expect(pilot.getByText(copy.stock, { exact: true })).toBeVisible()
+  await pilot.getByRole('button', { name: copy.create }).click()
+  await expect(pilot.getByText(copy.photo)).toBeVisible()
+  await pilot.getByRole('button', { name: copy.retry }).click()
+  await expect(status).toHaveText(copy.same)
+  expect(writes).toEqual([
+    { product_id: '42:101', idempotency_key: expect.any(String) },
+    writes[0],
+  ])
+  await pilot.getByRole('link', { name: copy.open }).click()
+  await expect(page).toHaveURL(draftResult(post.id).route)
+  await expect(page.locator('.w-md-editor textarea').first()).toHaveValue(post.content_md)
+  await page.goBack()
+  await pilot.getByRole('button', { name: copy.disconnect }).click()
+  await expect(pilot.getByLabel(copy.url)).toBeVisible()
+  await expect(key).toHaveValue('')
+  await expect(secret).toHaveValue('')
+  expect(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).not.toContain(fixture.consumer_secret)
+})
+
 test('private pilot WB picks an exact size, reviews verified price, retries a single draft and returns from the editor', async ({ page }) => {
   const connectionId = 'wb-test-33'
   await showPilotCatalog(page, () => [pilotFixture(wbPilot, [connectionId])])

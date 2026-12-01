@@ -9,8 +9,7 @@ function connectionPath(workspaceId) {
 }
 
 function WooCommerceWorkspace({ path, workspaceId, initial }) {
-  const { locale } = useI18n()
-  const label = (ru, en) => locale === 'ru' ? ru : en
+  const { t } = useI18n()
   const [connections, setConnections] = useState(initial)
   const [connectionId, setConnectionId] = useState(initial[0]?.id || '')
   const [products, setProducts] = useState([])
@@ -31,7 +30,7 @@ function WooCommerceWorkspace({ path, workspaceId, initial }) {
     setBusy(true)
     setStatus('')
     try { await action() } catch (error) {
-      setStatus(error.code || label('Не удалось выполнить запрос.', 'The request failed.'))
+      setStatus(error.code || t('wooCommercePilot.requestFailed'))
     } finally {
       pending.current = false
       setBusy(false)
@@ -72,7 +71,7 @@ function WooCommerceWorkspace({ path, workspaceId, initial }) {
       setFacts(null)
       const result = await api(route + '/products?' + new URLSearchParams({ search: query }))
       setProducts(result.items)
-      if (!result.items.length) setStatus(label('Товары не найдены.', 'No products found.'))
+      if (!result.items.length) setStatus(t('wooCommercePilot.noProducts'))
     })
   }
 
@@ -91,7 +90,7 @@ function WooCommerceWorkspace({ path, workspaceId, initial }) {
     }
     const result = await api(route + '/products/' + encodeURIComponent(id) + '/variations')
     setVariants(result.items)
-    if (!result.items.length) setStatus(label('Варианты не найдены.', 'No variations found.'))
+    if (!result.items.length) setStatus(t('wooCommercePilot.noVariations'))
   })
 
   const saveDraft = () => run(async () => {
@@ -109,62 +108,62 @@ function WooCommerceWorkspace({ path, workspaceId, initial }) {
     const repeated = Boolean(operation.current.post)
     operation.current.post = post
     setDraft({ post, photo: result.photo_status, selection: facts.id })
-    if (repeated) setStatus(label('Повтор вернул тот же черновик.', 'The retry returned the same draft.'))
+    if (repeated) setStatus(t('wooCommercePilot.sameDraft'))
   })
 
-  return <section className="connector-detail-section commerce-pilot">
-    <h2>WooCommerce</h2>
+  return <section className="connector-detail-section commerce-pilot" aria-label={t('wooCommercePilot.title')}>
+    <h2>{t('wooCommercePilot.title')}</h2>
     {!connection ? <form className="commerce-pilot-fields" onSubmit={submitConnection}>
-      <label>{label('HTTPS-адрес магазина', 'Store HTTPS URL')}<input name="store_url" type="url" required maxLength={512} /></label>
-      <label>Consumer Key<input name="consumer_key" type="password" autoComplete="off" required maxLength={43} /></label>
-      <label>Consumer Secret<input name="consumer_secret" type="password" autoComplete="off" required maxLength={43} /></label>
-      <button type="submit" className="btn" disabled={busy}>{label('Подключить с ключом Read', 'Connect with a Read key')}</button>
+      <label>{t('wooCommercePilot.storeUrl')}<input name="store_url" type="url" required maxLength={512} /></label>
+      <label>{t('wooCommercePilot.consumerKey')}<input name="consumer_key" type="password" autoComplete="off" required maxLength={43} /></label>
+      <label>{t('wooCommercePilot.consumerSecret')}<input name="consumer_secret" type="password" autoComplete="off" required maxLength={43} /></label>
+      <button type="submit" className="btn" disabled={busy}>{t('wooCommercePilot.connect')}</button>
     </form> : <>
-      {connections.length > 1 && <label>{label('Магазин', 'Store')}
+      {connections.length > 1 && <label>{t('wooCommercePilot.store')}
         <select value={connectionId} disabled={busy} onChange={event => chooseConnection(event.target.value)}>
           {connections.map(item => <option key={item.id} value={item.id}>{item.store_url}</option>)}
         </select>
       </label>}
       <p>{connection.store_url}</p>
       <form className="commerce-pilot-fields" onSubmit={loadProducts}>
-        <label>{label('Поиск товара', 'Search products')}<input name="search" maxLength={100} /></label>
-        <button type="submit" className="btn btn-secondary" disabled={busy}>{label('Найти товары', 'Find products')}</button>
+        <label>{t('wooCommercePilot.search')}<input name="search" maxLength={100} /></label>
+        <button type="submit" className="btn btn-secondary" disabled={busy}>{t('wooCommercePilot.find')}</button>
       </form>
-      {products.length > 0 && <label>{label('Товар', 'Product')}
+      {products.length > 0 && <label>{t('wooCommercePilot.product')}
         <select value={product} disabled={busy} onChange={event => chooseProduct(event.target.value)}>
-          <option value="">{label('Выберите товар', 'Choose a product')}</option>
+          <option value="">{t('wooCommercePilot.chooseProduct')}</option>
           {products.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select>
       </label>}
-      {variants.length > 0 && <label>{label('Вариант', 'Variation')}
+      {variants.length > 0 && <label>{t('wooCommercePilot.variation')}
         <select disabled={busy} value={facts?.id || ''} onChange={event => {
           const id = event.target.value
           setFacts(null)
           run(() => readSelection(id))
         }}>
-          <option value="">{label('Выберите вариант', 'Choose a variation')}</option>
+          <option value="">{t('wooCommercePilot.chooseVariation')}</option>
           {variants.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select>
       </label>}
       {facts && <div className="commerce-pilot-product">
         <h3>{facts.name}</h3>
-        <p>{facts.price?.amount != null ? `${facts.price.amount} ${facts.price.currency}` : label('Цена не указана', 'Price unavailable')}</p>
-        <p>{label('Остаток', 'Stock')} · {facts.stock?.quantity ?? label('не указан', 'unavailable')}</p>
+        <p>{facts.price?.amount != null ? `${facts.price.amount} ${facts.price.currency}` : t('wooCommercePilot.priceUnavailable')}</p>
+        <p>{t('wooCommercePilot.stock', { value: facts.stock?.quantity ?? t('wooCommercePilot.stockUnavailable') })}</p>
         <button type="button" className="btn" disabled={busy} onClick={saveDraft}>
-          {draft?.selection === facts.id ? label('Повторить запрос', 'Retry request') : label('Создать черновик', 'Create draft')}
+          {t(draft?.selection === facts.id ? 'wooCommercePilot.retry' : 'wooCommercePilot.createDraft')}
         </button>
       </div>}
-      <p>{label('Ключ Read отзывается в WooCommerce. После отзыва обновите список товаров.', 'Revoke the Read key in WooCommerce, then reload the product list.')}</p>
+      <p>{t('wooCommercePilot.revokeReadKey')}</p>
       <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => run(async () => {
         await api(route, { method: 'DELETE' })
         const remaining = connections.filter(item => item.id !== connectionId)
         setConnections(remaining)
         chooseConnection(remaining[0]?.id || '')
-      })}>{label('Отключить магазин', 'Disconnect store')}</button>
+      })}>{t('wooCommercePilot.disconnect')}</button>
     </>}
     {draft && <p><Link to={`/workspaces/${encodeURIComponent(workspaceId)}/content/${encodeURIComponent(draft.post)}`}>
-      {label('Открыть черновик в редакторе', 'Open draft in editor')}
-    </Link> · {draft.post} · {draft.photo === 'imported' ? label('Фото импортировано', 'Photo imported') : label('Фото недоступно', 'Photo unavailable')}</p>}
+      {t('wooCommercePilot.openDraft')}
+    </Link> · {draft.post} · {t(draft.photo === 'imported' ? 'wooCommercePilot.photoImported' : 'wooCommercePilot.photoUnavailable')}</p>}
     <p role="status">{status}</p>
   </section>
 }
