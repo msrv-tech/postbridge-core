@@ -3,6 +3,7 @@ import { Link, useParams, useSearchParams } from 'react-router-dom'
 import AppShell from '../components/AppShell'
 import CommercePilot from '../components/CommercePilot'
 import CommerceMarketer from '../components/CommerceMarketer'
+import WooCommercePilot from '../components/WooCommercePilot'
 import PublicLayout from '../components/PublicLayout'
 import { ConnectorAgentLinks, ConnectorAvailability, ConnectorGroups, ConnectorLogo, ConnectorPersonalConnection, ConnectorProtocol, ConnectorReadiness, ConnectorRoadmap, connectorPath } from '../components/ConnectorCatalog'
 import { getPublicExternalAppManifest } from '../adapters/externalApps'
@@ -156,6 +157,7 @@ export default function Connectors() {
             </article>
             : <div><h2>{t('connectors.notFound')}</h2><p className="muted">{t('connectors.notFound.text')}</p><Link className="connector-back" to={workspaceId ? `/workspaces/${encodeURIComponent(workspaceId)}/connectors` : '/connectors'}>{t('connectors.all')}</Link></div>
             : <>
+              {workspaceId && actorId && <WooCommercePilot key={`${workspaceId}/${actorId}`} workspaceId={workspaceId} />}
               {!items.length && !pilots.length && !sources.length && <p className="muted">{t('connectors.empty')}</p>}
               {sources.length > 0 && <section className="connector-detail-section" aria-labelledby="workspace-commerce-marketers">
                 <h2 id="workspace-commerce-marketers">{t('commerceMarketer.title')}</h2>
