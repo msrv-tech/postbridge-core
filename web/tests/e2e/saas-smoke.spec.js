@@ -2186,7 +2186,7 @@ async function mockMetaOwner(page, { locale = 'en', theme = 'dark', ignoreAbort 
 }
 
 for (const locale of ['en', 'ru']) {
-  test(`Meta owner inventory ${locale}: no-workspace account navigation, stable native IDs and local marks`, async ({ page, context }, testInfo) => {
+  test(`Meta owner inventory ${locale}: workspace entry and legacy link with stable native IDs and local marks`, async ({ page, context }, testInfo) => {
     const theme = locale === 'en' ? 'light' : 'dark'
     const state = await mockMetaOwner(page, { locale, theme })
     const hostile = '<img src="https://attacker.invalid/x" onerror="alert(1)">'
@@ -2194,6 +2194,10 @@ for (const locale of ['en', 'ru']) {
     await page.goto('/home')
     await expect(page.locator('#platforms [data-provider-id]')).toHaveCount(13)
     await page.locator('.public-nav').getByRole('link', { name: locale === 'en' ? 'Log in' : 'Войти', exact: true }).click()
+    await expect(page).toHaveURL(/\/settings$/)
+    await expect(page.getByRole('button', { name: locale === 'en' ? 'Create workspace' : 'Создать воркспейс', exact: true })).toBeVisible()
+    expect(state.calls).toEqual([])
+    await page.goto('/settings/meta-connections')
     await expect(page).toHaveURL(/\/settings\/meta-connections$/)
     await expect(metaCards(page)).toHaveCount(3)
     await expect(page.getByRole('heading', { name: locale === 'en' ? 'Meta connections' : 'Подключения Meta', exact: true })).toBeVisible()
@@ -2228,14 +2232,121 @@ for (const locale of ['en', 'ru']) {
   })
 }
 
-test('Meta owner inventory is linked from Channels outside the workspace menu', async ({ page }) => {
-  const state = await mockMetaOwner(page)
-  state.users['owner-a'] = { ...saasUser, user_id: 'owner-a' }
-  await page.goto(`/workspaces/${saasUser.workspaces[0].id}/channels`)
-  await expect(page.locator('.app-nav a[href="/settings/meta-connections"]')).toHaveCount(0)
-  await page.getByRole('link', { name: 'Meta connections', exact: true }).click()
-  await expect(page).toHaveURL(/\/settings\/meta-connections$/)
-  await expect(metaCards(page)).toHaveCount(1)
+const metaTestDisabled = new Set(String(process.env.VITE_POSTBRIDGE_DISABLED_PLATFORMS || '')
+  .split(/[;,]/).map(platform => platform.trim().toLowerCase()))
+
+async function mockMetaChannelPage(page, options, platform) {
+  const state = await mockMetaOwner(page, options)
+  state.users['owner-a'] = { ...metaOwner('owner-a'), workspaces: saasUser.workspaces }
+  const channel = { id: 'my-meta-channel', user_id: 'owner-a', platform, title: 'Studio channel',
+    platform_channel_id: '17841400000000000129', status: 'active', can_read: false, can_write: true,
+    credentials_ref: 'fixture-private-credential', core_channel_id: 'fixture-private-core',
+  }
+  const path = '/workspaces/ws-1/channels'
+  const registry = '/workspaces/ws-1/channel-registry'
+  const requests = []
+  await page.route(/\/workspaces\/ws-1\/(?:channel-registry(?:\/[^/?]+)?|dashboard\/(?:summary|jobs)|onboarding\/state|bridges)$/, route => {
+    if (route.request().isNavigationRequest()) return route.fallback()
+    const request = route.request()
+    const { pathname } = new URL(request.url())
+    const method = request.method()
+    requests.push({ path: pathname, method })
+    if (pathname === registry) return route.fulfill({ json: { items: [channel] } })
+    if (pathname === registry + '/' + channel.id && method === 'PATCH') {
+      expect(request.postDataJSON()).toEqual({ title: 'Updated channel', can_read: false, can_write: true })
+      return route.fulfill({ json: { ...channel, title: 'Updated channel' } })
+    }
+    if (pathname === registry + '/' + channel.id) return route.fulfill({ json: channel })
+    if (pathname === registry + '/foreign-account') return route.fulfill({ status: 404, json: { code: 'VALIDATION_CHANNEL_NOT_FOUND' } })
+    if (pathname === registry + '/foreign-response') return route.fulfill({ json: { ...channel, id: 'foreign-response',
+      user_id: 'owner-b', title: 'Foreign channel on the same asset' } })
+    if (pathname === registry + '/wrong-record') return route.fulfill({ json: channel })
+    return route.fulfill({ json: { items: [] } })
+  })
+  return { state, channel, path, registry, requests }
+}
+
+for (const locale of ['en', 'ru']) test(`Meta in-channel ${locale} uses its exact record and preserves Add channel and regional policy`, async ({ page }, testInfo) => {
+  const ru = locale === 'ru'
+  const platform = ru ? 'instagram' : 'facebook'
+  const theme = ru ? 'dark' : 'light'
+  const disabled = metaTestDisabled.has(platform)
+  const { state, channel, path, registry, requests } = await mockMetaChannelPage(page, { locale, theme }, platform)
+  const editPath = `${path}/${channel.id}/edit`
+  const addLabel = ru ? 'Добавить канал' : 'Add channel'
+  const platformLabel = ru ? 'Платформа' : 'Platform'
+  const oauthLabel = ru ? 'Подключить Meta' : 'Connect Meta'
+  await page.goto(path)
+  await expect(page.locator('.channels-registry-list').getByText(channel.title)).toBeVisible()
+  await expect(page.locator('a[href="/settings/meta-connections"]')).toHaveCount(0)
+  await page.locator('.toolbar-actions').getByRole('link', { name: addLabel, exact: true }).click()
+  await expect(page).toHaveURL(path + '/add')
+  const platforms = page.getByRole('combobox', { name: platformLabel, exact: true })
+  await expect(platforms).toHaveValue('telegram')
+  if (disabled) await expect(platforms.locator(`option[value="${platform}"]`)).toHaveCount(0)
+  else {
+    await platforms.selectOption(platform)
+    await expect(page.getByRole('button', { name: oauthLabel, exact: true })).toBeVisible()
+  }
+  await page.goBack()
+  await page.locator(`a[href="${editPath}"]`).click()
+  await expect(page).toHaveURL(editPath)
+  const panel = page.getByRole('region', { name: ru ? 'Подключение Meta' : 'Meta connection' })
+  await expect(panel).toBeVisible()
+  await page.getByRole('button', { name: ru ? 'Скрыть помощника' : 'Hide assistant', exact: true }).click()
+  await expect(panel.getByText(channel.platform_channel_id, { exact: true })).toBeVisible()
+  await expect(panel.getByText(ru ? 'Сохранена' : 'Saved', { exact: true })).toBeVisible()
+  await expect(panel).not.toContainText(/fixture-private|owner-a/)
+  await expect(page.getByText('fixture-private-credential', { exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: oauthLabel, exact: true })).toHaveCount(0)
+  const save = page.getByRole('button', { name: ru ? 'Сохранить' : 'Save', exact: true })
+  if (disabled) {
+    await expect(page.getByRole('heading', { name: ru ? 'Сведения о канале' : 'Channel details', level: 1 })).toBeVisible()
+    await expect(panel).toContainText(ru ? 'В этом регионе управление каналом недоступно.' : 'Channel management is unavailable in this region.')
+    await expect(panel.getByRole('link')).toHaveCount(0)
+    await expect(save).toHaveCount(0)
+  } else {
+    await expect(panel).toContainText(ru ? 'Доступ Meta для этого воркспейса не подтверждён.' : 'Meta access for this workspace could not be verified.')
+    await expect(save).toBeVisible()
+  }
+  await page.screenshot({ path: testInfo.outputPath(`meta-channel-${locale}-${theme}-desktop.png`), fullPage: true })
+  await page.setViewportSize({ width: ru ? 320 : 390, height: 900 })
+  await expect(page.getByRole('button', { name: ru ? 'Открыть меню' : 'Open menu' })).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  await page.screenshot({ path: testInfo.outputPath(`meta-channel-${locale}-${theme}-mobile.png`), fullPage: true })
+  await page.getByRole('button', { name: ru ? 'Открыть меню' : 'Open menu' }).click()
+  await expect(page.locator('a[href="/settings/meta-connections"]')).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  if (disabled) {
+    await page.goto(`${path}/add?platform=${platform}`)
+    await expect(platforms).toHaveValue('telegram')
+    await expect(page.getByRole('button', { name: oauthLabel, exact: true })).toHaveCount(0)
+  } else {
+    await panel.getByRole('link', { name: addLabel, exact: true }).click()
+    await expect(page).toHaveURL(`${path}/add?platform=${platform}`)
+    await expect(platforms).toHaveValue(platform)
+    await expect(page.getByRole('button', { name: oauthLabel, exact: true })).toBeVisible()
+    await page.goBack()
+    await page.locator('#edit-title').fill('Updated channel')
+    await save.click()
+    await expect(page).toHaveURL(path + '?success=channel_updated')
+  }
+  expect(requests.filter(request => request.method === 'PATCH')).toEqual(disabled ? [] : [{ path: registry + '/' + channel.id, method: 'PATCH' }])
+  expect(state.calls.filter(call => call.path.includes('meta-connections') || call.path.includes('/credentials/meta'))).toEqual([])
+  expect(state.errors).toEqual([])
+})
+
+test('Meta in-channel refuses missing, foreign-owner and wrong-record responses', async ({ page }) => {
+  const { state, path, requests } = await mockMetaChannelPage(page, { locale: 'en' }, 'instagram')
+  for (const id of ['foreign-account', 'foreign-response', 'wrong-record']) {
+    await page.goto(`${path}/${id}/edit`)
+    await expect(page.getByText('Channel not found', { exact: true })).toBeVisible()
+    await expect(page.getByRole('region', { name: 'Meta connection' })).toHaveCount(0)
+    await expect(page.getByText('Foreign channel on the same asset')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Save', exact: true })).toHaveCount(0)
+  }
+  expect(requests.filter(request => request.method !== 'GET')).toEqual([])
+  expect(state.calls.filter(call => call.path.includes('meta-connections') || call.path.includes('/credentials/meta'))).toEqual([])
 })
 
 test('Meta owner inventory ignores workspace selectors and never becomes a publication recipient', async ({ page }) => {

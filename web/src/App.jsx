@@ -124,7 +124,7 @@ function HomeRoute() {
   if (loading) return <LoadingSkeleton />;
   if (!user && isSelfhostMode()) return <Navigate to="/setup" replace />;
   if (!user) return <Home />;
-  if (!isSelfhostMode() && !user.workspaces?.length) return <Navigate to="/settings/meta-connections" replace />;
+  if (!isSelfhostMode() && !user.workspaces?.length) return <Navigate to="/settings" replace />;
   const params = new URLSearchParams(location.search);
   const explicitWorkspace = params.get('workspace');
   const hasExplicitWorkspace = user.workspaces?.some((workspace) => workspace.id === explicitWorkspace);

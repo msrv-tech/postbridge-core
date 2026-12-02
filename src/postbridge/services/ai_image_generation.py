@@ -23,6 +23,7 @@ class ImageGenerationResult:
     data: bytes
     content_type: str
     usage_tokens_charged: int
+    external_request_id: str | None = None
 
 
 DEFAULT_POST_IMAGE_STYLE_PROMPT = """

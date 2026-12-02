@@ -1,5 +1,22 @@
 import { api, isSelfhostMode } from './apiClient'
 
+function normalizePlatformId(value) {
+  const platform = String(value || '').trim().toLowerCase()
+  return platform === 'twitter' ? 'x' : platform
+}
+
+const disabledPlatforms = new Set(
+  String(import.meta.env.VITE_POSTBRIDGE_DISABLED_PLATFORMS || '').split(/[;,]/).map(normalizePlatformId).filter(Boolean),
+)
+
+export function isChannelPlatformEnabled(platform) {
+  return !disabledPlatforms.has(normalizePlatformId(platform))
+}
+
+export function isMetaChannelPlatform(platform) {
+  return platform === 'facebook' || platform === 'instagram'
+}
+
 const inventoryFields = ['id', 'platform', 'platform_channel_id', 'title', 'state', 'usable']
 const exactFields = (value, fields) => value && typeof value === 'object' && !Array.isArray(value)
   && Object.keys(value).length === fields.length && fields.every(key => Object.hasOwn(value, key))
@@ -40,8 +57,8 @@ export function listWorkspaceChannels(workspaceId) {
   return api(`/workspaces/${workspaceId}/channels`)
 }
 
-export function getChannelRegistryItem(workspaceId, channelId) {
-  return api(`/workspaces/${workspaceId}/channel-registry/${channelId}`)
+export function getChannelRegistryItem(workspaceId, channelId, { signal } = {}) {
+  return api(`/workspaces/${encodeURIComponent(workspaceId)}/channel-registry/${encodeURIComponent(channelId)}`, { signal, cache: 'no-store' })
 }
 
 export function createChannelRegistryItem(workspaceId, payload) {

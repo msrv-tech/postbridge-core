@@ -147,6 +147,7 @@ def _check_assets(session: Session, tenant_id: str, scenes: list[dict]):
 
 def project_payload(session: Session, project: VideoProjectOrm) -> dict:
     from postbridge.models.domain import VideoPostDraftOrm
+    from postbridge.services.video_image_generation import operation_payloads
     from postbridge.services.video_post_drafts import draft_payload
     revisions = session.scalars(select(VideoRevisionOrm).where(VideoRevisionOrm.project_id == project.id)
                                 .order_by(VideoRevisionOrm.version.desc())).all()
@@ -158,6 +159,7 @@ def project_payload(session: Session, project: VideoProjectOrm) -> dict:
         asset = session.get(MediaAssetOrm, job.output_asset_id) if job and job.output_asset_id else None
         public_scenes = []
         progress = (job.progress_json or {}) if job else {}
+        image_operations = operation_payloads(progress)
         cover = session.get(MediaAssetOrm, (progress.get("cover") or {}).get("asset_id")) if progress.get("cover") else None
         planned = progress.get("steps", {}).get("storyboard", {}).get("result", {}).get("scenes", [])
         # The original manifest remains immutable. Expose verified checkpoints so
@@ -191,6 +193,7 @@ def project_payload(session: Session, project: VideoProjectOrm) -> dict:
                       "output_asset_id": asset.id if asset else None,
                       "output_duration_seconds": progress.get("output_duration_seconds"),
                       "publication": progress.get("publication"),
+                      **({"image_operations": image_operations} if image_operations else {}),
                       "storyboard_attempts": [
                           {"step": name, "state": step["state"], "model": step.get("model"),
                            "charged_units": step.get("units"), "diagnostic": step.get("diagnostic")}

@@ -18,6 +18,7 @@ from postbridge.models.domain import MediaAssetOrm, VideoRevisionOrm, VideoProdu
 from postbridge.services.video_autopilot import WaitingForStoredImage
 from postbridge.services.video_media import MAX_UPLOAD_BYTES, inspect_media, render_montage, video_error
 from postbridge.services.video_generation import WaitingForVideo
+from postbridge.services.video_image_generation import SETTLEMENT_PENDING, WaitingForImageReadback
 from postbridge.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
@@ -29,7 +30,8 @@ def dispatch_video_jobs():
     with SESSION_LOCAL() as session:
         now = datetime.now(UTC)
         ids = session.scalars(select(VideoProductionJobOrm.id).where(VideoProductionJobOrm.status.in_(["cancelled", "failed"]),
-            VideoProductionJobOrm.progress_json["video_settlement_pending"].as_boolean().is_(True),
+            or_(VideoProductionJobOrm.progress_json["video_settlement_pending"].as_boolean().is_(True),
+                VideoProductionJobOrm.progress_json[SETTLEMENT_PENDING].as_boolean().is_(True)),
             or_(VideoProductionJobOrm.lease_until.is_(None), VideoProductionJobOrm.lease_until < now)).limit(20)).all()
     for job_id in ids:
         celery_app.send_task("postbridge.video.settle_scenes", args=[job_id], queue="video")
@@ -208,12 +210,13 @@ def process_video_job(job_id: str):
                 job.completed_at = datetime.now(UTC)
                 session.commit()
                 uploaded_key = None
-    except (WaitingForVideo, WaitingForStoredImage) as wait:
+    except (WaitingForVideo, WaitingForStoredImage, WaitingForImageReadback) as wait:
         with SESSION_LOCAL() as session:
             job = session.scalar(select(VideoProductionJobOrm).where(VideoProductionJobOrm.id == job_id).with_for_update())
             if job.status == "running" and job.lease_token == token:
-                if isinstance(wait, WaitingForVideo):
-                    job.status, job.stage = "queued", "generating_video"
+                if isinstance(wait, (WaitingForVideo, WaitingForImageReadback)):
+                    job.status = "queued"
+                    job.stage = "generating_video" if isinstance(wait, WaitingForVideo) else "generating_images"
                     job.attempts = max(0, job.attempts - 1)
                 elif job.attempts < 3:
                     job.status, job.stage = "queued", "generating_images"
@@ -250,6 +253,7 @@ def process_video_job(job_id: str):
 def settle_video_scenes(job_id):
     from postbridge.services.video_autopilot import VideoAutopilot
     from postbridge.services.video_generation import settle_pending
+    from postbridge.services.video_image_generation import settle_pending_images
     token = str(uuid4())
     with SESSION_LOCAL() as db:
         job = db.scalar(select(VideoProductionJobOrm).where(VideoProductionJobOrm.id == job_id).with_for_update())
@@ -262,9 +266,11 @@ def settle_video_scenes(job_id):
         job.lease_token, job.lease_until = token, now + timedelta(seconds=180)
         db.commit()
     try:
-        settle_pending(VideoAutopilot(SESSION_LOCAL, job_id, token))
-    except Exception:
-        logger.warning("Video scene settlement deferred: %s", job_id)
+        for settle in (settle_pending, settle_pending_images):
+            try:
+                settle(VideoAutopilot(SESSION_LOCAL, job_id, token))
+            except Exception:
+                logger.warning("Video scene settlement deferred: %s", job_id)
     finally:
         with SESSION_LOCAL() as db:
             db.execute(update(VideoProductionJobOrm).where(VideoProductionJobOrm.id == job_id,

@@ -1,12 +1,14 @@
 import PlatformLogo from '../components/PlatformLogo'
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { Link, useParams, useNavigate } from 'react-router-dom'
-import { getChannelRegistryItem, updateChannelRegistryItem } from '../adapters/channels'
+import { getChannelRegistryItem, isChannelPlatformEnabled, isMetaChannelPlatform, updateChannelRegistryItem } from '../adapters/channels'
+import { isSelfhostMode } from '../adapters/runtime'
 import AppShell from '../components/AppShell'
 import { useWorkspaceSwitchGuard } from '../components/WorkspaceNavigation'
 import { useI18n } from '../i18n'
+import { useAuth } from '../useAuth'
 
-function platformLabel(platform, t) {
+function platformLabel(platform) {
   const labels = {
     telegram: 'Telegram',
     max: 'MAX',
@@ -14,14 +16,44 @@ function platformLabel(platform, t) {
     zen: 'RSS',
     rss: 'RSS',
     postbridge: 'Postbridge',
+    facebook: 'Facebook',
+    instagram: 'Instagram',
   }
   return labels[platform] || platform
 }
 
-export default function EditChannel() {
+const metaRegistryStatuses = new Set(['active', 'pending', 'revoked', 'error'])
+
+function MetaChannelDetails({ channel, allowChanges, addChannelPath }) {
   const { t } = useI18n()
+  const status = metaRegistryStatuses.has(channel.status) ? channel.status : 'unknown'
+  return (
+    <section className="card" aria-label={t('editChannel.meta.title')} style={{ marginBottom: '1rem' }}>
+      <h2>{t('editChannel.meta.title')}</h2>
+      <dl>
+        <dt>{t('metaConnections.assetId')}</dt>
+        <dd style={{ marginLeft: 0, overflowWrap: 'anywhere' }}>{channel.platform_channel_id}</dd>
+        <dt>{t('editChannel.meta.registryStatus')}</dt>
+        <dd style={{ marginLeft: 0 }}>{t(`editChannel.meta.status.${status}`)}</dd>
+      </dl>
+      <p className="muted">{t(allowChanges ? 'editChannel.meta.unverified' : 'editChannel.meta.disabled')}</p>
+      {allowChanges && <Link className="btn btn-secondary btn-small" to={addChannelPath}>{t('addChannel.title')}</Link>}
+    </section>
+  )
+}
+
+export default function EditChannel() {
   const { workspaceId, channelId } = useParams()
+  const { user } = useAuth()
+  const actorId = user?.user_id || user?.id || ''
+  return <ChannelEditor key={JSON.stringify([workspaceId, channelId, actorId])}
+    workspaceId={workspaceId} channelId={channelId} actorId={actorId} />
+}
+
+function ChannelEditor({ workspaceId, channelId, actorId }) {
+  const { t } = useI18n()
   const navigate = useNavigate()
+  const request = useRef(null)
   const [channel, setChannel] = useState(null)
   const [title, setTitle] = useState('')
   const [canRead, setCanRead] = useState(false)
@@ -29,22 +61,33 @@ export default function EditChannel() {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const hostedMeta = !isSelfhostMode() && isMetaChannelPlatform(channel?.platform)
+  const allowChanges = !hostedMeta || isChannelPlatformEnabled(channel.platform)
+  const channelsPath = `/workspaces/${encodeURIComponent(workspaceId)}/channels`
 
   useEffect(() => {
     if (!workspaceId || !channelId) return
-    getChannelRegistryItem(workspaceId, channelId)
+    const controller = new AbortController()
+    request.current = controller
+    getChannelRegistryItem(workspaceId, channelId, { signal: controller.signal })
       .then((ch) => {
+        if (controller.signal.aborted || !ch) return
+        if (!isSelfhostMode() && isMetaChannelPlatform(ch.platform)
+          && (ch.id !== channelId || !actorId || ch.user_id !== actorId)) return
         setChannel(ch)
         setTitle(ch.title || '')
         setCanRead(ch.can_read ?? false)
         setCanWrite(ch.can_write ?? false)
       })
-      .catch((e) => setError(e.message))
-      .finally(() => setLoading(false))
-  }, [workspaceId, channelId])
+      .catch((e) => { if (!controller.signal.aborted) setError(e.message) })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false) })
+    return () => controller.abort()
+  }, [workspaceId, channelId, actorId])
 
   const handleSubmit = async (e, { stayOnPage = false } = {}) => {
     e?.preventDefault()
+    if (!allowChanges) return false
+    const signal = request.current?.signal
     setError('')
     setSaving(true)
     try {
@@ -53,25 +96,25 @@ export default function EditChannel() {
         can_read: canRead,
         can_write: canWrite,
       })
-      if (!stayOnPage) navigate(`/workspaces/${workspaceId}/channels?success=channel_updated`)
+      if (!stayOnPage && !signal?.aborted) navigate(`${channelsPath}?success=channel_updated`)
       return true
     } catch (e) {
-      setError(e.message)
+      if (!signal?.aborted) setError(e.message)
       return false
     } finally {
-      setSaving(false)
+      if (!signal?.aborted) setSaving(false)
     }
   }
 
   useWorkspaceSwitchGuard({
-    dirty: Boolean(channel && (title !== (channel.title || '') || canRead !== Boolean(channel.can_read) || canWrite !== Boolean(channel.can_write))),
+    dirty: Boolean(allowChanges && channel && (title !== (channel.title || '') || canRead !== Boolean(channel.can_read) || canWrite !== Boolean(channel.can_write))),
     busy: saving,
     onSave: () => handleSubmit(null, { stayOnPage: true }),
   })
 
   if (loading) {
     return (
-      <AppShell title={t('editChannel.title')} actions={<Link to={`/workspaces/${workspaceId}/channels`} className="btn btn-secondary btn-small">{t('common.back')}</Link>}>
+      <AppShell title={t('editChannel.title')} actions={<Link to={channelsPath} className="btn btn-secondary btn-small">{t('common.back')}</Link>}>
         <p className="muted">{t('common.loading')}</p>
       </AppShell>
     )
@@ -79,9 +122,9 @@ export default function EditChannel() {
 
   if (!channel) {
     return (
-      <AppShell title={t('editChannel.title')} actions={<Link to={`/workspaces/${workspaceId}/channels`} className="btn btn-secondary btn-small">{t('common.back')}</Link>}>
+      <AppShell title={t('editChannel.title')} actions={<Link to={channelsPath} className="btn btn-secondary btn-small">{t('common.back')}</Link>}>
         <p className="error">{t('editChannel.notFound')}</p>
-        <Link to={`/workspaces/${workspaceId}/channels`} className="btn btn-secondary">{t('common.openWorkspace')}</Link>
+        <Link to={channelsPath} className="btn btn-secondary">{t('common.openWorkspace')}</Link>
       </AppShell>
     )
   }
@@ -92,15 +135,17 @@ export default function EditChannel() {
 
   return (
     <AppShell
-      title={t('editChannel.title')}
-      subtitle={`${platformLabel(channel.platform, t)}: ${channel.title || displayId}`}
+      title={t(allowChanges ? 'editChannel.title' : 'editChannel.detailsTitle')}
+      subtitle={`${platformLabel(channel.platform)}: ${channel.title || displayId}`}
       actions={
-        <Link to={`/workspaces/${workspaceId}/channels`} className="btn btn-secondary btn-small">
+        <Link to={channelsPath} className="btn btn-secondary btn-small">
           {t('common.back')}
         </Link>
       }
     >
-      <div className="card">
+      {hostedMeta && <MetaChannelDetails channel={channel} allowChanges={allowChanges}
+        addChannelPath={`${channelsPath}/add?platform=${channel.platform}`} />}
+      {allowChanges && <div className="card">
         <h3><PlatformLogo platform={channel.platform} compact />{t('editChannel.settings.title')}</h3>
         <p className="muted" style={{ marginBottom: '1rem' }}>
           {t('editChannel.settings.text')}
@@ -189,7 +234,7 @@ export default function EditChannel() {
           )}
           {error && <p className="error">{error}</p>}
           <div className="inline-actions" style={{ marginTop: '1rem' }}>
-            <Link to={`/workspaces/${workspaceId}/channels`} className="btn btn-secondary">
+            <Link to={channelsPath} className="btn btn-secondary">
               {t('common.cancel')}
             </Link>
             <button type="submit" className="btn" disabled={saving}>
@@ -197,7 +242,7 @@ export default function EditChannel() {
             </button>
           </div>
         </form>
-      </div>
+      </div>}
     </AppShell>
   )
 }

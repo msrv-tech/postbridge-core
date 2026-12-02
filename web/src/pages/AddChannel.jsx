@@ -1,6 +1,6 @@
 import PlatformLogo from '../components/PlatformLogo'
 import { useState, useEffect } from 'react'
-import { Link, useParams, useNavigate } from 'react-router-dom'
+import { Link, useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import {
   createChannelRegistryItem,
   createLinkedinAccessTokenCredential,
@@ -11,6 +11,8 @@ import {
   getYouTubeAuthorizeUrl,
   getTikTokAuthorizeUrl,
   getXAuthorizeUrl,
+  isChannelPlatformEnabled,
+  isMetaChannelPlatform,
   listLinkedinOrganizations,
   requestMaxChannelVerification,
   validateChannelRegistryItem,
@@ -28,18 +30,6 @@ import { useI18n } from '../i18n'
 // VK: community token from the group settings.
 const VK_OAUTH_ADD_ENABLED = true
 
-function normalizePlatformId(value) {
-  const normalized = String(value || '').trim().toLowerCase()
-  return normalized === 'twitter' ? 'x' : normalized
-}
-
-const DISABLED_PLATFORMS = new Set(
-  String(import.meta.env.VITE_POSTBRIDGE_DISABLED_PLATFORMS || '')
-    .split(/[;,]/)
-    .map(normalizePlatformId)
-    .filter(Boolean)
-)
-
 const ALL_PLATFORMS = [
   { id: 'telegram', label: 'Telegram' },
   { id: 'max', label: 'MAX' },
@@ -55,7 +45,7 @@ const ALL_PLATFORMS = [
   { id: 'postbridge', label: 'Postbridge' },
 ]
 
-const PLATFORMS = ALL_PLATFORMS.filter((item) => !DISABLED_PLATFORMS.has(normalizePlatformId(item.id)))
+const PLATFORMS = ALL_PLATFORMS.filter((item) => isChannelPlatformEnabled(item.id))
 const DEFAULT_TARGET_PLATFORMS = new Set(['telegram', 'max', 'vk'])
 
 const PLACEHOLDERS = {
@@ -89,11 +79,16 @@ const GLOBAL_PLATFORM_COPY = {
 export default function AddChannel() {
   const { t } = useI18n()
   const { workspaceId } = useParams()
+  const [params] = useSearchParams()
   const navigate = useNavigate()
-  const [platform, setPlatform] = useState(PLATFORMS[0]?.id || 'telegram')
+  const [platform, setPlatform] = useState(() => {
+    const requested = params.get('platform')
+    return !isSelfhostMode() && isMetaChannelPlatform(requested) && isChannelPlatformEnabled(requested)
+      ? requested : PLATFORMS[0]?.id || 'telegram'
+  })
   const [channelId, setChannelId] = useState('')
   const [title, setTitle] = useState('')
-  const [asTarget, setAsTarget] = useState(DEFAULT_TARGET_PLATFORMS.has('telegram'))
+  const [asTarget, setAsTarget] = useState(DEFAULT_TARGET_PLATFORMS.has(platform))
   const [rssMode, setRssMode] = useState('source')
   const [validatedRead, setValidatedRead] = useState(false)
   const [validatedWrite, setValidatedWrite] = useState(false)
@@ -138,7 +133,7 @@ export default function AddChannel() {
   const isRssSource = platform === 'rss' && rssMode === 'source'
   const isRssTarget = platform === 'rss' && rssMode === 'target'
   const isGlobalPublishPlatform = GLOBAL_PUBLISH_PLATFORMS.has(platform)
-  const isMetaPublishPlatform = platform === 'facebook' || platform === 'instagram'
+  const isMetaPublishPlatform = isMetaChannelPlatform(platform)
   const hasValidatedAccess = platform === 'linkedin' || isGlobalPublishPlatform ? validatedWrite : isRssTarget ? validatedWrite : validatedRead
   const telegramBotLink = telegramBotName ? `https://t.me/${telegramBotName}` : ''
   const rssTargetFeedId = (channelId.trim() || 'rss').replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'rss'

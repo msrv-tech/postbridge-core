@@ -284,6 +284,27 @@ class VideoAutopilot:
         self.save(financial=True)
         return result
 
+    def restore_generated_image(self, asset_id):
+        with self.factory() as session:
+            asset = session.get(MediaAssetOrm, asset_id)
+            return {"asset_id": asset.id} if asset and asset.tenant_id == self.tenant_id else None
+
+    def store_generated_image(self, data, asset_id, directory):
+        path = directory / f"generated-{asset_id}"
+        try:
+            path.write_bytes(data)
+            # A deterministic ID also handles a lost storage commit acknowledgement.
+            with self.factory() as session:
+                asset = session.get(MediaAssetOrm, asset_id)
+                if asset:
+                    if asset.tenant_id != self.tenant_id:
+                        raise video_error("VIDEO_ASSET_NOT_FOUND", "The generated material is unavailable")
+                    return {"asset_id": asset.id}
+                material = store_video_material(session, self.tenant_id, path, asset_id=asset_id)
+        except (OSError, RuntimeError, BotoCoreError, ClientError) as exc:
+            raise WaitingForStoredImage from exc
+        return {"asset_id": material["media_asset_id"]}
+
     def produce(self, *, brief: str, options: dict, input_scenes: list[dict], directory: Path, on_stage) -> list[dict]:
         if self.progress.get("scenes"):
             return self.progress["scenes"]
@@ -460,38 +481,33 @@ class VideoAutopilot:
                 on_stage("generating_video")
                 asset_id = generate_scene(self, index=index, scene=item, options=options, directory=directory)
             elif generated:
+                from postbridge.services import video_image_generation
+
                 on_stage("generating_images")
                 generated_id = str(uuid5(NAMESPACE_URL, f"postbridge-video:{self.job_id}:image:{index}"))
-                def restore_image(generated_id=generated_id):
-                    with self.factory() as session:
-                        existing = session.get(MediaAssetOrm, generated_id)
-                        return {"asset_id": existing.id} if existing and existing.tenant_id == self.tenant_id else None
-                def store_image(body, index=index):
-                    data = body.get("data") or []
-                    encoded = data[0].get("b64_json") if data else None
-                    if not isinstance(encoded, str):
-                        raise video_error("VIDEO_AI_INVALID_IMAGE", "The gateway did not return an inline image")
-                    decoded = base64.b64decode(encoded, validate=True)
-                    path = directory / f"generated-{index}.png"
-                    try:
-                        path.write_bytes(decoded)
-                        # A deterministic id also handles a lost storage commit acknowledgement.
-                        with self.factory() as session:
-                            existing = session.get(MediaAssetOrm, generated_id)
-                            if existing:
-                                if existing.tenant_id != self.tenant_id:
-                                    raise video_error("VIDEO_ASSET_NOT_FOUND", "The generated material is unavailable")
-                                return {"asset_id": existing.id}
-                            material = store_video_material(session, self.tenant_id, path, asset_id=generated_id)
-                    except (OSError, RuntimeError, BotoCoreError, ClientError) as exc:
-                        raise WaitingForStoredImage from exc
-                    return {"asset_id": material["media_asset_id"]}
-                result = self.paid_step(f"image:{index}", "/v1/images/generations", {
+                name = f"image:{index}"
+                payload = {
                     "model": settings.video_image_model, "prompt": (
                         "Create one vertical 9:16 illustrative scene. No text, no readable UI, no logos, no watermark. "
                         + item["image_prompt"] + "\nStyle: " + options["style"]),
-                    "size": "1024x1536", "n": 1, "response_format": "b64_json"}, store_image,
-                    restore=restore_image, artifact_id=generated_id, checkpoint_image=True)
+                    "size": "1024x1536", "n": 1, "response_format": "b64_json",
+                }
+                if video_image_generation.use_keyed_image(self.progress.get("steps", {}).get(name, {}), settings.ai_gateway_base_url):
+                    result = video_image_generation.generate_scene(
+                        self, name=name, payload=payload, artifact_id=generated_id, directory=directory,
+                    )
+                else:
+                    def store_image(body):
+                        data = body.get("data") or []
+                        encoded = data[0].get("b64_json") if data else None
+                        if not isinstance(encoded, str):
+                            raise video_error("VIDEO_AI_INVALID_IMAGE", "The gateway did not return an inline image")
+                        return self.store_generated_image(base64.b64decode(encoded, validate=True), generated_id, directory)
+
+                    result = self.paid_step(
+                        name, "/v1/images/generations", payload, store_image,
+                        restore=lambda: self.restore_generated_image(generated_id), artifact_id=generated_id, checkpoint_image=True,
+                    )
                 asset_id = result["asset_id"]
             scene = {k: v for k, v in item.items() if v is not None and k not in {"regenerate_image", "regenerate_video"}}
             if generated:
