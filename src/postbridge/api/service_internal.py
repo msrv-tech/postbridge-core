@@ -76,7 +76,7 @@ from postbridge.services.media_assets import delete_media_asset, store_media_ass
 from postbridge.services.publication_planning import create_content_with_plan_and_targets
 from postbridge.storage.batch_import_run_store import BatchImportRunStore
 from postbridge.workers.tasks import process_batch_import_run_task, process_publication_target_task
-from postbridge.workers.media_generation_tasks import process_media_generation_job_task
+from postbridge.workers.media_generation_tasks import enqueue_media_generation_job
 
 router = APIRouter()
 
@@ -723,6 +723,7 @@ class ServiceMediaGenerationJobResponse(BaseModel):
     id: str
     tenant_id: str
     requester_user_id: str | None = None
+    origin: Literal["editorial_schedule"] | None = None
     content_item_id: str | None = None
     target: str
     status: str
@@ -1586,10 +1587,13 @@ def service_generate_media(
 
 
 def _media_generation_job_response(job: MediaGenerationJobOrm) -> ServiceMediaGenerationJobResponse:
+    from postbridge.services.editorial_image_billing import ORIGIN, ORIGIN_KEY
+
     return ServiceMediaGenerationJobResponse(
         id=job.id,
         tenant_id=job.tenant_id,
         requester_user_id=job.requester_user_id,
+        origin=ORIGIN if (job.request_payload or {}).get(ORIGIN_KEY) == ORIGIN else None,
         content_item_id=job.content_item_id,
         target=job.target,
         status=job.status,
@@ -1651,17 +1655,8 @@ def create_service_media_generation_job(
     session.add(job)
     session.commit()
     session.refresh(job)
-    try:
-        process_media_generation_job_task.delay(job.id, correlation_id)
-    except Exception as exc:
-        job.status = "failed"
-        job.error_code = "MEDIA_GENERATION_QUEUE_FAILED"
-        job.error_message = "media generation queue is unavailable"
-        job.error_payload = {"exception": str(exc)}
-        job.completed_at = datetime.now(UTC)
-        session.add(job)
-        session.commit()
-        session.refresh(job)
+    enqueue_media_generation_job(job.id, correlation_id)
+    session.refresh(job)
     return _media_generation_job_response(job)
 
 

@@ -35,7 +35,7 @@ def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
         MagicMock(),
     )
     monkeypatch.setattr(
-        "postbridge.api.service_internal.process_media_generation_job_task.delay",
+        "postbridge.workers.media_generation_tasks.process_media_generation_job_task.delay",
         MagicMock(),
     )
     from postbridge.api.main import app
@@ -532,7 +532,7 @@ def test_service_media_generation_job_queues_and_worker_completes(
 
     queued: list[tuple[str, str | None]] = []
     monkeypatch.setattr(
-        "postbridge.api.service_internal.process_media_generation_job_task.delay",
+        "postbridge.workers.media_generation_tasks.process_media_generation_job_task.delay",
         lambda job_id, correlation_id=None: queued.append((job_id, correlation_id)),
     )
 
@@ -637,7 +637,7 @@ def test_service_media_generation_job_records_queue_failure(
         raise RuntimeError("queue offline")
 
     monkeypatch.setattr(
-        "postbridge.api.service_internal.process_media_generation_job_task.delay",
+        "postbridge.workers.media_generation_tasks.process_media_generation_job_task.delay",
         fail_delay,
     )
 
@@ -653,8 +653,8 @@ def test_service_media_generation_job_records_queue_failure(
 
     assert r.status_code == 202, r.text
     body = r.json()
-    assert body["status"] == "failed"
-    assert body["error_code"] == "MEDIA_GENERATION_QUEUE_FAILED"
+    assert body["status"] == "pending"
+    assert body["error_code"] is None
 
 
 def test_service_media_generation_worker_records_bad_installation_secret(

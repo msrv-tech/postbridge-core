@@ -45,6 +45,9 @@ def create_celery_app() -> Celery:
                 "schedule": 900.0,
                 "options": {"priority": 9, "expires": 850},
             },
+            "dispatch-media-generation-jobs": {
+                "task": "postbridge.media_generation.dispatch", "schedule": 60.0,
+            },
             "dispatch-video-production-jobs": {"task": "postbridge.video.dispatch", "schedule": 30.0},
             "dispatch-video-publications": {"task": "postbridge.video.dispatch_publications", "schedule": 30.0},
             "recover-stuck-sync-jobs": {

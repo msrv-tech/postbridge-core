@@ -412,6 +412,8 @@ class PublicationTargetExecutor:
                 content_item_id=content_item_id_for_payload, render=render, content=content)
             if not video_approval and content is not None:
                 _set_article_media(self.session, content, post)
+            from postbridge.services.editorial_media import verify_scheduled_target
+            editorial_media_approval = not video_approval and verify_scheduled_target(self.session, target, content, post)
             photo_approval = False
             if target.platform == "telegram" and not video_approval:
                 from postbridge.services.editorial_photo import approved_album
@@ -503,7 +505,7 @@ class PublicationTargetExecutor:
             target.external_post_id = str(external_id) if external_id else None
             if receipt:
                 target.external_url = receipt.url
-            elif (video_approval or photo_approval) and external_id:
+            elif (video_approval or photo_approval or (editorial_media_approval and target.platform == "telegram")) and external_id:
                 raw_slug = slug.removeprefix("tg/").removeprefix("@")
                 import re
                 if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,}", raw_slug):
@@ -514,7 +516,7 @@ class PublicationTargetExecutor:
             enqueue_publication_target_status_changed(
                 self.session, target, correlation_id=correlation_id
             )
-            if (video_approval or photo_approval) and content:
+            if (video_approval or photo_approval or editorial_media_approval) and content:
                 self.session.flush()
                 remaining = self.session.scalar(select(PublicationTargetOrm.id).where(
                     PublicationTargetOrm.publication_plan_id == target.publication_plan_id,

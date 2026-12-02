@@ -114,6 +114,7 @@ def content_item_to_api_dict(row: ContentItemOrm) -> dict[str, Any]:
     ws_id = extra.get("saas_workspace_id")
     if not isinstance(ws_id, str):
         ws_id = None
+    diagnostic = extra.get("editorial_media_diagnostic")
     return {
         "id": row.id,
         "content_md": row.body_markdown or "",
@@ -133,6 +134,7 @@ def content_item_to_api_dict(row: ContentItemOrm) -> dict[str, Any]:
         "live_sync_source_core_channel_id": src_ch,
         "saas_workspace_id": ws_id,
         "video_origin": extra.get("video_origin"),
+        **({"editorial_media_diagnostic": diagnostic} if isinstance(diagnostic, str) else {}),
         "created_at": row.created_at,
         "updated_at": row.updated_at,
     }

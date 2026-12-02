@@ -6,7 +6,7 @@ import re
 from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlparse
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
@@ -775,6 +775,14 @@ def materialize_candidate_on_approval(
     requester_user_id: str | None = None,
 ) -> dict:
     resolved_policy = policy or get_autonomy_policy("plan_approval")
+    persisted = session.execute(select(ContentCandidateOrm.content_item_id).where(
+        ContentCandidateOrm.id == candidate.id, ContentCandidateOrm.tenant_id == tenant_id,
+    ).with_for_update()).one_or_none()
+    if persisted is None:
+        raise ValidationError(code="VALIDATION_CONTENT_CANDIDATE_NOT_FOUND", message="Content candidate not found")
+    # Keep in-flight reviewer edits while reusing a draft created by another worker.
+    if persisted.content_item_id:
+        candidate.content_item_id = persisted.content_item_id
     editorial_channel = session.get(ChannelOrm, candidate.channel_id)
     draft_only_editorial_context = bool(
         editorial_channel is not None and editorial_channel.platform == "postbridge"
@@ -947,30 +955,30 @@ def _maybe_queue_generated_media_job(
     }
     if requester_user_id:
         payload["requester_user_id"] = requester_user_id
-    job = MediaGenerationJobOrm(
-        id=str(uuid4()),
-        tenant_id=tenant_id,
-        requester_user_id=requester_user_id,
-        content_item_id=content_item_id,
-        target="media",
-        status="pending",
-        request_payload=payload,
-        correlation_id=f"agent-candidate:{candidate.id}",
-    )
-    session.add(job)
-    session.flush()
-    try:
-        from postbridge.workers.media_generation_tasks import process_media_generation_job_task
-
-        process_media_generation_job_task.delay(job.id, job.correlation_id)
-    except Exception as exc:
-        job.status = "failed"
-        job.error_code = "MEDIA_GENERATION_QUEUE_FAILED"
-        job.error_message = "media generation queue is unavailable"
-        job.error_payload = {"exception": str(exc)}
-        job.completed_at = datetime.now(UTC)
+    # The materializer holds the candidate lock. Reuse older jobs from before
+    # stable IDs were introduced.
+    correlation = f"agent-candidate:{candidate.id}"
+    job = session.scalar(select(MediaGenerationJobOrm).where(
+        MediaGenerationJobOrm.tenant_id == tenant_id, MediaGenerationJobOrm.correlation_id == correlation,
+    ).order_by(MediaGenerationJobOrm.created_at, MediaGenerationJobOrm.id).limit(1))
+    if job is None:
+        from postbridge.services.editorial_image_billing import ORIGIN, ORIGIN_KEY
+        run = session.get(AgentRunOrm, candidate.agent_run_id)
+        if run is not None and run.tenant_id == tenant_id and run.trigger_type == "scheduled":
+            payload[ORIGIN_KEY] = ORIGIN
+        job = MediaGenerationJobOrm(
+            id=str(uuid5(NAMESPACE_URL, f"postbridge:image:{tenant_id}:{candidate.id}")),
+            tenant_id=tenant_id,
+            requester_user_id=requester_user_id,
+            content_item_id=content_item_id,
+            target="media",
+            status="pending",
+            request_payload=payload,
+            correlation_id=correlation,
+        )
         session.add(job)
-        logger.warning("Media generation job queue failed for candidate %s: %s", candidate.id, exc)
+        session.flush()
+    # The pending row is visible to the dispatcher only after the caller commits.
     return {"media_generation_job_id": job.id}
 
 

@@ -110,7 +110,7 @@ from postbridge.services.postbridge_workspace_content import (
 )
 from postbridge.storage.batch_import_run_store import BatchImportRunStore
 from postbridge.versioning import build_release_update_command, is_newer_version, normalize_version_tag
-from postbridge.workers.media_generation_tasks import process_media_generation_job_task
+from postbridge.workers.media_generation_tasks import enqueue_media_generation_job
 from postbridge.workers.tasks import process_batch_import_run_task, process_publication_target_task
 
 LOCAL_ADMIN_USER_ID = "local-admin"
@@ -4999,17 +4999,8 @@ def create_media_generation_job(
     session.add(job)
     session.commit()
     session.refresh(job)
-    try:
-        process_media_generation_job_task.delay(job.id, correlation_id)
-    except Exception as exc:
-        job.status = "failed"
-        job.error_code = "MEDIA_GENERATION_QUEUE_FAILED"
-        job.error_message = "media generation queue is unavailable"
-        job.error_payload = {"exception": str(exc)}
-        job.completed_at = datetime.now(UTC)
-        session.add(job)
-        session.commit()
-        session.refresh(job)
+    enqueue_media_generation_job(job.id, correlation_id)
+    session.refresh(job)
     return _media_generation_job_public_dict(job)
 
 

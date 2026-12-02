@@ -4231,7 +4231,7 @@ def test_app_media_generation_job_create_list_get(monkeypatch):
     ).json()
     queued: list[tuple[str, str | None]] = []
     monkeypatch.setattr(
-        "postbridge.api.app_public.process_media_generation_job_task.delay",
+        "postbridge.workers.media_generation_tasks.process_media_generation_job_task.delay",
         lambda job_id, correlation_id=None: queued.append((job_id, correlation_id)),
     )
 
@@ -4281,7 +4281,7 @@ def test_app_media_generation_job_records_queue_failure(monkeypatch):
     def fail_delay(_job_id: str, _correlation_id: str | None = None) -> None:
         raise RuntimeError("queue offline")
 
-    monkeypatch.setattr("postbridge.api.app_public.process_media_generation_job_task.delay", fail_delay)
+    monkeypatch.setattr("postbridge.workers.media_generation_tasks.process_media_generation_job_task.delay", fail_delay)
 
     response = client.post(
         "/api/app/media/generation-jobs",
@@ -4290,8 +4290,8 @@ def test_app_media_generation_job_records_queue_failure(monkeypatch):
 
     assert response.status_code == 202, response.text
     body = response.json()
-    assert body["status"] == "failed"
-    assert body["error_code"] == "MEDIA_GENERATION_QUEUE_FAILED"
+    assert body["status"] == "pending"
+    assert body["error_code"] is None
 
 
 def test_app_media_generation_job_requires_ai_enabled(monkeypatch):
@@ -4333,7 +4333,7 @@ def test_app_media_generation_job_allows_installation_ai_gateway(monkeypatch):
     ).status_code == 200
     queued: list[tuple[str, str | None]] = []
     monkeypatch.setattr(
-        "postbridge.api.app_public.process_media_generation_job_task.delay",
+        "postbridge.workers.media_generation_tasks.process_media_generation_job_task.delay",
         lambda job_id, correlation_id=None: queued.append((job_id, correlation_id)),
     )
 

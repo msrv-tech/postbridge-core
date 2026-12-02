@@ -4255,7 +4255,9 @@ def test_topic_scout_task_config_generate_images_queues_media_job(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    from postbridge.workers.media_generation_tasks import process_media_generation_job_task
+    from postbridge.workers.media_generation_tasks import (
+        dispatch_media_generation_jobs_task, process_media_generation_job_task,
+    )
 
     monkeypatch.setenv("MEDIA_STORAGE_TYPE", "local")
     monkeypatch.setenv("MEDIA_STORAGE_PATH", str(tmp_path))
@@ -4367,7 +4369,14 @@ def test_topic_scout_task_config_generate_images_queues_media_job(
     payload = response.json()["run"]
     materialization = payload["auto_materialized"][0]
     assert materialization["media_generation_job_id"]
+    assert queued == []  # Materialization has committed; beat can now hand off the job.
+    assert dispatch_media_generation_jobs_task.run() == 1
     assert queued == [(materialization["media_generation_job_id"], f"agent-candidate:{materialization['candidate_id']}")]
+    job_response = client.get(
+        f"/internal/service/media/generation-jobs/{materialization['media_generation_job_id']}",
+        headers=_svc_headers(),
+    )
+    assert job_response.status_code == 200 and job_response.json()["origin"] == "editorial_schedule"
 
     session = SESSION_LOCAL()
     try:

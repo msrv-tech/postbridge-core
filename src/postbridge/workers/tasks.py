@@ -326,6 +326,9 @@ def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None 
             return {"agent_run_id": run.id} if run else {}
         orchestrator = EditorialExecutionService(session)
         task_config = orchestrator.parse_task_config(task.task_config_json)
+        if "editorial_media" in task_config and task.content_item_id:
+            from postbridge.services.editorial_media import schedule_ready_draft
+            return schedule_ready_draft(session, tenant_id=tenant_id, task_id=task_id, scheduled_for=scheduled_for)
         photo_policy = None
         if task_config.get("editorial_photo"):
             from postbridge.agent.scheduling import next_run_at_from_cron
@@ -429,6 +432,7 @@ def process_due_agent_tasks_task() -> int:
         due = list_due_agent_tasks(session)
         from postbridge.services.video_schedules import enqueue_video_agent_run
         from postbridge.models.domain import AgentRunOrm, PublicationPlanOrm
+        from postbridge.services.editorial_media import STRATEGY as MEDIA_STRATEGY
         from postbridge.services.editorial_photo import PHOTO_STRATEGY
         from postbridge.services.material_selections import MATERIAL_GRAPHS, enqueue
         task_refs = []
@@ -441,21 +445,25 @@ def process_due_agent_tasks_task() -> int:
                 config = EditorialExecutionService.parse_task_config(getattr(row, "task_config_json", None))
                 if config.get("materials"):
                     enqueue(session, row.id, row.tenant_id, scheduled=True)
-                elif config.get("editorial_photo"):
+                elif config.get("editorial_photo") or ("editorial_media" in config and row.content_item_id):
                     at = row.next_run_at
-                    task_refs.append((row.id, row.tenant_id, (at if at.tzinfo else at.replace(tzinfo=UTC)).isoformat()))
+                    stamp = at if at.tzinfo else at.replace(tzinfo=UTC)
+                    if "editorial_media" in config:
+                        stamp = stamp.astimezone(UTC)
+                    task_refs.append((row.id, row.tenant_id, stamp.isoformat()))
                 else:
                     task_refs.append((row.id, row.tenant_id))
         session.flush()
         material_runs = session.scalars(select(AgentRunOrm.id).where(AgentRunOrm.graph_name.in_(MATERIAL_GRAPHS),
             AgentRunOrm.status == "queued").order_by(AgentRunOrm.updated_at, AgentRunOrm.id).limit(25)).all()
-        album_targets = session.scalars(select(PublicationTargetOrm.id).join(PublicationPlanOrm).where(
-            PublicationPlanOrm.strategy == PHOTO_STRATEGY, PublicationPlanOrm.status == "scheduled",
+        editorial_targets = session.execute(select(PublicationTargetOrm.id, PublicationPlanOrm.strategy).join(PublicationPlanOrm).where(
+            PublicationPlanOrm.strategy.in_((PHOTO_STRATEGY, MEDIA_STRATEGY)), PublicationPlanOrm.status == "scheduled",
             PublicationTargetOrm.status == "pending").order_by(PublicationTargetOrm.created_at).limit(25)).all()
         session.commit()
         session.close()
-        for target_id in album_targets:
-            process_publication_target_task.delay(target_id, f"editorial-photo:{target_id}")
+        for target_id, strategy in editorial_targets:
+            prefix = "editorial-photo" if strategy == PHOTO_STRATEGY else "editorial-media"
+            process_publication_target_task.delay(target_id, f"{prefix}:{target_id}")
         for args in task_refs:
             run_agent_task_task.delay(*args)
         for run_id in material_runs:

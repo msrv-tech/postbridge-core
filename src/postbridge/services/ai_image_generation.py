@@ -6,6 +6,7 @@ import base64
 import binascii
 from dataclasses import dataclass
 from typing import Any
+from uuid import uuid4
 
 import httpx
 
@@ -146,6 +147,7 @@ def generate_image_bytes(
     api_key: str | None = None,
     image_size: str | None = None,
     correlation_id: str | None = None,
+    request_key: str | None = None,
 ) -> ImageGenerationResult:
     settings = get_settings()
     base = (base_url or settings.ai_gateway_base_url or "").strip().rstrip("/")
@@ -170,8 +172,15 @@ def generate_image_bytes(
         "size": str(image_size or settings.ai_image_generation_size).strip() or settings.ai_image_generation_size,
         "response_format": "url",
     }
-    headers = {"Content-Type": "application/json"}
+    from postbridge.integrations.gitsell.image_generation import generate_image, is_gitsell_image_gateway
+
     effective_api_key = (api_key or settings.ai_gateway_api_key or "").strip()
+    if is_gitsell_image_gateway(base):
+        return generate_image(base_url=base, api_key=effective_api_key,
+                              request_key=request_key or uuid4().hex,
+                              timeout=float(settings.ai_image_generation_timeout_seconds), payload=payload)
+
+    headers = {"Content-Type": "application/json"}
     if effective_api_key:
         headers["Authorization"] = f"Bearer {effective_api_key}"
     if correlation_id:
