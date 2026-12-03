@@ -37,11 +37,12 @@ class XPublisher:
     ) -> str | None:
         creds = credentials or self._credentials_from_env()
         if not creds.access_token:
-            raise ConfigurationError("Missing X access token for publishing.")
+            raise ConfigurationError("Missing X access token for publishing.", details={"publication_outcome": "not_sent"})
         headers = {
             "Authorization": f"Bearer {creds.access_token}",
             "Content-Type": "application/json",
         }
+        dispatch_started = False
         try:
             with httpx.Client(timeout=httpx.Timeout(60.0, connect=15.0)) as client:
                 media_ids = self._upload_media(
@@ -53,6 +54,7 @@ class XPublisher:
                 body: dict[str, object] = {"text": _trim_text(payload.text)}
                 if media_ids:
                     body["media"] = {"media_ids": media_ids}
+                dispatch_started = True
                 response = client.post(
                     f"{X_API_BASE}/2/tweets",
                     headers=headers,
@@ -60,19 +62,28 @@ class XPublisher:
                 )
                 response.raise_for_status()
         except httpx.HTTPStatusError as exc:
-            raise _x_error(exc, target_channel) from exc
-        except httpx.RequestError as exc:
+            raise _x_error(exc, target_channel, before_dispatch=not dispatch_started) from None
+        except httpx.RequestError:
             raise ExternalApiError(
                 code="EXTERNAL_API_X_REQUEST_ERROR",
                 message="X API transport error",
                 source="x",
                 retryable=True,
-                details={"target_channel": target_channel},
-            ) from exc
-        data_obj = response.json()
+                details=_error_details(target_channel, before_dispatch=not dispatch_started),
+            ) from None
+        except ExternalApiError as exc:
+            if not dispatch_started:
+                # Legacy URL download errors can include a signed media URL.
+                exc.details.pop("media_url", None)
+                exc.details["publication_outcome"] = "not_sent"
+            raise
+        try:
+            data_obj = response.json()
+        except ValueError:
+            return None
         data = data_obj.get("data") if isinstance(data_obj, dict) else None
         post_id = data.get("id") if isinstance(data, dict) else None
-        return str(post_id) if post_id is not None else None
+        return str(post_id) if type(post_id) in (str, int) and str(post_id).strip() else None
 
     def _credentials_from_env(self) -> XCredentials:
         return XCredentials(access_token=self.settings.x_access_token or "")
@@ -97,45 +108,49 @@ class XPublisher:
             else:
                 media = download_media(client, url, source="x", target_channel=target_channel,
                                        max_bytes=X_MAX_MEDIA_BYTES)
+            mime_type = media.content_type.split(";", 1)[0].strip().lower()
+            category = "tweet_gif" if mime_type == "image/gif" else "tweet_image"
             response = client.post(
                 f"{X_API_BASE}/2/media/upload",
                 headers={"Authorization": headers["Authorization"]},
+                data={"media_category": category} if mime_type.startswith("image/") else None,
                 files={"media": (media.filename, media.data, media.content_type)},
             )
             if article and response.status_code in {401, 403}:
                 raise article_media_error("x", "PERMISSION_REQUIRED", "Reconnect X with media upload access")
             response.raise_for_status()
-            data_obj = response.json()
+            try:
+                data_obj = response.json()
+            except ValueError:
+                data_obj = None
             data = data_obj.get("data") if isinstance(data_obj, dict) else None
             media_id = (
                 data.get("id")
                 if isinstance(data, dict)
                 else data_obj.get("media_id_string") if isinstance(data_obj, dict) else None
             )
-            if media_id is not None:
+            if type(media_id) in (str, int) and str(media_id).strip():
                 ids.append(str(media_id))
-            elif article:
+            else:
                 raise article_media_error("x", "UPLOAD_ERROR", "X did not acknowledge a media attachment")
         return ids
 
 
-def _x_error(exc: httpx.HTTPStatusError, target_channel: str) -> ExternalApiError:
-    message = str(exc)
-    details: dict[str, object] = {
-        "status_code": exc.response.status_code,
-        "target_channel": target_channel,
-    }
-    try:
-        body = exc.response.json()
-        if isinstance(body, dict):
-            details["x_error"] = body
-            message = str(body.get("detail") or body.get("title") or message)
-    except Exception:
-        pass
+def _error_details(target_channel: str, *, before_dispatch: bool) -> dict[str, object]:
+    details: dict[str, object] = {"target_channel": target_channel}
+    if before_dispatch:
+        details["publication_outcome"] = "not_sent"
+    return details
+
+
+def _x_error(exc: httpx.HTTPStatusError, target_channel: str, *, before_dispatch: bool) -> ExternalApiError:
+    status = exc.response.status_code
+    details = _error_details(target_channel, before_dispatch=before_dispatch)
+    details["status_code"] = status
     return ExternalApiError(
         code="EXTERNAL_API_X_HTTP_ERROR",
-        message=f"X API error: {message}",
+        message=f"X API returned HTTP {status}",
         source="x",
-        retryable=exc.response.status_code in (408, 409, 425, 429, 500, 502, 503, 504),
+        retryable=status in (408, 409, 425, 429, 500, 502, 503, 504),
         details=details,
     )

@@ -422,7 +422,12 @@ class PublicationTargetExecutor:
                     _set_telegram_managed_image_type(self.session, target.tenant_id, post)
             slug = _resolve_target_channel_slug(channel)
             cred_row = load_channel_credential_row(self.session, channel.id, target.tenant_id)
-            credentials = decode_publish_credentials_for_platform(target.platform, cred_row)
+            if target.platform == "x":
+                from postbridge.integrations.x.oauth import prepare_publish_credentials
+
+                credentials = prepare_publish_credentials(self.session, channel, cred_row)
+            else:
+                credentials = decode_publish_credentials_for_platform(target.platform, cred_row)
             if photo_approval and (not credentials or not credentials.bot_token):
                 raise ValidationError(code="EDITORIAL_PHOTO_BRIDGE_CHANGED", message="Connect the selected album destination's Telegram bot")
             publisher = self._publisher or get_publisher(target.platform)
