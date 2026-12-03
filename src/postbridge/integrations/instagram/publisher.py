@@ -256,6 +256,8 @@ class InstagramPublisher:
             f"{INSTAGRAM_GRAPH_BASE}/{version}/{user_id}/media",
             data=data,
         )
+        if create.status_code == 400 and "image_url" in data:
+            raise _photo_container_rejection(create)
         create.raise_for_status()
         create_data = create.json()
         creation_id = create_data.get("id") if isinstance(create_data, dict) else None
@@ -323,6 +325,34 @@ class InstagramPublisher:
 def _is_video_url(url: str) -> bool:
     path = url.lower().split("?", 1)[0]
     return path.endswith((".mp4", ".mov", ".m4v"))
+
+
+def _photo_container_rejection(response: httpx.Response) -> ExternalApiError:
+    details: dict[str, object] = {
+        "publication_outcome": "not_sent",
+        "stage": "create_container",
+        "status_code": response.status_code,
+    }
+    if len(response.content) <= 16_384:
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        error = body.get("error") if isinstance(body, dict) else None
+        if isinstance(error, dict):
+            for key, field in (("code", "provider_code"), ("error_subcode", "provider_subcode")):
+                value = error.get(key)
+                if type(value) is int and 0 <= value <= 2_147_483_647:
+                    details[field] = value
+    # Target rows already persist the error message, but not exception details.
+    diagnostic = ", ".join(f"{key}={value}" for key, value in details.items() if key != "publication_outcome")
+    return ExternalApiError(
+        code="EXTERNAL_API_INSTAGRAM_MEDIA_PREPARE_ERROR",
+        message=f"Instagram rejected image container creation ({diagnostic})",
+        source="instagram",
+        retryable=False,
+        details=details,
+    )
 
 
 def _instagram_error(exc: httpx.HTTPStatusError, target_channel: str) -> ExternalApiError:

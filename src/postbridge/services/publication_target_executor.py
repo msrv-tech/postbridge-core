@@ -426,6 +426,10 @@ class PublicationTargetExecutor:
             if photo_approval and (not credentials or not credentials.bot_token):
                 raise ValidationError(code="EDITORIAL_PHOTO_BRIDGE_CHANGED", message="Connect the selected album destination's Telegram bot")
             publisher = self._publisher or get_publisher(target.platform)
+            if (target.platform == "instagram" and not video_approval and post.article_media
+                    and content is not None and content.tenant_id == target.tenant_id):
+                from postbridge.integrations.instagram.photo_preparation import prepare_managed_feed_photo
+                prepare_managed_feed_photo(self.session, target.tenant_id, post)
         except PostbridgeError as exc:
             pre_dispatch_failed(exc)
             raise
