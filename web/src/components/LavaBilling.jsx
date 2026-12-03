@@ -17,6 +17,9 @@ export function BillingPlanOptions({ plans, billing, onSelect, busy, requestedCo
       <div className="plan-item-top"><div className="plan-info">
         <strong>{plan.display_name || plan.code} {current && <span className="plan-requested-badge current">{t('settings.plan.current')}</span>}</strong>
         <span className="plan-price">{free ? t('common.free') : international ? `${usdPrice(plan.price_usd_minor)} / ${t('billing.lava.period')}` : `${plan.price_rub ? `${plan.price_rub}₽` : ''}${plan.price_rub && plan.price_stars ? ` ${t('common.or')} ` : ''}${plan.price_stars ? `${plan.price_stars}⭐` : ''}${t('channels.tariff.priceMonthly')}`}</span>
+        {Number.isSafeInteger(plan.max_channels) && plan.max_channels >= 0 && (
+          <span className="muted">{t('billing.syncBridges.limit', { limit: plan.max_channels })}</span>
+        )}
       </div>{!current && <div className="plan-actions">
         {free ? <button className="btn btn-small" type="button" disabled={busy} onClick={() => onSelect(plan, international || billing?.payment_provider === 'lava' ? 'lava' : 'tbank')}>{t('common.choose')}</button> : <>
           {international && <button className="btn btn-small" type="button" disabled={busy || (!plan.lava_available && billing?.payment_provider !== 'lava')} onClick={() => onSelect(plan, 'lava')}>{t('billing.lava.pay')}</button>}

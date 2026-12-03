@@ -18,8 +18,8 @@ function getPlans(t) {
     priceStars: null,
     period: t('pricing.period.forever'),
     description: t('pricing.free.description'),
+    bridgeLimit: 1,
     features: [
-      t('pricing.free.feature.bridges'),
       t('pricing.free.feature.aiDrafts'),
       t('pricing.free.feature.noAiAdaptation'),
       t('pricing.free.feature.postLimit'),
@@ -36,8 +36,8 @@ function getPlans(t) {
     period: t('pricing.period.month'),
     description: t('pricing.pro.description'),
     featured: true,
+    bridgeLimit: 3,
     features: [
-      t('pricing.pro.feature.bridges'),
       t('pricing.pro.feature.aiBudget'),
       t('pricing.pro.feature.aiAdaptation'),
       t('pricing.pro.feature.unlimitedPosts'),
@@ -53,8 +53,8 @@ function getPlans(t) {
     priceStars: 3330,
     period: t('pricing.period.month'),
     description: t('pricing.agency.description'),
+    bridgeLimit: 10,
     features: [
-      t('pricing.agency.feature.bridges'),
       t('pricing.agency.feature.aiBudget'),
       t('pricing.agency.feature.aiAdaptation'),
       t('pricing.pro.feature.unlimitedPosts'),
@@ -103,9 +103,9 @@ function renderOneTimeSecondaryPrice(t, product, pricingRegion) {
   return `/ ${product.priceStars} ⭐`
 }
 
-function getComparisonRows(t) {
+function getComparisonRows(t, plans) {
   return [
-    [t('pricing.compare.bridges'), '1', '3', '10'],
+    [t('billing.syncBridges.title'), ...plans.map((plan) => plan.bridgeLimit)],
     [t('pricing.compare.posts'), t('pricing.compare.upTo20'), t('pricing.compare.unlimited'), t('pricing.compare.unlimited')],
     [t('pricing.compare.xCredits'), '10', '600', '2400'],
     [t('pricing.compare.aiContent'), t('pricing.compare.minimal'), t('pricing.compare.needed'), t('pricing.compare.triplePro')],
@@ -132,7 +132,7 @@ export default function Pricing() {
   const prices = new Map((catalog?.items || []).map((item) => [item.code, item]))
   const plans = getPlans(t).map((plan) => ({ ...plan, priceUsd: prices.has(plan.code) ? `$${prices.get(plan.code).price_usd_minor / 100}` : plan.priceUsd }))
   const oneTimeProducts = getOneTimeProducts(t).map((product) => ({ ...product, priceUsd: prices.has('migration_one_channel') ? `$${prices.get('migration_one_channel').price_usd_minor / 100}` : product.priceUsd }))
-  const comparisonRows = getComparisonRows(t)
+  const comparisonRows = getComparisonRows(t, plans)
   useEffect(() => {
     reachMetrikaGoal('pricing_view')
   }, [])
@@ -184,6 +184,7 @@ export default function Pricing() {
                   <span>{pricingRegion === 'io' && plan.code !== 'free' ? t('billing.lava.period') : plan.period}</span>
                 </div>
                 <ul className="check-list">
+                  <li>{t('billing.syncBridges.limit', { limit: plan.bridgeLimit })}</li>
                   {plan.features.map((feature) => (
                     <li key={feature}>{feature}</li>
                   ))}

@@ -2081,6 +2081,7 @@ export default function PostEditor() {
               {platformPreviews.map((item, index) => {
                 const statusText = bridgeAdaptationStatusText(item, t)
                 const isReview = item.adaptation_status === 'needs_review'
+                const channels = (item.targets || []).map((target) => target.title || target.platform_channel_id).filter(Boolean).join(', ')
                 return (
                   <div key={item.id || `${item.platform}-${index}`} className="post-editor-platform-preview">
                     <div className="post-editor-platform-preview-head">
@@ -2098,11 +2099,9 @@ export default function PostEditor() {
                         </span>
                       </div>
                     </div>
-                    <p className="post-editor-platform-preview-targets">
-                      {(item.targets || [])
-                        .map((target) => target.title || target.platform_channel_id)
-                        .join(', ')}
-                    </p>
+                    {channels && <p className="post-editor-platform-preview-targets">
+                      {t('postEditor.bridgePreview.channels', { channels })}
+                    </p>}
                     {statusText && (
                       <p className="post-editor-platform-preview-status">
                         {statusText}

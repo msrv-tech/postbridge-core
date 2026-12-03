@@ -886,8 +886,98 @@ test('keeps SaaS public marketing surfaces at root', async ({ page }) => {
 
   await page.goto('/pricing')
   await expect(page).toHaveURL('/pricing')
-  await expect(page.getByRole('heading', { name: 'AI, channels, and bridges with transparent plans.' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Plans for AI and publication sync' })).toBeVisible()
 })
+
+for (const locale of ['ru', 'en']) {
+  const ru = locale === 'ru'
+
+  test(`publishing terminology ${locale} prices and counts active sync bridges`, async ({ page }) => {
+    await mockSaasBff(page)
+    await page.addInitScript(locale => {
+      localStorage.setItem('postbridge_token', 'saas-token')
+      localStorage.setItem('postbridge.locale', locale)
+    }, locale)
+    const plans = [
+      { code: 'free', display_name: 'Free', max_channels: 1, price_usd_minor: 0 },
+      { code: 'pro', display_name: 'Pro', max_channels: 3, price_usd_minor: 1900, price_rub: 1990 },
+      { code: 'agency', display_name: 'Agency', max_channels: 10, price_usd_minor: 5900, price_rub: 5990 },
+    ]
+    let activeBridges = 2
+    await page.route('**/billing/catalog', route => route.fulfill({ json: { market: ru ? 'ru' : 'io', items: plans } }))
+    await page.route('**/workspaces/ws-1/billing/plans', route => route.fulfill({ json: { items: plans } }))
+    await page.route('**/workspaces/ws-1/dashboard/summary', route => route.fulfill({ json: {
+      channels_count: activeBridges, billing: { plan_code: 'pro', status: 'active' },
+    } }))
+    await page.goto('/pricing')
+    const unit = ru ? 'Активные мосты синхронизации' : 'Active sync bridges'
+    const limitText = limit => ru ? `Активных мостов синхронизации — до ${limit}` : `Active sync bridges — up to ${limit}`
+    for (const [plan, limit] of [['Free', 1], ['Pro', 3], ['Agency', 10]]) {
+      const card = page.locator('.pricing-card').filter({ has: page.getByRole('heading', { name: plan, exact: true }) })
+      await expect(card.getByText(limitText(limit), { exact: true })).toBeVisible()
+      if (plan === 'Pro') await expect(card.locator('.pricing-price-line')).toHaveText(ru ? '1 990 ₽' : '$19')
+    }
+    await expect(page.getByRole('row').filter({ has: page.getByRole('cell', { name: unit, exact: true }) })
+      .getByRole('cell')).toHaveText([unit, '1', '3', '10'])
+
+    await page.goto('/workspaces/ws-1/settings')
+    const countLabel = ru ? 'Ваши активные мосты синхронизации' : 'Your active sync bridges'
+    const counter = page.locator('.status-row').filter({ hasText: countLabel }).locator('strong')
+    await expect(counter).toHaveText('2')
+    await page.getByRole('button', { name: ru ? 'Сменить тариф' : 'Change plan', exact: true }).click()
+    await expect(page.locator('.plan-item .muted').filter({ hasText: /синхронизации|sync bridges/ }))
+      .toHaveText([limitText(1), limitText(3), limitText(10)])
+    activeBridges = 0
+    await page.reload()
+    await expect(counter).toHaveText('0')
+  })
+
+  test(`publishing terminology ${locale} separates platforms from named channels and retains manual review`, async ({ page }) => {
+    await mockSaasBff(page)
+    await page.addInitScript(locale => {
+      localStorage.setItem('postbridge_token', 'saas-token')
+      localStorage.setItem('postbridge.locale', locale)
+    }, locale)
+    const publications = []
+    await page.route('**/workspaces/ws-1/posts/platform-previews', route => {
+      const body = route.request().postDataJSON()
+      return route.fulfill({ json: { items: [{
+        platform: 'telegram', text: body.content_md, limit: 4096,
+        original_length: body.content_md.length, adapted_length: body.content_md.length, truncated: false,
+        adaptation_mode: 'ai_review', adaptation_status: body.include_ai_adaptation ? 'needs_review' : 'manual_preview_required',
+        targets: [
+          { title: 'Editorial', platform_channel_id: '-100111' },
+          { title: 'Updates', platform_channel_id: '-100222' },
+        ],
+      }] } })
+    })
+    await page.route('**/workspaces/ws-1/posts', route => {
+      if (route.request().method() !== 'POST') return route.fallback()
+      const body = route.request().postDataJSON()
+      publications.push(body)
+      return route.fulfill({ json: { id: 'checked-draft', ...body }, status: 201 })
+    })
+    await page.goto('/workspaces/ws-1/content/new')
+    await page.getByRole('button', { name: ru ? 'Скрыть помощника' : 'Hide assistant', exact: true }).click()
+    await page.locator('.w-md-editor textarea').first().fill('Studio update')
+    await expect(page.getByText(ru ? 'Платформы для ИИ-предпросмотра — TELEGRAM' : 'Platforms for AI preview — TELEGRAM', { exact: true })).toBeVisible()
+    await expect(page.getByText(ru ? 'Каналы публикации — Editorial, Updates' : 'Publishing channels — Editorial, Updates', { exact: true })).toBeVisible()
+    const publish = page.getByRole('button', { name: ru ? 'Опубликовать' : 'Publish', exact: true })
+    await publish.click()
+    await expect(page.getByText(ru ? 'Сначала сгенерируйте ИИ-предпросмотр для режима ручной проверки.' : 'Generate the AI preview first for manual review mode.')).toBeVisible()
+    expect(publications).toHaveLength(0)
+    await page.getByRole('button', { name: ru ? 'Сгенерировать ИИ-предпросмотр' : 'Generate AI preview', exact: true }).click()
+    await expect(page.locator('.post-editor-platform-preview-status'))
+      .toHaveText(ru ? 'Проверьте текст перед отправкой.' : 'Review the text before sending.')
+    await publish.click()
+    await expect(page.locator('.post-editor-review-gate').filter({ hasText: /TELEGRAM/ }))
+      .toContainText(ru ? 'Проверьте текст для платформ TELEGRAM' : 'for these platforms in “Bridge preview” — TELEGRAM')
+    expect(publications).toHaveLength(0)
+    await page.getByRole('button', { name: ru ? 'Проверил, опубликовать' : 'Checked, publish', exact: true }).click()
+    await expect(page).toHaveURL('/workspaces/ws-1/content')
+    expect(publications).toMatchObject([{ content_md: 'Studio update', status: 'published', bridge_review_approved: true }])
+  })
+}
 
 test('uses SaaS BFF contracts for an authenticated workspace', async ({ page }) => {
   const calls = []

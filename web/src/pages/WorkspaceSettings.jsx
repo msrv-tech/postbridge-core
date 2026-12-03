@@ -232,6 +232,7 @@ export default function WorkspaceSettings() {
     [workspaceAgentPolicy]
   )
   const billingEnabled = isBillingEnabled(user)
+  const activeSyncBridges = billingSummary?.channels_count
   const canManageBilling = canManageWorkspaceBilling(user, workspaceId)
   const workspaceName = user?.workspaces?.find((workspace) => workspace.id === workspaceId)?.name || workspaceId
   const aiTokenRemainder = buildAiTokenRemainder(billingSummary?.billing, t)
@@ -835,6 +836,12 @@ export default function WorkspaceSettings() {
                 {!canManageBilling && <span className="muted">{t('workspace.billingReadOnly')}</span>}
                 </>}
               </div>
+            </div>
+          )}
+          {billingEnabled && !isSelfhostMode() && Number.isSafeInteger(activeSyncBridges) && activeSyncBridges >= 0 && (
+            <div className="status-row">
+              <span className="status-label">{t('settings.activeSyncBridges')}</span>
+              <strong>{activeSyncBridges}</strong>
             </div>
           )}
           <div className="status-row">
