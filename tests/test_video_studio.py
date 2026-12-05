@@ -355,7 +355,8 @@ def test_mixed_clip_and_screenshot_normalize_audio_and_keep_caption_literal(stat
     video = store_video_material(session, tenant, clip)
     body = request(material).model_dump()
     body["scenes"][0]["caption"] = "100% %{pts} 'quoted' Привет"
-    body["scenes"].append({"asset_id": video["media_asset_id"], "duration_seconds": 1, "caption": "Second scene"})
+    body["scenes"].append({"asset_id": video["media_asset_id"], "duration_seconds": 1, "caption": "Second scene",
+                           "effect": "monochrome"})
     project = create_project(session, tenant, VideoCreate(**body))
     video_tasks.process_video_job.run(project["current"]["job_id"])
     session.expire_all()
@@ -367,6 +368,55 @@ def test_mixed_clip_and_screenshot_normalize_audio_and_keep_caption_literal(stat
     # Decode the complete output to catch concat errors beyond container metadata.
     subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-f", "null", "-"],
                    check=True, capture_output=True, timeout=20)
+    rgb = subprocess.run(["ffmpeg", "-v", "error", "-ss", "1.5", "-i", str(path), "-frames:v", "1",
+                          "-vf", "crop=2:2:540:960", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
+                         check=True, capture_output=True, timeout=20).stdout[:3]
+    assert max(rgb) - min(rgb) < 8
+
+
+def test_scene_effects_render_in_versions_without_replacing_source(state):
+    import subprocess
+
+    session, tenant, _, _, tmp = state
+    image = tmp / "color.png"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=64x64", "-frames:v", "1",
+                    "-threads", "1", str(image)], check=True, capture_output=True, timeout=20)
+    material = store_video_material(session, tenant, image)
+
+    def finish(revision):
+        video_tasks.process_video_job.run(revision["current"]["job_id"])
+        session.expire_all()
+        current = get_project(session, tenant, revision["id"])["current"]
+        assert current["status"] == "succeeded", current["error_code"]
+        asset = session.get(MediaAssetOrm, current["output_asset_id"])
+        return current, tmp / "storage" / asset.object_key
+
+    def pixel(path, second, *, center=True):
+        crop = "crop=2:2:540:960" if center else "crop=2:2:24:432"
+        rgb = subprocess.run(["ffmpeg", "-v", "error", "-ss", str(second), "-i", str(path), "-frames:v", "1",
+                              "-vf", crop, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"], check=True,
+                             capture_output=True, timeout=20).stdout
+        return tuple(rgb[:3])
+
+    scene = {"asset_id": material["media_asset_id"], "duration_seconds": 1}
+    project = create_project(session, tenant, VideoCreate(brief="Product demo", request_key=str(uuid4()), scenes=[
+        {**scene, "effect": "monochrome"}, {**scene, "effect": "sepia"},
+        {**scene, "effect": "vignette"}, scene,
+    ]))
+    current, rendered = finish(project)
+    assert [row.get("effect") for row in current["scenes"]] == ["monochrome", "sepia", "vignette", None]
+    grey, sepia, unchanged = (pixel(rendered, t) for t in (0.5, 1.5, 3.5))
+    assert max(grey) - min(grey) < 8
+    assert sepia[0] > sepia[1] > sepia[2] > 45
+    assert pixel(rendered, 2.5, center=False)[0] < pixel(rendered, 2.5)[0] - 25
+    assert unchanged[0] > 220 and max(unchanged[1:]) < 30
+
+    revised = revise_project(session, tenant, project["id"], VideoRevise(brief="Product demo", request_key=str(uuid4()),
+        expected_version=1, scenes=[{**scene, "effect": "none"}]))
+    current, result = finish(revised)
+    assert current["scenes"][0]["asset_id"] == material["media_asset_id"]
+    assert pixel(result, 0.5) == unchanged
+    assert rendered.is_file()
 
 
 def test_separate_cover_is_owned_versioned_and_uses_scene_text_not_private_brief(state):

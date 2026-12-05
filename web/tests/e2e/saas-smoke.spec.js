@@ -337,13 +337,15 @@ test('video autopilot accepts a task without files and exposes generated scenes 
   let assemblyObserved = false
   let edited = false
   let assistantRequest
+  let manualRevision
   const scenes = [1, 2].map((number) => ({ asset_id: `00000000-0000-4000-8000-00000000008${number + 1}`,
     duration_seconds: 10, caption: `Generated scene ${number}`, kind: 'image' }))
   const project = (status) => {
-    const current = { id: 'auto-revision', version: edited ? 2 : 1, mode: edited ? 'manual' : 'autopilot', status,
+    const version = manualRevision ? 3 : edited ? 2 : 1
+    const current = { id: 'auto-revision', version, mode: edited ? 'manual' : 'autopilot', status,
       stage: status === 'running' ? 'storyboard' : 'ready', scenes: status === 'running' ? [] : scenes,
       output_url: status === 'succeeded' ? '/video-test.mp4' : null, usage: { tokens_charged: status === 'succeeded' ? 50 : 0 } }
-    return { id: projectId, brief: 'Show how publishing saves time', current_version: edited ? 2 : 1, current, revisions: [current] }
+    return { id: projectId, brief: 'Show how publishing saves time', current_version: version, current, revisions: [current] }
   }
   await page.route('**/workspaces/ws-1/assistant/help', async (route) => {
     assistantRequest = route.request().postDataJSON()
@@ -367,6 +369,11 @@ test('video autopilot accepts a task without files and exposes generated scenes 
     if (route.request().method() === 'POST' && path.endsWith('/videos')) {
       created = route.request().postDataJSON()
       return reply(project('running'), 201)
+    }
+    if (route.request().method() === 'POST' && path.endsWith(`/${projectId}/revisions`)) {
+      manualRevision = route.request().postDataJSON()
+      scenes[0].effect = manualRevision.scenes[0].effect
+      return reply(project('succeeded'), 201)
     }
     if (path.endsWith(`/${projectId}`)) return reply(project(assemblyObserved ? 'succeeded' : 'running'))
     return reply({ items: [], has_more: false })
@@ -407,6 +414,15 @@ test('video autopilot accepts a task without files and exposes generated scenes 
   expect(assistantRequest.question).toBe('Make scene two three seconds long')
   expect(assistantRequest.client_context.video_project_id).toBe(projectId)
   await page.screenshot({ path: testInfo.outputPath('video-autopilot-edited.png'), fullPage: true })
+  const firstScene = page.getByRole('group', { name: 'Scene 1', exact: true })
+  await firstScene.getByText('Scene editing and replacement', { exact: true }).click()
+  const effect = firstScene.getByRole('combobox', { name: 'Scene effect', exact: true })
+  await effect.selectOption('sepia')
+  await page.getByRole('button', { name: 'Assemble video', exact: true }).click()
+  await expect.poll(() => manualRevision?.scenes[0].effect).toBe('sepia')
+  expect(manualRevision.expected_version).toBe(2)
+  expect(manualRevision.scenes[1]).not.toHaveProperty('effect')
+  await expect(effect).toHaveValue('sepia')
 })
 
 test('completed video prepares one editable post and recovers a lost response', async ({ page }, testInfo) => {

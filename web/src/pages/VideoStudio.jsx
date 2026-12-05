@@ -422,6 +422,13 @@ export default function VideoStudio() {
                   {scene.kind === 'video' && <label>{t('videoStoryboard.trimStart')}<input type="number" min="0" max="180" step="any" value={displaySeconds(scene.source_start_seconds || 0)} onChange={(e) => updateScene(index, { source_start_seconds: e.target.value })} /></label>}
                   {scene.kind !== 'video' && <label>{t('videoStoryboard.motion')}<select value={scene.motion || 'none'} onChange={(e) => updateScene(index, { motion: e.target.value })}>{['none', 'zoom_in', 'pan_left', 'pan_right'].map((value) => <option key={value} value={value}>{t(`videoStoryboard.motion.${value}`)}</option>)}</select></label>}
                   <label>{t('videoStoryboard.transition')}<select value={scene.transition || 'cut'} onChange={(e) => updateScene(index, { transition: e.target.value })}>{['cut', 'fade'].map((value) => <option key={value} value={value}>{t(`videoStoryboard.transition.${value}`)}</option>)}</select></label>
+                  <label>{t('videoStoryboard.effect')}
+                    <select value={scene.effect || 'none'} onChange={(e) => updateScene(index, { effect: e.target.value })}>
+                      {['none', 'monochrome', 'sepia', 'vignette'].map((value) => (
+                        <option key={value} value={value}>{t(`videoStoryboard.effect.${value}`)}</option>
+                      ))}
+                    </select>
+                  </label>
                   <details><summary>{t('videoStoryboard.replace')}</summary><VideoMaterialPicker workspaceId={workspaceId} disabled={busy || working(viewProject)} onChoose={(item) => updateScene(index, { asset_id: item.asset_id, url: item.url, kind: item.kind, source_start_seconds: undefined, image_prompt: undefined, regenerate_image: undefined, regenerate_video: undefined, generation_kind: undefined, motion: undefined, preview_url: undefined })} /></details>
                   {(capabilities.generated_media || capabilities.video_generation_enabled) && <>
                     {capabilities.generated_media && <label><input type="checkbox" checked={!!scene.regenerate_image} onChange={(e) => updateScene(index, { regenerate_image: e.target.checked || undefined, regenerate_video: undefined, generation_kind: 'image' })} />{t('videoStoryboard.regenerate')}</label>}

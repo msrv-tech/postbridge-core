@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from postbridge.config import get_settings
 from postbridge.infrastructure.media_storage import managed_media_url, upload_media_file
 from postbridge.models.domain import MediaAssetOrm, TenantOrm, VideoProjectOrm, VideoRevisionOrm, VideoProductionJobOrm, VideoSpeechAssetOrm
-from postbridge.services.video_media import HEIGHT, WIDTH, MAX_DURATION, MAX_SCENES, MAX_UPLOAD_BYTES, inspect_media, video_error
+from postbridge.services.video_media import HEIGHT, WIDTH, MAX_DURATION, MAX_SCENES, MAX_UPLOAD_BYTES, SceneEffect, inspect_media, video_error
 
 
 class VideoScene(BaseModel):
@@ -36,6 +36,7 @@ class VideoScene(BaseModel):
     source_start_seconds: float | None = Field(default=None, ge=0, le=180)
     motion: Literal["none", "zoom_in", "pan_left", "pan_right"] | None = None
     transition: Literal["cut", "fade"] | None = None
+    effect: SceneEffect | None = None
 
     @model_validator(mode="after")
     def check_visual(self):

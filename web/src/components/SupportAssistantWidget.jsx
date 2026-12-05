@@ -409,7 +409,7 @@ export default function SupportAssistantWidget({ workspaceId }) {
                 {answer.video_action.summary.voice && <p>{answer.video_action.summary.voice}</p>}
                 {answer.video_action.summary.scenes?.length > 0 && <details><summary>{t('assistant.video.scenes')}</summary>
                   {answer.video_action.summary.scenes.map((scene, index) => <p key={scene.scene_id || index} className="assistant-content-result">
-                    {index + 1}. {scene.caption}{scene.image_prompt ? `\n${scene.image_prompt}` : ''}{scene.narration_text ? `\n${scene.narration_text}` : ''}
+                    {index + 1}. {scene.caption}{scene.image_prompt ? `\n${scene.image_prompt}` : ''}{scene.narration_text ? `\n${scene.narration_text}` : ''}{scene.effect ? `\n${t('videoStoryboard.effect')} · ${t(`videoStoryboard.effect.${scene.effect}`)}` : ''}
                   </p>)}
                 </details>}
                 {answer.video_action.summary.source && <details><summary>{t('assistant.content.source')}</summary><p className="assistant-content-result">{answer.video_action.summary.source}</p></details>}

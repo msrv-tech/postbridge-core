@@ -100,7 +100,7 @@ function ConfirmationDetails({ summary }) {
     {scenes.length > 0 && <details>
       <summary>{t('assistant.video.scenes')}</summary>
       <ol>{scenes.map((scene, index) => <li key={index}>
-        {[scene.caption, scene.narration_text, scene.image_prompt].filter(nonempty).join(' · ')}
+        {[scene.caption, scene.narration_text, scene.image_prompt, scene.effect && t(`videoStoryboard.effect.${scene.effect}`)].filter(nonempty).join(' · ')}
       </li>)}</ol>
     </details>}
   </>

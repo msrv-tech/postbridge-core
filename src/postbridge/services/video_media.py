@@ -8,6 +8,7 @@ import subprocess
 import textwrap
 import wave
 from pathlib import Path
+from typing import Literal
 
 from postbridge.domain.errors import ValidationError
 
@@ -15,6 +16,12 @@ MAX_UPLOAD_BYTES = 64 * 1024 * 1024
 MAX_SCENES = 8
 MAX_DURATION = 45
 WIDTH, HEIGHT, FPS = 1080, 1920, 24
+SceneEffect = Literal["none", "monochrome", "sepia", "vignette"]
+EFFECT_FILTERS = {
+    "monochrome": ",hue=s=0",
+    "sepia": ",colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131",
+    "vignette": ",vignette=angle=PI/6",
+}
 
 
 def video_error(code: str, message: str) -> ValidationError:
@@ -122,6 +129,7 @@ def render_montage(scenes: list[dict], sources: dict[str, Path], directory: Path
             zoom = f"1+0.08*on/{frames}" if motion == "zoom_in" else "1.08"
             x = f"(iw-iw/zoom)*on/{frames}" if motion == "pan_right" else f"(iw-iw/zoom)*(1-on/{frames})" if motion == "pan_left" else "(iw-iw/zoom)/2"
             filters += f",zoompan=z='{zoom}':x='{x}':y='(ih-ih/zoom)/2':d=1:s={WIDTH}x{HEIGHT}:fps={FPS}"
+        filters += EFFECT_FILTERS.get(scene.get("effect"), "")
         if (scene.get("purpose") == "cta" or index == len(scenes) - 1) and options.get("brand_name"):
             brand = directory / f"brand-{index}.txt"
             brand.write_text("\n".join(textwrap.wrap(options["brand_name"], width=32)), encoding="utf-8")
@@ -186,8 +194,9 @@ def render_cover(scene, source, directory, options):
     text = directory / "cover-title.txt"
     text.write_text("\n".join(textwrap.wrap(title, width=24)), encoding="utf-8")
     color = (options.get("brand_color") or "#38bdf8").replace("#", "0x")
-    filters = ("scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,setsar=1,"
-        f"drawbox=x=0:y=0:w=iw:h=12:color={color}:t=fill")
+    filters = "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,setsar=1"
+    filters += EFFECT_FILTERS.get(scene.get("effect"), "")
+    filters += f",drawbox=x=0:y=0:w=iw:h=12:color={color}:t=fill"
     if title:
         filters += (f",drawtext=textfile='{text}':expansion=none:fontcolor=white:fontsize=48:"
             "x=(w-text_w)/2:y=h*0.62:box=1:boxcolor=black@0.72:boxborderw=22")
