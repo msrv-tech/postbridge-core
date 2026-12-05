@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 // Snapshots generated from the canonical backend projector, never product fixtures.
 const ru = JSON.parse(readFileSync(new URL('./fixtures/connectors-ru.json', import.meta.url)))
 const io = JSON.parse(readFileSync(new URL('./fixtures/connectors-io.json', import.meta.url)))
+const videoEdit = JSON.parse(readFileSync(new URL('./fixtures/video-edit-preview.json', import.meta.url)))
 const user = { id: 'connector-review-user', display_name: 'Review user', is_platform_admin: false,
   workspaces: [{ id: 'ws-one', name: 'Studio', role: 'owner' }, { id: 'ws-two', name: 'Shop', role: 'owner' }],
   features: { billing: { enabled: false } }, app_mode: 'saas' }
@@ -1119,3 +1120,85 @@ test('commerce marketer WB submits the exact size and previews video using read-
   await expect(assistant.locator('video')).toHaveAttribute('src', '/media/wb-video.mp4')
   expect(transport).toEqual([['POST', '/chat'], ['POST', '/actions/416/apply'], ['GET', '/actions/416/result']])
 })
+
+for (const outcome of ['lost acknowledgement', 'stale version']) {
+  test(`video edit preview in the Russian commerce marketer handles ${outcome}`, async ({ page }, testInfo) => {
+    await mockApi(page, { authenticated: true, locale: 'ru' })
+    await page.setViewportSize({ width: 390, height: 844 })
+    const native = pilotWorkspaceApi + '/woocommerce/connections'
+    const connection = 'woo-video-test'
+    const base = marketerBase('woocommerce', connection)
+    const chat = videoEdit.chat_response
+    const projectPath = `/workspaces/ws-one/content/videos/${chat.video_selection.project_id}`
+    const writes = []
+    let historyReads = 0
+    let hasTurn = false
+    let applied = false
+    await page.route(`**${native}`, route => route.fulfill({ json: { items: [
+      { id: connection, status: 'active', store_url: 'Studio Store' },
+    ] } }))
+    await page.route('**/commerce-marketer/woocommerce/**', route => {
+      const request = route.request()
+      const url = new URL(request.url())
+      if (url.pathname === base) return route.fulfill({ json: marketerProfile('woocommerce', connection) })
+      if (url.pathname === base + '/chat/history') {
+        historyReads++
+        if (!hasTurn) return route.fulfill({ json: { conversation_id: null, messages: [] } })
+        return route.fulfill({ json: { conversation_id: chat.conversation_id, messages: [{
+          id: 'preview-turn', role: 'assistant', ...chat,
+          ...(applied && videoEdit.apply_replay_response),
+          video_action: { ...chat.video_action, status: applied ? 'applied' : 'proposed' },
+        }] } })
+      }
+      if (url.pathname === base + '/chat') {
+        expect(request.method()).toBe('POST')
+        hasTurn = true
+        return route.fulfill({ json: chat })
+      }
+      expect(url.pathname).toBe(base + '/actions/321/apply')
+      expect(request.method()).toBe('POST')
+      writes.push(url.pathname)
+      if (outcome === 'stale version') {
+        const { status, code } = videoEdit.stale_apply
+        return route.fulfill({ status, json: { code, message: 'Selected video version is stale' } })
+      }
+      applied = true
+      return route.abort('failed')
+    })
+
+    await page.goto(pilotCatalogPath + '/woocommerce?assistant=commerce')
+    const assistant = page.getByRole('region', { name: 'ИИ-маркетолог' })
+    await assistant.getByRole('textbox', { name: 'Сообщение' }).fill('Добавь секунду и эффект сепии во вторую сцену')
+    await assistant.getByRole('button', { name: 'Отправить сообщение' }).click()
+    const card = assistant.getByRole('region', { name: 'Предпросмотр правок видео' })
+    await expect(card).toContainText('Демонстрация товара')
+    await expect(card.getByRole('link', { name: 'Выбрана версия 3' })).toHaveAttribute('href', projectPath + '?version=3')
+    await expect(card).toContainText('Длительность ролика 12 → 13 с')
+    await expect(card.getByText('Сцена 2', { exact: true })).toBeVisible()
+    await expect(card.getByText('Без эффекта')).toBeVisible()
+    await expect(card.getByText('Сепия')).toBeVisible()
+    await expect(card.getByText('Это второй кадр.', { exact: true })).toHaveCount(2)
+    expect(await card.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
+    const apply = card.getByRole('button', { name: 'Применить правки' })
+    expect(writes).toEqual([])
+    await apply.click()
+    await expect(apply).toHaveCount(0)
+    if (outcome === 'stale version') {
+      await expect(card.getByRole('alert')).toContainText('Версия видео изменилась.')
+      await expect(card.getByRole('button', { name: 'Проверить результат' })).toHaveCount(0)
+      await page.reload()
+      await expect(card.getByRole('alert')).toContainText('Версия видео изменилась.')
+    } else {
+      await expect(card.getByText('Подтверждение применения пока недоступно.')).toBeVisible()
+      await card.getByRole('button', { name: 'Проверить результат' }).click()
+      const result = card.getByRole('link', { name: 'Открыть версию 4' })
+      await expect(result).toHaveAttribute('href', projectPath + '?version=4')
+      expect(historyReads).toBe(2)
+      await page.screenshot({ path: testInfo.outputPath('commerce-video-edit-reconciled-mobile.png'), fullPage: true })
+      await page.reload()
+      await expect(result).toHaveAttribute('href', projectPath + '?version=4')
+    }
+    await expect(apply).toHaveCount(0)
+    expect(writes).toEqual([base + '/actions/321/apply'])
+  })
+}

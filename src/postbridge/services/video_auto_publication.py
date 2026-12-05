@@ -94,12 +94,15 @@ def episode_copy(db, revision, attribution):
     job = db.scalar(select(VideoProductionJobOrm).where(VideoProductionJobOrm.revision_id == revision.id))
     progress = (job.progress_json or {}) if job else {}
     publication = progress.get("publication")
-    if selection := progress.get("material_selection"):
+    if progress.get("material_selection"):
         from postbridge.services.material_selections import publication_caption
+        from postbridge.services.video_frame_sources import completed_frame_sources
         if not publication:
             raise video_error("VIDEO_PUBLIC_COPY_MISSING", "Wait for the localized title and description for this selection")
         language = (revision.production_options or {}).get("language", "ru")
-        return publication["title"], publication_caption(selection, language, publication["description"], attribution)
+        frames = completed_frame_sources(revision, progress)
+        if frames:
+            return publication["title"], publication_caption({"frames": frames}, language, publication["description"], attribution)
     if not publication:
         return None, attribution
     return publication["title"], f"{publication['description']}\n\n{attribution}"

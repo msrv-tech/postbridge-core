@@ -1,0 +1,124 @@
+{
+  "chat_response": {
+    "conversation_id": "fixture-chat",
+    "message": "Подготовил правку второй сцены.",
+    "video_selection": {
+      "project_id": "11000000-0000-4000-8000-000000000001",
+      "version": 3
+    },
+    "video_action": {
+      "id": "321",
+      "kind": "video_generation",
+      "status": "proposed",
+      "summary": {
+        "operation": "revise",
+        "brief": "Демонстрация товара",
+        "version": 3,
+        "payer": "workspace",
+        "preview": {
+          "schema_version": "video_scene_edit.v1",
+          "project_id": "11000000-0000-4000-8000-000000000001",
+          "source_version": 3,
+          "duration_seconds": {
+            "before": 12,
+            "after": 13
+          },
+          "changes": [
+            {
+              "scene_id": "scene-two",
+              "before": {
+                "position": 2,
+                "duration_seconds": 4,
+                "asset_id": "22000000-0000-4000-8000-000000000002",
+                "narration_text": "Это второй кадр.",
+                "speech_asset_id": "33000000-0000-4000-8000-000000000003",
+                "effect": "none",
+                "regenerate_image": false,
+                "regenerate_video": false
+              },
+              "after": {
+                "position": 2,
+                "duration_seconds": 5,
+                "asset_id": "22000000-0000-4000-8000-000000000002",
+                "narration_text": "Это второй кадр.",
+                "speech_asset_id": "33000000-0000-4000-8000-000000000003",
+                "effect": "sepia",
+                "regenerate_image": false,
+                "regenerate_video": false
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "mcp_response": {
+    "video_action": {
+      "id": "321",
+      "kind": "video_generation",
+      "status": "proposed",
+      "summary": {
+        "operation": "revise",
+        "brief": "Демонстрация товара",
+        "version": 3,
+        "payer": "workspace",
+        "preview": {
+          "schema_version": "video_scene_edit.v1",
+          "project_id": "11000000-0000-4000-8000-000000000001",
+          "source_version": 3,
+          "duration_seconds": {
+            "before": 12,
+            "after": 13
+          },
+          "changes": [
+            {
+              "scene_id": "scene-two",
+              "before": {
+                "position": 2,
+                "duration_seconds": 4,
+                "asset_id": "22000000-0000-4000-8000-000000000002",
+                "narration_text": "Это второй кадр.",
+                "speech_asset_id": "33000000-0000-4000-8000-000000000003",
+                "effect": "none",
+                "regenerate_image": false,
+                "regenerate_video": false
+              },
+              "after": {
+                "position": 2,
+                "duration_seconds": 5,
+                "asset_id": "22000000-0000-4000-8000-000000000002",
+                "narration_text": "Это второй кадр.",
+                "speech_asset_id": "33000000-0000-4000-8000-000000000003",
+                "effect": "sepia",
+                "regenerate_image": false,
+                "regenerate_video": false
+              }
+            }
+          ]
+        }
+      }
+    },
+    "requires_confirmation": true,
+    "generation_started": false
+  },
+  "apply_response": {
+    "route": "/workspaces/fixture/content/videos/11000000-0000-4000-8000-000000000001",
+    "video_update": {
+      "project_id": "11000000-0000-4000-8000-000000000001",
+      "version": 4,
+      "status": "queued"
+    }
+  },
+  "apply_replay_response": {
+    "route": "/workspaces/fixture/content/videos/11000000-0000-4000-8000-000000000001",
+    "video_update": {
+      "project_id": "11000000-0000-4000-8000-000000000001",
+      "version": 4,
+      "status": "queued"
+    }
+  },
+  "stale_apply": {
+    "status": 409,
+    "code": "VIDEO_VERSION_CONFLICT"
+  }
+}

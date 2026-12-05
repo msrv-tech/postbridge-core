@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useI18n } from '../i18n'
 import { useWorkspaceSwitchGuard } from './WorkspaceNavigation'
 import { CommerceActionCard, CommerceResult, CommerceVideoPreview } from './CommerceMarketerResult'
+import VideoEditPreviewCard, { isVideoEditPreviewCard } from './VideoEditPreviewCard'
 import './CommerceMarketer.css'
 
 const emptyThread = { conversationId: null, messages: [], product: null }
@@ -102,7 +103,7 @@ function Conversation({ workspaceId, actorId, binding, transport, onBusy }) {
   const pending = useRef(null)
   const productIds = useRef(undefined)
 
-  const reportError = (failure, historyRequest = false) => {
+  const reportError = (failure, historyRequest = false, reportLocally = false) => {
     if (!active.current) return
     if ([401, 403, 410].includes(failure?.status) || (historyRequest && failure?.status === 404)) {
       setDenied(true)
@@ -112,7 +113,7 @@ function Conversation({ workspaceId, actorId, binding, transport, onBusy }) {
       pending.current = null
       setQuestion('')
       setError('access')
-    } else {
+    } else if (!reportLocally) {
       setError(failure?.status === 429 ? 'rateLimit' : 'error')
     }
   }
@@ -143,14 +144,18 @@ function Conversation({ workspaceId, actorId, binding, transport, onBusy }) {
     }
   }, [transport, onBusy])
 
-  const run = async (work, historyRequest = false) => {
+  const run = async (work, { historyRequest = false, reportLocally = false } = {}) => {
     if (inProgress.current || denied || initializing) return
     inProgress.current = true
     setBusy(true)
     onBusy(true)
     setError('')
-    try { await work() } catch (failure) { reportError(failure, historyRequest) }
-    finally {
+    try {
+      return await work()
+    } catch (failure) {
+      reportError(failure, historyRequest, reportLocally)
+      if (reportLocally) throw failure
+    } finally {
       inProgress.current = false
       if (active.current) {
         setBusy(false)
@@ -166,7 +171,7 @@ function Conversation({ workspaceId, actorId, binding, transport, onBusy }) {
       setThread(current => ({ ...current, ...history }))
       setHistoryReady(true)
     }
-  }, true)
+  }, { historyRequest: true })
 
   const search = (query) => run(async () => {
     const results = await transport.search(query)
@@ -237,6 +242,13 @@ function Conversation({ workspaceId, actorId, binding, transport, onBusy }) {
     })
   }
 
+  const applyVideoEdit = (cardId) => run(() => transport.apply(cardId), { reportLocally: true })
+
+  const readVideoEdit = (cardId) => run(async () => {
+    const history = readHistory(await transport.history({ conversationId: thread.conversationId }))
+    return history.messages.find(row => row.role === 'assistant' && String(row.video_action?.id) === cardId)
+  }, { historyRequest: true, reportLocally: true })
+
   const readVideo = (cardId) => run(async () => {
     const result = await transport.result(cardId)
     if (!isText(result?.status)) throw new Error('Invalid video result')
@@ -259,7 +271,11 @@ function Conversation({ workspaceId, actorId, binding, transport, onBusy }) {
       {thread.messages.map((row, index) => <div key={row.id || index} className={`commerce-marketer-message is-${row.role}`}>
         <strong>{row.role === 'user' ? t('commerceMarketer.you') : t('commerceMarketer.title')}</strong>
         {isText(row.message) && <p className="commerce-marketer-text">{row.message}</p>}
-        {row.role === 'assistant' && <>
+        {row.role === 'assistant' && (isVideoEditPreviewCard(row.video_action) ?
+          <VideoEditPreviewCard key={row.video_action.id} workspaceId={workspaceId} actorId={actorId}
+            scope={`commerce:${binding.provider}:${binding.id}`} card={row.video_action} videoUpdate={row.video_update}
+            disabled={!historyReady || busy} onApply={transport.apply && applyVideoEdit} onReadback={readVideoEdit} />
+          : <>
           <CommerceActionCard card={row.video_action} disabled={!historyReady || busy}
             uncertain={uncertain.includes(String(row.video_action?.id))}
             onApply={transport.apply && apply} />
@@ -268,7 +284,7 @@ function Conversation({ workspaceId, actorId, binding, transport, onBusy }) {
             && (row.video_action.status === 'applied' || uncertain.includes(String(row.video_action.id)))
             && <CommerceVideoPreview result={videoResults[row.video_action.id]} disabled={busy}
               onRead={() => readVideo(row.video_action.id)} />}
-        </>}
+        </>)}
       </div>)}
     </div>
     {error && <p role="alert" className="error">{t(`commerceMarketer.${error}`)}</p>}

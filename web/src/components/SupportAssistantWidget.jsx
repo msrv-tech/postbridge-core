@@ -9,6 +9,8 @@ import {
 } from '../adapters/supportAssistantVisibility'
 import { isSelfhostMode } from '../adapters/runtime'
 import { useI18n } from '../i18n'
+import { useAuth } from '../useAuth'
+import VideoEditPreviewCard, { isVideoEditPreviewCard } from './VideoEditPreviewCard'
 import { reachMetrikaGoal } from '../metrika'
 
 function assistantActionRoute(workspaceId, response) {
@@ -87,13 +89,16 @@ export default function SupportAssistantWidget({ workspaceId }) {
   const location = useLocation()
   const navigate = useNavigate()
   const { locale, t } = useI18n()
+  const { user } = useAuth()
+  const actorId = user?.user_id || user?.id
   const connectorPage = /\/connectors(?:\/|$)/.test(location.pathname)
   const widgetStorageId = workspaceId || 'general'
   const videoProjectId = location.pathname.match(/\/content\/videos\/([0-9a-f-]{36})$/i)?.[1] || ''
   const [mode, setMode] = useState(() => workspaceId && ['content', 'video', 'agents'].includes(pageFromPath(location.pathname)) ? 'generation' : 'support')
   const [queuedQuestion, setQueuedQuestion] = useState('')
   const [pendingCard, setPendingCard] = useState('')
-  const contextKey = mode === 'support' ? `support/${locale}` : `${workspaceId}/${location.pathname}${location.search}/generation`
+  const contextKey = mode === 'support' ? `support/${locale}`
+    : JSON.stringify([actorId, workspaceId, location.pathname, location.search, 'generation'])
   const contextRef = useRef(contextKey)
   contextRef.current = contextKey
   useEffect(() => {
@@ -229,7 +234,7 @@ export default function SupportAssistantWidget({ workspaceId }) {
       if (contextRef.current !== requestContext) return
       requestRef.current = null
       setAnswer(response)
-      if (response.video_update?.project_id === videoProjectId) {
+      if (!isVideoEditPreviewCard(response.video_action) && response.video_update?.project_id === videoProjectId) {
         window.dispatchEvent(new CustomEvent('postbridge-video-updated', { detail: { workspaceId, ...response.video_update } }))
       }
       setConversationId(response.conversation_id || conversationId)
@@ -280,12 +285,30 @@ export default function SupportAssistantWidget({ workspaceId }) {
     finally { if (contextRef.current === requestContext) setLoading(false) }
   }
 
+  const runVideoPreviewRequest = async (request, cardId) => {
+    const requestContext = contextKey
+    setLoading(true)
+    setError('')
+    try {
+      return await request(workspaceId, cardId)
+    } catch (failure) {
+      if (contextRef.current === requestContext && [401, 403, 410].includes(failure?.status)) {
+        setAnswer(null)
+        setError(failure.message)
+      }
+      throw failure
+    } finally {
+      if (contextRef.current === requestContext) setLoading(false)
+    }
+  }
+
   const submitQuestion = (event) => {
     event.preventDefault()
     void askAssistant(question)
   }
 
-  const actionRoute = assistantActionRoute(workspaceId, answer)
+  const videoEditPreview = isVideoEditPreviewCard(answer?.video_action)
+  const actionRoute = videoEditPreview ? '' : assistantActionRoute(workspaceId, answer)
   const widgetStyle = position ? { left: `${position.x}px`, top: `${position.y}px`, right: 'auto', bottom: 'auto' } : undefined
   const startDrag = (event) => {
     const target = event.target instanceof Element ? event.target : null
@@ -357,8 +380,14 @@ export default function SupportAssistantWidget({ workspaceId }) {
           ) : (
             <p className="section-copy">{t('assistant.empty')}</p>
           )}
-          {answer?.video_update && answer.video_update.project_id !== videoProjectId && <Link className="btn btn-secondary" to={`/workspaces/${workspaceId}/content/videos/${answer.video_update.project_id}`}>{t('video.open')}</Link>}
-          {answer?.video_action && <div className="support-assistant-video-card">
+          {!videoEditPreview && answer?.video_update && answer.video_update.project_id !== videoProjectId && <Link className="btn btn-secondary" to={`/workspaces/${workspaceId}/content/videos/${answer.video_update.project_id}`}>{t('video.open')}</Link>}
+          {videoEditPreview ? <div className="support-assistant-video-card">
+            <VideoEditPreviewCard key={JSON.stringify([actorId, contextKey, answer.video_action.id])}
+              workspaceId={workspaceId} actorId={actorId} scope="assistant"
+              card={answer.video_action} videoUpdate={answer.video_update} disabled={loading}
+              onApply={id => runVideoPreviewRequest(applyAssistantVideoAction, id)}
+              onReadback={id => runVideoPreviewRequest(readAssistantAction, id)} />
+          </div> : answer?.video_action && <div className="support-assistant-video-card">
             <strong>{t(answer.video_action.summary.material_schedule ? "materialSelection.schedule" : `videoAssistant.card.${answer.video_action.kind}`)}</strong>
             <p>{answer.video_action.summary.brief}</p>
             {answer.video_action.summary.version && <p>{t('video.version', { version: answer.video_action.summary.version })}</p>}

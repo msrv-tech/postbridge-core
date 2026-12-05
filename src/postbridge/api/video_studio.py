@@ -13,6 +13,7 @@ from postbridge.api.service_auth import require_service_tenant
 from postbridge.config import get_settings
 from postbridge.db import get_db_session
 from postbridge.services import video_studio as service
+from postbridge.services import video_scene_edits as scene_edits
 from postbridge.services.video_media import MAX_UPLOAD_BYTES, video_error
 from postbridge.services.video_post_drafts import PrepareVideoPost, prepare_post_draft
 from postbridge.services.video_publication import ApproveVideoPublication, approve_publication, publication_view, retry_failed_target, cancel_pending
@@ -206,6 +207,16 @@ def build_router(prefix, tenant_dependency):
     def revise(project_id: UUID, payload: service.VideoRevise, tenant_id: str = Depends(tenant_dependency),
                session: Session = Depends(get_db_session)):
         return service.revise_project(session, tenant_id, str(project_id), payload)
+
+    @router.post("/{project_id}/scene-edits/preview")
+    def preview_scene_edit(project_id: UUID, payload: scene_edits.SceneEdits,
+                           tenant_id: str = Depends(tenant_dependency), session: Session = Depends(get_db_session)):
+        return scene_edits.preview_scene_edits(session, tenant_id, str(project_id), payload)
+
+    @router.post("/{project_id}/scene-edits", status_code=201)
+    def apply_scene_edit(project_id: UUID, payload: scene_edits.ApplySceneEdits,
+                         tenant_id: str = Depends(tenant_dependency), session: Session = Depends(get_db_session)):
+        return scene_edits.apply_scene_edits(session, tenant_id, str(project_id), payload)
 
     @router.post("/{project_id}/cancel")
     def cancel(project_id: UUID, payload: CancelVideo, tenant_id: str = Depends(tenant_dependency),

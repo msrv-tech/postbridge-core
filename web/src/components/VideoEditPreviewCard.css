@@ -1,0 +1,40 @@
+.video-edit-preview {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.video-edit-preview p,
+.video-edit-preview dl,
+.video-edit-preview dd {
+  margin: 0;
+}
+
+.video-edit-preview a {
+  text-decoration: underline;
+}
+
+.video-edit-preview .btn {
+  justify-self: start;
+  max-width: 100%;
+  white-space: normal;
+}
+
+.video-edit-preview-scene {
+  display: grid;
+  gap: 8px;
+  border-top: 1px solid var(--border, #334155);
+  padding-block: 8px;
+}
+
+.video-edit-preview-comparison {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 116px), 1fr));
+  gap: 10px;
+}
+
+.video-edit-preview-comparison dt {
+  margin-top: 4px;
+  font-size: .85em;
+}

@@ -1,8 +1,10 @@
 import { expect, test } from '@playwright/test'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+
+const videoEdit = JSON.parse(await readFile(new URL('./fixtures/video-edit-preview.json', import.meta.url), 'utf8'))
 
 const saasUser = {
   id: 'user-1',
@@ -340,8 +342,14 @@ test('video autopilot accepts a task without files and exposes generated scenes 
   let manualRevision
   const scenes = [1, 2].map((number) => ({ asset_id: `00000000-0000-4000-8000-00000000008${number + 1}`,
     duration_seconds: 10, caption: `Generated scene ${number}`, kind: 'image' }))
+  const firstSceneMedia = {
+    asset_id: '00000000-0000-4000-8000-000000000082',
+    narration_text: 'Show the product in use.',
+    speech_asset_id: '00000000-0000-4000-8000-000000000084',
+  }
+  Object.assign(scenes[0], firstSceneMedia)
   const project = (status) => {
-    const version = manualRevision ? 3 : edited ? 2 : 1
+    const version = manualRevision ? manualRevision.expected_version + 1 : edited ? 2 : 1
     const current = { id: 'auto-revision', version, mode: edited ? 'manual' : 'autopilot', status,
       stage: status === 'running' ? 'storyboard' : 'ready', scenes: status === 'running' ? [] : scenes,
       output_url: status === 'succeeded' ? '/video-test.mp4' : null, usage: { tokens_charged: status === 'succeeded' ? 50 : 0 } }
@@ -372,7 +380,7 @@ test('video autopilot accepts a task without files and exposes generated scenes 
     }
     if (route.request().method() === 'POST' && path.endsWith(`/${projectId}/revisions`)) {
       manualRevision = route.request().postDataJSON()
-      scenes[0].effect = manualRevision.scenes[0].effect
+      Object.assign(scenes[0], manualRevision.scenes[0])
       return reply(project('succeeded'), 201)
     }
     if (path.endsWith(`/${projectId}`)) return reply(project(assemblyObserved ? 'succeeded' : 'running'))
@@ -423,6 +431,12 @@ test('video autopilot accepts a task without files and exposes generated scenes 
   expect(manualRevision.expected_version).toBe(2)
   expect(manualRevision.scenes[1]).not.toHaveProperty('effect')
   await expect(effect).toHaveValue('sepia')
+  await effect.selectOption('none')
+  await page.getByRole('button', { name: 'Assemble video', exact: true }).click()
+  await expect.poll(() => manualRevision?.scenes[0].effect).toBe('none')
+  expect(manualRevision.expected_version).toBe(3)
+  expect(manualRevision.scenes[0]).toMatchObject(firstSceneMedia)
+  await expect(effect).toHaveValue('none')
 })
 
 test('completed video prepares one editable post and recovers a lost response', async ({ page }, testInfo) => {
@@ -2650,4 +2664,79 @@ test('Meta owner inventory adapter enforces the frozen schema and selfhost perfo
   expect(checks.unicode).toBe('😀'.repeat(255))
   expect(checks.selfhostGuard).toBe(true)
   expect(state.calls.every(call => call.path === '/me/meta-connections' && !call.query?.some(([name]) => name === 'workspace' || name === 'owner_id'))).toBe(true)
+})
+
+test('video edit preview in the English assistant applies only by confirmation and opens the returned version', async ({ page }, testInfo) => {
+  await mockSaasBff(page)
+  const { project_id: project, version } = videoEdit.chat_response.video_selection
+  const path = `/workspaces/ws-1/content/videos/${project}`
+  const cardPath = '/workspaces/ws-1/assistant/actions/321'
+  let applyCount = 0
+  let request
+  const revisions = [2, 3, 4].map(version => ({ version, id: `revision-${version}`, mode: 'manual', status: 'succeeded',
+    scenes: [{ asset_id: '22000000-0000-4000-8000-000000000002', duration_seconds: 4, kind: 'image' }] }))
+  await page.route('**/workspaces/ws-1/videos**', route => {
+    const endpoint = new URL(route.request().url()).pathname
+    if (endpoint.endsWith('/capabilities')) return route.fulfill({ json: { enabled: true, autopilot_enabled: true } })
+    if (endpoint.endsWith('/batches')) return route.fulfill({ json: { items: [] } })
+    expect(endpoint).toBe(`/workspaces/ws-1/videos/${project}`)
+    const available = applyCount ? revisions : revisions.slice(0, 2)
+    return route.fulfill({ json: { id: project, brief: 'Product demonstration',
+      current: available.at(-1), current_version: available.at(-1).version, revisions: available } })
+  })
+  await page.route('**/workspaces/ws-1/assistant/help', route => {
+    request = route.request().postDataJSON()
+    return route.fulfill({ json: videoEdit.chat_response })
+  })
+  let respond
+  const pending = new Promise(resolve => { respond = resolve })
+  await page.route(`**${cardPath}/apply`, async route => {
+    expect(route.request().method()).toBe('POST')
+    applyCount++
+    await pending
+    return route.fulfill({ json: videoEdit.apply_response })
+  })
+  await page.route(`**${cardPath}`, route => route.fulfill({ json: {
+    ...videoEdit.chat_response, ...videoEdit.apply_replay_response,
+    video_action: { ...videoEdit.chat_response.video_action, status: 'applied' },
+  } }))
+  await page.addInitScript(() => {
+    localStorage.setItem('postbridge_token', 'saas-token')
+    localStorage.setItem('postbridge.locale', 'en')
+  })
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(`${path}?version=${version}`)
+  await expect(page.getByRole('combobox', { name: 'Language and version' })).toHaveValue('3')
+  await page.getByLabel('What would you like to change?').fill('Extend scene two by one second and use sepia')
+  await page.getByRole('button', { name: 'Edit with the assistant', exact: true }).click()
+  const card = page.getByRole('region', { name: 'Video edit preview' })
+  await expect(card).toContainText('Демонстрация товара')
+  await expect(card.getByRole('link', { name: 'Selected version 3' })).toHaveAttribute('href', `${path}?version=3`)
+  await expect(card).toContainText('Video duration 12 → 13 s')
+  await expect(card.getByText('Scene 2', { exact: true })).toBeVisible()
+  await expect(card.getByText('4 s', { exact: true })).toBeVisible()
+  await expect(card.getByText('5 s', { exact: true })).toBeVisible()
+  await expect(card.getByText('22000000-0000-4000-8000-000000000002', { exact: true })).toHaveCount(2)
+  await expect(card.getByText('Это второй кадр.', { exact: true })).toHaveCount(2)
+  await expect(card.getByText('No effect', { exact: true })).toBeVisible()
+  await expect(card.getByText('Sepia', { exact: true })).toBeVisible()
+  expect(request.client_context.video_project_id).toBe(project)
+  expect(request.client_context.video_selected_version).toBe(3)
+  expect(applyCount).toBe(0)
+  expect(await card.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
+  await page.screenshot({ path: testInfo.outputPath('assistant-video-edit-preview-mobile.png') })
+  await card.getByRole('button', { name: 'Apply edits' }).evaluate(button => { button.click(); button.click() })
+  await expect.poll(() => applyCount).toBe(1)
+  await expect(card.getByRole('status')).toContainText('Applying edits')
+  respond()
+  await expect(card.getByRole('link', { name: 'Open version 4' })).toHaveAttribute('href', `${path}?version=4`)
+  await expect(page).toHaveURL(`${path}?version=3`)
+  await expect(page.getByRole('combobox', { name: 'Language and version' })).toHaveValue('3')
+  await expect(card.getByRole('button', { name: 'Apply edits' })).toHaveCount(0)
+  await card.getByRole('link', { name: 'Open version 4' }).click()
+  await expect(page.getByRole('combobox', { name: 'Language and version' })).toHaveValue('4')
+  await page.goto(`${path}?assistant_card=321`)
+  await expect(card.getByRole('link', { name: 'Open version 4' })).toHaveAttribute('href', `${path}?version=4`)
+  await expect(card.getByRole('button', { name: 'Apply edits' })).toHaveCount(0)
+  expect(applyCount).toBe(1)
 })

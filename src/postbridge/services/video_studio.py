@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from postbridge.config import get_settings
 from postbridge.infrastructure.media_storage import managed_media_url, upload_media_file
 from postbridge.models.domain import MediaAssetOrm, TenantOrm, VideoProjectOrm, VideoRevisionOrm, VideoProductionJobOrm, VideoSpeechAssetOrm
+from postbridge.services.video_frame_sources import resolve_frame_sources, saved_frame_sources
 from postbridge.services.video_media import HEIGHT, WIDTH, MAX_DURATION, MAX_SCENES, MAX_UPLOAD_BYTES, SceneEffect, inspect_media, video_error
 
 
@@ -146,6 +147,27 @@ def _check_assets(session: Session, tenant_id: str, scenes: list[dict]):
             raise video_error("VIDEO_SPEECH_TOO_LONG", "A scene cannot cut off its narration")
 
 
+def editable_revision_scenes(session, revision, progress):
+    steps = progress.get("steps", {})
+    planned = steps.get("storyboard", {}).get("result", {}).get("scenes", [])
+    # Read effective media checkpoints while keeping the original manifest immutable.
+    scenes = [dict(scene) for scene in (progress.get("scenes") or planned or revision.scenes)]
+    for index, scene in enumerate(scenes):
+        if not scene.get("scene_id"):
+            scene["scene_id"] = str(uuid5(NAMESPACE_URL, f"postbridge-video-legacy:{revision.id}:{index}"))
+        native_step = steps.get(f"video:{index}", {})
+        image_step = steps.get(f"image:{index}", {})
+        completed = native_step if native_step.get("state") == "done" else image_step
+        source_id = completed.get("result", {}).get("asset_id") if completed.get("state") == "done" else None
+        source = session.get(MediaAssetOrm, source_id) if source_id else None
+        if source and source.tenant_id == revision.tenant_id:
+            scene["asset_id"] = source.id
+            scene.pop("regenerate_video", None)
+            scene.pop("regenerate_image", None)
+            scene.pop("source_start_seconds", None)
+    return scenes
+
+
 def project_payload(session: Session, project: VideoProjectOrm) -> dict:
     from postbridge.models.domain import VideoPostDraftOrm
     from postbridge.services.video_image_generation import operation_payloads
@@ -162,22 +184,7 @@ def project_payload(session: Session, project: VideoProjectOrm) -> dict:
         progress = (job.progress_json or {}) if job else {}
         image_operations = operation_payloads(progress)
         cover = session.get(MediaAssetOrm, (progress.get("cover") or {}).get("asset_id")) if progress.get("cover") else None
-        planned = progress.get("steps", {}).get("storyboard", {}).get("result", {}).get("scenes", [])
-        # The original manifest remains immutable. Expose verified checkpoints so
-        # a failed neighbour does not make the user repay a completed visual.
-        effective_scenes = [dict(scene) for scene in (progress.get("scenes") or planned or revision.scenes)]
-        for index, scene in enumerate(effective_scenes):
-            steps = progress.get("steps", {})
-            native_step = steps.get(f"video:{index}", {})
-            image_step = steps.get(f"image:{index}", {})
-            completed = native_step if native_step.get("state") == "done" else image_step
-            source_id = completed.get("result", {}).get("asset_id") if completed.get("state") == "done" else None
-            source = session.get(MediaAssetOrm, source_id) if source_id else None
-            if source and source.tenant_id == project.tenant_id:
-                scene["asset_id"] = source.id
-                scene.pop("regenerate_video", None)
-                scene.pop("regenerate_image", None)
-                scene.pop("source_start_seconds", None)
+        effective_scenes = editable_revision_scenes(session, revision, progress)
         for index, scene in enumerate(effective_scenes):
             source = session.get(MediaAssetOrm, scene["asset_id"]) if scene.get("asset_id") else None
             speech_asset = session.get(MediaAssetOrm, scene["speech_asset_id"]) if scene.get("speech_asset_id") else None
@@ -267,7 +274,7 @@ def project_by_request(session: Session, tenant_id: str, request_key: str) -> di
     return result
 
 
-def _add_revision(session: Session, project: VideoProjectOrm, payload: VideoCreate, *, material_selection=None):
+def _add_revision(session: Session, project: VideoProjectOrm, payload: VideoCreate, *, material_selection=None, frame_sources=None):
     scenes = [s.model_dump(exclude_none=True) for s in payload.scenes]
     # Serialize admission with media deletion and other submissions in this tenant.
     session.scalar(select(TenantOrm).where(TenantOrm.id == project.tenant_id).with_for_update())
@@ -307,8 +314,14 @@ def _add_revision(session: Session, project: VideoProjectOrm, payload: VideoCrea
         progress = {"billing": billing, "steps": {}} if paid else {}
         if material_selection:
             progress["material_selection"] = material_selection
-        session.add(VideoProductionJobOrm(id=str(uuid4()), tenant_id=project.tenant_id, revision_id=revision.id,
-            status="queued", stage="queued", attempts=0, progress_json=progress))
+        job = VideoProductionJobOrm(id=str(uuid4()), tenant_id=project.tenant_id, revision_id=revision.id,
+            status="queued", stage="queued", attempts=0, progress_json=progress)
+        session.add(job)
+    else:
+        job = None
+    if frame_sources is not None:
+        revision.production_options = {**revision.production_options, "frame_sources": frame_sources}
+    return revision, job
 
 
 def create_project(session: Session, tenant_id: str, payload: VideoCreate, *, agent_run_id: str | None = None,
@@ -344,8 +357,10 @@ def _check_replay(session: Session, project: VideoProjectOrm, payload: VideoCrea
     revision = session.scalar(select(VideoRevisionOrm).where(VideoRevisionOrm.project_id == project.id,
                                                             VideoRevisionOrm.request_key == payload.request_key))
     legacy_options = {"mode": "manual", "language": "ru", "duration_seconds": 20, "style": ""}
+    options = {key: value for key, value in ((revision.production_options or legacy_options) if revision else {}).items()
+               if key != "frame_sources"}
     if (revision is None or revision.scenes != [s.model_dump(exclude_none=True) for s in payload.scenes]
-            or project.brief != payload.brief or (revision.production_options or legacy_options) != production_options(payload)):
+            or project.brief != payload.brief or options != production_options(payload)):
         raise video_error("VIDEO_REQUEST_CONFLICT", "This request was already used with different inputs")
 
 
@@ -363,9 +378,15 @@ def revise_project(session: Session, tenant_id: str, project_id: str, payload: V
         raise video_error("VIDEO_VERSION_CONFLICT", "The project changed; refresh before editing")
     if project.current_version >= 100:
         raise video_error("VIDEO_REVISION_LIMIT", "This project has reached its revision limit")
+    source = session.scalar(select(VideoRevisionOrm).where(
+        VideoRevisionOrm.project_id == project.id, VideoRevisionOrm.version == project.current_version))
+    job = session.scalar(select(VideoProductionJobOrm).where(VideoProductionJobOrm.revision_id == source.id))
+    previous_frames = saved_frame_sources(source, (job.progress_json or {}) if job else {})
+    frame_sources = resolve_frame_sources(session, tenant_id,
+        [scene.model_dump(exclude_none=True) for scene in payload.scenes], previous_frames)
     project.current_version += 1
     project.updated_at = datetime.now(UTC)
-    _add_revision(session, project, payload)
+    _add_revision(session, project, payload, frame_sources=frame_sources)
     session.commit()
     return project_by_request(session, tenant_id, payload.request_key)
 

@@ -70,7 +70,8 @@ def create_voice_variant(session, tenant_id: str, project_id: str, payload: Voic
         scenes=scenes, billing_reservation_id=payload.billing_reservation_id, billing_budget_units=payload.billing_budget_units)
     source_options = source.production_options or {}
     create = create.model_copy(update={key: source_options[key] for key in ("template", "brand_name", "brand_color") if key in source_options})
-    _add_revision(session, project, create, material_selection=(job.progress_json or {}).get("material_selection"))
+    _add_revision(session, project, create, material_selection=(job.progress_json or {}).get("material_selection"),
+                  frame_sources=source_options.get("frame_sources"))
     revision = session.scalar(select(VideoRevisionOrm).where(VideoRevisionOrm.project_id == project.id,
         VideoRevisionOrm.version == project.current_version))
     revision.production_options = {**revision.production_options, "source_version": source.version,
@@ -146,7 +147,13 @@ def produce_speech(engine, *, scenes: list[dict], options: dict, directory: Path
             scene.update(shortened)
             scene["narration_shortened"] = True
         step_name = f"speech-short:{index}" if shortened else f"speech:{index}"
-        text = (scene.get("narration_text") if scene.get("narration_text") is not None else scene.get("caption", "")).strip()
+        if options.get("scene_edit_receipt"):
+            # Apply validated the saved audio against this exact scene text and duration.
+            if scene.get("speech_asset_id"):
+                continue
+            text = (scene.get("narration_text") or "").strip()
+        else:
+            text = (scene.get("narration_text") if scene.get("narration_text") is not None else scene.get("caption", "")).strip()
         scene.pop("speech_asset_id", None)
         if not text:
             continue

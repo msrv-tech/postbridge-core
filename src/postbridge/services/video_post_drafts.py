@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from postbridge.infrastructure.media_storage import managed_media_url
 from postbridge.models.domain import ContentItemOrm, MediaAssetOrm, VideoPostDraftOrm, VideoProductionJobOrm, VideoRevisionOrm
 from postbridge.services.postbridge_workspace_content import create_postbridge_content_item, _dump_extra, _load_extra
+from postbridge.services.video_frame_sources import completed_frame_sources
 from postbridge.services.video_media import video_error
 from postbridge.services.video_studio import _project, require_enabled
 
@@ -53,14 +54,15 @@ def prepare_post_draft(session: Session, tenant_id: str, project_id: str, payloa
     url = managed_media_url(asset.id, asset.object_key)
     origin = {"project_id": project.id, "version": revision.version, "output_asset_id": asset.id, "output_url": url}
     caption = payload.caption
-    if selection := (job.progress_json or {}).get("material_selection"):
+    progress = job.progress_json or {}
+    if selection := progress.get("material_selection"):
         origin["material_selection_version"] = selection["version"]
-        if not automatic_title:
-            from postbridge.services.material_selections import publication_caption
-            publication = (job.progress_json or {}).get("publication") or {}
-            automatic_title = publication.get("title")
-            caption = publication_caption(selection, (revision.production_options or {}).get("language"),
-                caption or publication.get("description", ""))
+    if not automatic_title and (frames := completed_frame_sources(revision, progress)):
+        from postbridge.services.material_selections import publication_caption
+        publication = progress.get("publication") or {}
+        automatic_title = publication.get("title")
+        caption = publication_caption({"frames": frames}, (revision.production_options or {}).get("language"),
+                                      caption or publication.get("description", ""))
     # The production brief can contain private instructions. Only the explicit caption
     # becomes publishable text. A later video revision never rewrites this post.
     content = create_postbridge_content_item(session, tenant_id=tenant_id, author_user_id=None,
