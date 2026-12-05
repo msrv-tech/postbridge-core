@@ -991,10 +991,10 @@ test('commerce marketer Woo selects an exact variant, retains a draft and verifi
   await expect(review.getByRole('button')).toHaveCount(0)
   expect(writes).toEqual(['318'])
   expect(turns.map(({ request_key, ...turn }) => turn)).toEqual([
-    { question: 'Draft copy', conversation_id: null, product_ids: ['531:781'] },
-    { question: 'Draft copy', conversation_id: null, product_ids: ['531:781'] },
-    { question: 'Make the same draft shorter', conversation_id: conversationId },
-    { question: 'Schedule the draft', conversation_id: conversationId },
+    { question: 'Draft copy', conversation_id: null, locale: 'en', product_ids: ['531:781'] },
+    { question: 'Draft copy', conversation_id: null, locale: 'en', product_ids: ['531:781'] },
+    { question: 'Make the same draft shorter', conversation_id: conversationId, locale: 'en' },
+    { question: 'Schedule the draft', conversation_id: conversationId, locale: 'en' },
   ])
   expect(turns[0].request_key).toBe(turns[1].request_key)
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
@@ -1202,3 +1202,94 @@ for (const outcome of ['lost acknowledgement', 'stale version']) {
     expect(writes).toEqual([base + '/actions/321/apply'])
   })
 }
+
+test('commerce marketer keeps chat locale separate from video language and preserves it on retry', async ({ page }) => {
+  await mockApi(page, { authenticated: true, locale: 'en' })
+  const native = pilotWorkspaceApi + '/woocommerce/connections'
+  const connection = 'woo-locale-fixture'
+  const base = marketerBase('woocommerce', connection)
+  const turns = []
+  const messages = []
+  const conversationId = 'localized-video-thread'
+  await page.route(`**${native}`, route => route.fulfill({ json: { items: [
+    { id: connection, status: 'active', store_url: 'Studio Store' },
+  ] } }))
+  await page.route('**/commerce-marketer/woocommerce/**', route => {
+    const request = route.request()
+    const path = new URL(request.url()).pathname
+    if (path === base) return route.fulfill({ json: marketerProfile('woocommerce', connection) })
+    if (path === base + '/chat/history') {
+      return route.fulfill({ json: { conversation_id: messages.length ? conversationId : null, messages } })
+    }
+    expect(path).toBe(base + '/chat')
+    expect(request.method()).toBe('POST')
+    const body = request.postDataJSON()
+    expect(body).not.toHaveProperty('language')
+    expect(body).not.toHaveProperty('voice')
+    turns.push(body)
+    if (turns.length === 1) return route.abort('failed')
+
+    const first = body.locale === 'en'
+    const id = first ? '731' : '732'
+    const reply = {
+      conversation_id: conversationId,
+      message: first ? 'The Russian video is ready for review.' : 'Английское видео готово к проверке.',
+      video_action: { id, kind: 'video_generation', status: 'proposed', summary: {
+        brief: first ? 'Демонстрация товара' : 'Product demonstration',
+        language: first ? 'ru' : 'en',
+        voice: first ? 'Kore' : 'Charon',
+        narration_enabled: true,
+        scenes: [{ caption: first ? 'Откройте каталог' : 'Open the catalogue',
+          narration_text: first ? 'Посмотрите наши товары.' : 'Discover our products.' }],
+      } },
+    }
+    messages.push({ role: 'user', message: body.question }, { id, role: 'assistant', ...reply })
+    return route.fulfill({ json: reply })
+  })
+
+  await page.goto(pilotCatalogPath)
+  const catalogMarketer = page.getByRole('region', { name: 'AI marketer' })
+  await catalogMarketer.getByRole('link', { name: 'WooCommerce' }).click()
+  await expect(page).toHaveURL(pilotCatalogPath + '/woocommerce?assistant=commerce')
+  const labels = (locale) => locale === 'en'
+    ? { panel: 'AI marketer', field: 'Message', send: 'Send message', card: 'Generate a video' }
+    : { panel: 'ИИ-маркетолог', field: 'Сообщение', send: 'Отправить сообщение', card: 'Создание видео' }
+  const assistant = (locale) => page.getByRole('region', { name: labels(locale).panel, exact: true })
+  const send = (locale) => assistant(locale).getByRole('button', { name: labels(locale).send, exact: true })
+  const question = (locale) => assistant(locale).getByRole('textbox', { name: labels(locale).field, exact: true })
+  const card = (locale) => assistant(locale).getByRole('region', { name: labels(locale).card, exact: true })
+
+  const firstQuestion = 'Prepare a Russian video with Russian narration and the Kore voice.'
+  await question('en').fill(firstQuestion)
+  await send('en').click()
+  await expect.poll(() => turns.length).toBe(1)
+  await expect(assistant('en').getByRole('alert')).toBeVisible()
+  expect(turns[0]).toMatchObject({ question: firstQuestion, conversation_id: null, locale: 'en' })
+
+  const language = page.locator('.language-select select').filter({ visible: true }).first()
+  await language.selectOption('ru')
+  await send('ru').click()
+  await expect(assistant('ru').getByText('The Russian video is ready for review.', { exact: true })).toBeVisible()
+  expect(turns[1]).toEqual(turns[0])
+  await expect(card('ru')).toContainText('Язык: Русский')
+  await expect(card('ru')).toContainText('Голос: Kore')
+  await expect(card('ru').getByRole('button', { name: 'Подтвердить действие' })).toBeVisible()
+
+  await language.selectOption('en')
+  await expect(card('en')).toContainText('Language: Russian')
+  await expect(card('en')).toContainText('Voice: Kore')
+  await expect(card('en').getByRole('button', { name: 'Confirm action' })).toBeVisible()
+  await card('en').getByText('Scenes and materials', { exact: true }).click()
+  await expect(card('en')).toContainText('Посмотрите наши товары.')
+
+  await language.selectOption('ru')
+  const secondQuestion = 'Подготовь видео на английском с английской озвучкой голосом Charon.'
+  await question('ru').fill(secondQuestion)
+  await send('ru').click()
+  const second = card('ru').filter({ hasText: 'Product demonstration' })
+  await expect(assistant('ru').getByText('Английское видео готово к проверке.', { exact: true })).toBeVisible()
+  await expect(second).toContainText('Язык: Английский')
+  await expect(second).toContainText('Голос: Charon')
+  expect(turns[2]).toMatchObject({ question: secondQuestion, conversation_id: conversationId, locale: 'ru' })
+  expect(turns[2].request_key).not.toBe(turns[0].request_key)
+})

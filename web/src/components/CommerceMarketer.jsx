@@ -85,7 +85,7 @@ function ProductPicker({ candidates, selected, search, searchLabel, select, busy
 }
 
 function Conversation({ workspaceId, actorId, binding, transport, onBusy }) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const id = useId()
   const storage = JSON.stringify(['postbridge.marketer.cards', actorId, workspaceId, binding.id])
   const [thread, setThread] = useState(emptyThread)
@@ -199,8 +199,13 @@ function Conversation({ workspaceId, actorId, binding, transport, onBusy }) {
     if (!historyReady || !question.trim()) return
     run(async () => {
       if (pending.current?.payload.question !== question.trim()) {
-        pending.current = { payload: { question: question.trim(), conversation_id: thread.conversationId, request_key: crypto.randomUUID(),
-          product_ids: productIds.current } }
+        pending.current = { payload: {
+          question: question.trim(),
+          conversation_id: thread.conversationId,
+          request_key: crypto.randomUUID(),
+          product_ids: productIds.current,
+          locale,
+        } }
       }
       const { payload: turn, refreshAfterReplay } = pending.current
       const reply = await transport.send(turn)

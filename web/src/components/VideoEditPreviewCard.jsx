@@ -61,8 +61,9 @@ function SceneSnapshot({ scene, label }) {
         : scene.speech_asset_id ? t('videoEditPreview.recordedSpeech') : t('videoEditPreview.empty')}</dd>
       <dt>{t('videoEditPreview.effect')}</dt>
       <dd>{effects.has(scene.effect) ? t(`videoStoryboard.effect.${scene.effect}`) : t('videoEditPreview.empty')}</dd>
-      {scene.regenerate_image && <><dt>{t('videoEditPreview.image')}</dt><dd>{t('videoEditPreview.regenerate')}</dd></>}
-      {scene.regenerate_video && <><dt>{t('videoEditPreview.video')}</dt><dd>{t('videoEditPreview.regenerate')}</dd></>}
+      {scene.regenerate_image && <><dt>{t('videoEditPreview.image')}</dt><dd>{t('videoEditPreview.replaceIllustration')}</dd></>}
+      {scene.regenerate_video && <><dt>{t('videoEditPreview.video')}</dt><dd>{t(scene.asset_id
+        ? 'videoEditPreview.animateFrame' : 'videoEditPreview.generateClip')}</dd></>}
     </dl> : <p>{t('videoEditPreview.noScene')}</p>}
   </div>
 }

@@ -76,16 +76,20 @@ export function CommerceVideoPreview({ result, disabled, onRead }) {
   </div>
 }
 
-function ConfirmationDetails({ summary }) {
+function ConfirmationDetails({ kind, summary }) {
   const { t } = useI18n()
   const destinations = Array.isArray(summary.destinations) ? summary.destinations : []
   const text = [summary.text, summary.caption, summary.brief].find(nonempty)
   const time = [summary.scheduled_publish_at, summary.publish_at, summary.schedule_cron, summary.time].filter(nonempty)
   const video = mediaPath(summary.output_url)
   const scenes = Array.isArray(summary.scenes) ? summary.scenes.filter(scene => scene && typeof scene === 'object') : []
+  const hasVideoSettings = ['video_generation', 'schedule', 'schedule_edit'].includes(kind)
+  const videoLanguage = hasVideoSettings && ['ru', 'en'].includes(summary.language) ? summary.language : null
   return <>
     {nonempty(summary.title) && <p><strong>{summary.title}</strong></p>}
     {text && <p className="commerce-marketer-text">{text}</p>}
+    {videoLanguage && <p>{t('assistant.content.language')}{': '}{t(`videoVoice.language.${videoLanguage}`)}</p>}
+    {hasVideoSettings && nonempty(summary.voice) && <p>{t('videoVoice.voice')}{': '}{t(`videoVoice.voice.${summary.voice}`, { defaultValue: summary.voice })}</p>}
     {destinations.length > 0 && <>
       <p>{t('commerceMarketer.destinations')}</p>
       <ul>{destinations.filter(destination => nonempty(destination?.title) || nonempty(destination?.platform)).map((destination, index) => <li key={destination.bridge_id || index}>
@@ -127,7 +131,7 @@ export function CommerceActionCard({ card, disabled, uncertain, onApply }) {
     : scheduling ? 'commerceMarketer.confirmSchedule' : publishing ? 'commerceMarketer.confirmDelivery' : 'commerceMarketer.confirmAction'
   return <section className="commerce-marketer-result" aria-label={label}>
     <strong>{label}</strong>
-    <ConfirmationDetails summary={summary} />
+    <ConfirmationDetails kind={card.kind} summary={summary} />
     {applied ? <p role="status">{t('videoAssistant.applied')}</p> : locked
       ? <p>{t('commerceMarketer.actionUnknown')}</p> : supported && complete && card.status === 'proposed' && onApply
         ? <button type="button" className="btn btn-small" disabled={disabled} onClick={() => onApply(card)}>
