@@ -292,6 +292,7 @@ class PublicationStatusEventOutboxOrm(Base):
 
 
 import postbridge.models.domain  # noqa: E402, F401 — регистрация ORM канонического домена
+import postbridge.models.ready_release  # noqa: E402, F401
 
 
 def create_engine_and_session() -> tuple:

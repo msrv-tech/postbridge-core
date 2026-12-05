@@ -1,0 +1,64 @@
+.ready-release-buffer {
+  border-top: 1px solid var(--border);
+  margin-block: 1rem;
+  padding-block-start: 1rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ready-release-buffer h3 {
+  margin-block-start: 0;
+}
+
+.ready-release-buffer-counts,
+.ready-release-buffer-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+  gap: .75rem;
+}
+
+.ready-release-buffer-counts dd {
+  margin: .25rem 0 0;
+  font-weight: 600;
+}
+
+.ready-release-buffer-shortage {
+  border-inline-start: 2px solid var(--border);
+  padding-inline-start: .75rem;
+  margin-block: .75rem;
+}
+
+.ready-release-buffer-form fieldset,
+.ready-release-buffer-form label {
+  display: grid;
+  gap: .5rem;
+  min-width: 0;
+}
+
+.ready-release-buffer-form fieldset {
+  border: 0;
+  margin: .75rem 0 0;
+  padding: 0;
+}
+
+.ready-release-buffer-form input,
+.ready-release-buffer-form select {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.ready-release-buffer-probe {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem;
+  align-items: end;
+}
+
+.ready-release-buffer-probe label {
+  flex: 1 1 12rem;
+}
+
+.ready-release-buffer-form .ready-release-buffer-toggle {
+  display: flex;
+  align-items: center;
+}

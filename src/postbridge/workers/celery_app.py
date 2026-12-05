@@ -29,6 +29,7 @@ def create_celery_app() -> Celery:
             "postbridge.workers.video_batch_tasks",
             "postbridge.workers.video_publication_tasks",
             "postbridge.workers.publication_analytics_tasks",
+            "postbridge.workers.ready_release_tasks",
         ],
     )
     app.conf.update(
@@ -50,6 +51,7 @@ def create_celery_app() -> Celery:
             },
             "dispatch-video-production-jobs": {"task": "postbridge.video.dispatch", "schedule": 30.0},
             "dispatch-video-publications": {"task": "postbridge.video.dispatch_publications", "schedule": 30.0},
+            "dispatch-ready-release-buffers": {"task": "postbridge.ready_buffer.dispatch", "schedule": 60.0},
             "recover-stuck-sync-jobs": {
                 "task": "postbridge.sync.recover_stuck_jobs",
                 "schedule": 60.0,

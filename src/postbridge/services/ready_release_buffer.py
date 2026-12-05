@@ -1,0 +1,372 @@
+"""Bounded preparation and one durable claim per approved schedule slot."""
+
+from datetime import UTC, datetime
+from itertools import islice
+import json
+from typing import Literal
+from uuid import UUID, uuid4
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from postbridge.config import get_settings
+from postbridge.domain.errors import PostbridgeError, ValidationError
+from postbridge.models.domain import AgentTaskOrm, ChannelOrm, MediaAssetOrm, VideoAgentExecutionOrm
+from postbridge.models.ready_release import ReadyReleaseBufferOrm, ReadyReleaseOrm
+from postbridge.services.video_publication import fingerprint
+
+
+class SourceProbe(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, frozen=True)
+    source_id: str = Field(min_length=1, max_length=128)
+    query: str = Field(min_length=1, max_length=300)
+
+
+class ReadyBufferSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    horizon: int = Field(ge=1, le=12)
+    max_attempts: int = Field(ge=1, le=24)
+    sources: list[SourceProbe] = Field(min_length=1, max_length=24)
+    material_source_task_id: UUID | None = None
+    generate_image: bool = False
+    editorial_language: Literal["ru", "en"] = "en"
+
+
+class VerifiedMaterials(BaseModel):
+    """Output of the authorized source verifier, never request JSON from an editor."""
+
+    model_config = ConfigDict(extra="forbid")
+    asset_ids: list[UUID] = Field(min_length=1, max_length=8)
+    evidence_id: UUID
+    fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class ReleaseSlot(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    opens_at: AwareDatetime
+    slot_at: AwareDatetime
+    deadline_at: AwareDatetime
+
+
+def _error(code, message):
+    return ValidationError(code=f"READY_BUFFER_{code}", message=message)
+
+
+def _task(session, tenant_id, task_id, *, lock):
+    stmt = select(AgentTaskOrm).where(AgentTaskOrm.tenant_id == tenant_id, AgentTaskOrm.id == task_id)
+    if lock:
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
+    task = session.scalar(stmt)
+    if task is None:
+        raise _error("NOT_FOUND", "Schedule not found")
+    return task
+
+
+def _buffer(session, task, *, refresh=True):
+    row = session.get(ReadyReleaseBufferOrm, task.id, populate_existing=refresh)
+    if row and row.active and row.tenant_id == task.tenant_id and row.channel_id == task.channel_id:
+        return row
+    return None
+
+
+def configure(session: Session, tenant_id: str, task_id: str, settings: ReadyBufferSettings):
+    """Enable only after the schedule owner and existing source policy have been validated."""
+    task = _task(session, tenant_id, task_id, lock=True)
+    channel = session.get(ChannelOrm, task.channel_id)
+    if not task.created_by or not task.schedule_cron or not channel or channel.tenant_id != tenant_id:
+        raise _error("CONSENT_REQUIRED", "Choose an authorized workspace schedule")
+    row = session.get(ReadyReleaseBufferOrm, task.id)
+    payload = settings.model_dump(mode="json")
+    if row and row.active and row.channel_id == task.channel_id and row.settings == payload:
+        return
+    if row is None:
+        row = ReadyReleaseBufferOrm(task_id=task.id, tenant_id=tenant_id, channel_id=task.channel_id)
+        session.add(row)
+    row.channel_id = task.channel_id
+    row.active = True
+    row.policy_epoch = str(uuid4())
+    row.settings = payload
+    row.last_shortage = None
+    row.next_refill_at = None
+    row.updated_at = datetime.now(UTC)
+    session.flush()
+
+
+def _policy(task, row):
+    return fingerprint([task.tenant_id, task.id, task.channel_id, task.created_by, task.mode, task.autonomy_mode,
+                        task.goal_text, task.editorial_instructions, json.loads(task.task_config_json or "{}"), task.schedule_cron,
+                        task.timezone, row.settings, row.policy_epoch])
+
+
+def _eligible(session, row, policy):
+    return list(session.scalars(select(ReadyReleaseOrm).where(
+        ReadyReleaseOrm.task_id == row.task_id, ReadyReleaseOrm.policy_hash == policy,
+        ReadyReleaseOrm.status.in_(("materials_ready", "preparing", "ready")),
+    ).order_by(ReadyReleaseOrm.created_at, ReadyReleaseOrm.id)))
+
+
+def enabled(session: Session, task: AgentTaskOrm) -> bool:
+    return _buffer(session, task) is not None
+
+
+def configure_by_owner(session, tenant_id, task_id, actor, settings):
+    task = _task(session, tenant_id, task_id, lock=True)
+    if task.created_by != actor or task.status == "archived":
+        raise _error("CONSENT_REQUIRED", "The current schedule owner is required")
+    if settings is None:
+        row = _buffer(session, task)
+        if row:
+            row.active = False
+            session.flush()
+    else:
+        from postbridge.services.ready_release_refill import configured_source
+        configured_source(session, task, settings)
+        configure(session, tenant_id, task_id, settings)
+    return status(session, tenant_id, task_id)
+
+
+def _media_available(session, task, asset_ids):
+    from postbridge.services.ready_release_checks import stored_asset_available
+
+    assets = session.scalars(select(MediaAssetOrm).where(
+        MediaAssetOrm.id.in_(asset_ids), MediaAssetOrm.tenant_id == task.tenant_id, MediaAssetOrm.byte_size > 0)).all()
+    return len(assets) == len(asset_ids) and all(stored_asset_available(asset) for asset in assets)
+
+
+def _update_status(session, row, code, *, stage, attempts, slots_missing, now):
+    row.last_shortage = {"stage": stage, "code": code, "attempts": attempts, "slots_missing": slots_missing} if code else None
+    row.updated_at = now
+    session.flush()
+
+
+def status(session: Session, tenant_id: str, task_id: str) -> dict:
+    task = _task(session, tenant_id, task_id, lock=False)
+    row = _buffer(session, task, refresh=False)
+    if row is None:
+        return {"enabled": False}
+    policy = _policy(task, row)
+    eligible = _eligible(session, row, policy) if task.status == "active" else []
+    return {"enabled": True, "horizon": row.settings["horizon"], "settings": row.settings, "materials_ready": len(eligible),
+        "preparing": sum(item.status == "preparing" for item in eligible),
+        "issues_ready": sum(item.status == "ready" for item in eligible),
+        "last_shortage": row.last_shortage if task.status == "active" else None, "updated_at": row.updated_at}
+
+
+def record_shortage(session, tenant_id, task_id, code, *, stage, now):
+    task = _task(session, tenant_id, task_id, lock=True)
+    row = _buffer(session, task)
+    if row:
+        missing = max(1, row.settings["horizon"] - status(session, tenant_id, task_id)["issues_ready"])
+        _update_status(session, row, code, stage=stage, attempts=0, slots_missing=missing, now=now)
+
+
+def refill(session: Session, tenant_id: str, task_id: str, lookup, *, now=None):
+    """Pick only verified source results. The lookup must read existing results, never produce them."""
+    now = now or datetime.now(UTC)
+    task = _task(session, tenant_id, task_id, lock=True)
+    row = _buffer(session, task)
+    if task.status != "active" or row is None:
+        return []
+    settings = ReadyBufferSettings.model_validate(row.settings)
+    policy = _policy(task, row)
+    current = _eligible(session, row, policy)
+    pending = max(0, settings.horizon - len(current))
+    known = set(session.scalars(select(ReadyReleaseOrm.material_fingerprint).where(ReadyReleaseOrm.task_id == task.id)))
+    selected = []
+    attempts = 0
+    probes = dict.fromkeys(settings.sources)
+    for probe in probes:
+        if not pending or attempts == settings.max_attempts:
+            break
+        attempts += 1
+        for materials in islice(lookup(probe), settings.max_attempts):
+            asset_ids = list(map(str, materials.asset_ids))
+            if materials.fingerprint in known or len(set(asset_ids)) != len(asset_ids) or not _media_available(session, task, asset_ids):
+                continue
+            item = ReadyReleaseOrm(id=str(uuid4()), task_id=task.id, policy_hash=policy, status="materials_ready",
+                                   material_fingerprint=materials.fingerprint, created_at=now,
+                                   material={"probe": probe.model_dump(), **materials.model_dump(mode="json")})
+            session.add(item)
+            selected.append(item.id)
+            known.add(materials.fingerprint)
+            pending -= 1
+            if not pending:
+                break
+    issues = sum(item.status == "ready" for item in current)
+    if pending:
+        _update_status(session, row, "READY_BUFFER_MATERIALS_SHORT", stage="materials", attempts=attempts,
+                       slots_missing=settings.horizon - issues, now=now)
+    elif issues < settings.horizon:
+        # Keep a specific preflight failure until new evidence or an explicit retry changes it.
+        previous = row.last_shortage or {}
+        code = previous.get("code") if previous.get("stage") in {"budget", "approval"} else "READY_BUFFER_PRODUCTION_PENDING"
+        _update_status(session, row, code, stage=previous.get("stage") if previous.get("stage") in {"budget", "approval"}
+                       else "production", attempts=attempts, slots_missing=settings.horizon - issues, now=now)
+    else:
+        _update_status(session, row, None, stage="production", attempts=attempts, slots_missing=0, now=now)
+    session.flush()
+    return selected
+
+
+def _release(session, task, row, release_id):
+    item = session.get(ReadyReleaseOrm, release_id, populate_existing=True)
+    if item is None or item.task_id != task.id or item.policy_hash != _policy(task, row):
+        raise _error("NOT_FOUND", "Ready release not found for this schedule")
+    return item
+
+
+def stage_production(session: Session, tenant_id: str, task_id: str, release_id: str, preflight):
+    """Preflight is the existing producer's trusted authorization and budget gate."""
+    task = _task(session, tenant_id, task_id, lock=True)
+    row = _buffer(session, task)
+    if row is None or task.status != "active":
+        return False
+    item = _release(session, task, row, release_id)
+    if item.status == "preparing":
+        return True
+    if item.status != "materials_ready":
+        return False
+    if not _media_available(session, task, item.material["asset_ids"]):
+        item.status = "invalidated"
+        _update_status(session, row, "READY_BUFFER_MATERIALS_UNAVAILABLE", stage="materials", attempts=0,
+                       slots_missing=max(1, row.settings["horizon"] - status(session, tenant_id, task_id)["issues_ready"]),
+                       now=datetime.now(UTC))
+        return False
+    try:
+        # Save only the durable receipt. This function never submits external production.
+        receipt = preflight(task, item.material)
+    except PostbridgeError as exc:
+        _update_status(session, row, exc.code, stage="budget" if "BUDGET" in exc.code else "approval", attempts=0,
+                       slots_missing=max(1, row.settings["horizon"] - status(session, tenant_id, task_id)["issues_ready"]),
+                       now=datetime.now(UTC))
+        return False
+    if receipt.get("kind") == "video":
+        execution = session.get(VideoAgentExecutionOrm, receipt.get("run_id"))
+        if execution is None or execution.tenant_id != task.tenant_id or execution.task_id != task.id:
+            raise _error("NOT_FOUND", "Video production does not belong to this schedule")
+        execution.input_snapshot = {**execution.input_snapshot, "ready_buffer_preparation": True}
+    item.issue = {"production_receipt": receipt}
+    item.status = "preparing"
+    session.flush()
+    return True
+
+
+def register_ready(session: Session, tenant_id: str, task_id: str, release_id: str):
+    """Record a full immutable output receipt only after the existing delivery validator accepts it."""
+    from postbridge.services.ready_release_checks import inspect_existing_issue
+
+    task = _task(session, tenant_id, task_id, lock=True)
+    row = _buffer(session, task)
+    if row is None or task.status != "active":
+        return False
+    item = _release(session, task, row, release_id)
+    if item.status == "ready":
+        return True
+    if item.status != "preparing":
+        return False
+    try:
+        snapshot = inspect_existing_issue(session, task, item.issue["production_receipt"], item.material)
+    except PostbridgeError as exc:
+        _update_status(session, row, exc.code, stage="production", attempts=0,
+                       slots_missing=max(1, row.settings["horizon"] - status(session, tenant_id, task_id)["issues_ready"]),
+                       now=datetime.now(UTC))
+        return False
+    issue_hash = fingerprint(snapshot)
+    # A producer replay referring to the same rendered release must not create another usable entry.
+    prior_issues = session.scalars(select(ReadyReleaseOrm).where(
+        ReadyReleaseOrm.task_id == task.id, ReadyReleaseOrm.id != item.id,
+        ReadyReleaseOrm.issue.is_not(None)))
+    if any((other.issue or {}).get("hash") == issue_hash for other in prior_issues):
+        item.status = "invalidated"
+        _update_status(session, row, "READY_BUFFER_DUPLICATE_ISSUE", stage="production", attempts=0,
+                       slots_missing=max(1, row.settings["horizon"] - status(session, tenant_id, task_id)["issues_ready"]),
+                       now=datetime.now(UTC))
+        session.flush()
+        return False
+    item.issue = {**item.issue, "snapshot": snapshot, "hash": issue_hash}
+    item.status = "ready"
+    session.flush()
+    shortage = max(0, row.settings["horizon"] - status(session, tenant_id, task_id)["issues_ready"])
+    _update_status(session, row, "READY_BUFFER_PRODUCTION_PENDING" if shortage else None, stage="production",
+                   attempts=0, slots_missing=shortage, now=datetime.now(UTC))
+    return True
+
+
+def claim(session: Session, tenant_id: str, task_id: str, slot: ReleaseSlot, *, now=None) -> dict:
+    """Bind one vetted release. Later stages use this receipt and still enforce the delivery window."""
+    from postbridge.services.ready_release_checks import inspect_existing_issue
+
+    now = now or datetime.now(UTC)
+    task = _task(session, tenant_id, task_id, lock=True)
+    row = _buffer(session, task)
+    if row is None:
+        return {"state": "disabled"}
+    existing = session.scalar(select(ReadyReleaseOrm).where(
+        ReadyReleaseOrm.task_id == task.id, ReadyReleaseOrm.slot_at == slot.slot_at))
+    if existing is not None:
+        if existing.policy_hash != _policy(task, row):
+            return {"state": "revoked", "code": "READY_BUFFER_POLICY_CHANGED"}
+        return {"state": "claimed", "release_id": existing.id, "issue": existing.issue["snapshot"], "replay": True}
+    if task.status != "active":
+        return {"state": "paused"}
+    if not slot.opens_at <= slot.slot_at <= slot.deadline_at or now >= slot.deadline_at:
+        return {"state": "missed", "code": "READY_BUFFER_DEADLINE_MISSED"}
+    if now < slot.opens_at:
+        return {"state": "not_due"}
+    for item in _eligible(session, row, _policy(task, row)):
+        if item.status != "ready":
+            continue
+        try:
+            snapshot = inspect_existing_issue(session, task, item.issue["production_receipt"], item.material)
+            if snapshot.get("publish_at") and datetime.fromisoformat(snapshot["publish_at"]) != slot.slot_at:
+                continue
+            if fingerprint(snapshot) != item.issue["hash"]:
+                raise _error("ISSUE_CHANGED", "The ready release no longer matches its approved snapshot")
+        except PostbridgeError as exc:
+            item.status = "invalidated"
+            _update_status(session, row, exc.code, stage="approval", attempts=0,
+                           slots_missing=max(1, row.settings["horizon"] - status(session, tenant_id, task_id)["issues_ready"]),
+                           now=now)
+            continue
+        item.status = "claimed"
+        item.slot_at = slot.slot_at
+        item.slot_deadline = slot.deadline_at
+        if snapshot["kind"] == "video":
+            # Freeze every locale's final request before handing it to hosted quota admission.
+            deliverable = {
+                **snapshot,
+                "outputs": [{**output, "approval": {**output["approval"], "publish_at": slot.slot_at.isoformat(),
+                                                      "timezone": task.timezone}} for output in snapshot["outputs"]],
+            }
+            item.issue = {**item.issue, "binding": {"actor_user_id": task.created_by,
+                                                    "deliverable": deliverable}}
+            if get_settings().postbridge_app_mode == "saas":
+                item.next_admission_at = now
+        session.flush()
+        missing = max(0, row.settings["horizon"] - status(session, tenant_id, task_id)["issues_ready"])
+        _update_status(session, row, "READY_BUFFER_REFILL_REQUIRED" if missing else None, stage="materials",
+                       attempts=0, slots_missing=missing, now=now)
+        return {"state": "claimed", "release_id": item.id, "issue": item.issue["snapshot"], "replay": False}
+    session.flush()
+    return {"state": "empty", "last_shortage": row.last_shortage}
+
+
+def permits_editorial_delivery(session, task, *, release_id, content_id, target_id, slot, now):
+    row = _buffer(session, task)
+    if row is None or not isinstance(slot, str):
+        return False
+    try:
+        scheduled = datetime.fromisoformat(slot)
+    except ValueError:
+        return False
+    item = session.get(ReadyReleaseOrm, release_id, populate_existing=True)
+    if (item is None or item.task_id != task.id or item.status != "claimed" or item.policy_hash != _policy(task, row)
+            or item.slot_at is None or item.slot_deadline is None):
+        return False
+    # SQLite represents timezone-aware timestamps as naive UTC.
+    assigned = item.slot_at if item.slot_at.tzinfo else item.slot_at.replace(tzinfo=UTC)
+    deadline = item.slot_deadline if item.slot_deadline.tzinfo else item.slot_deadline.replace(tzinfo=UTC)
+    issue = item.issue["snapshot"]
+    return (assigned == scheduled and assigned <= now < deadline and issue["kind"] == "editorial"
+            and issue["content_item_id"] == content_id and issue["target_channel_id"] == target_id)

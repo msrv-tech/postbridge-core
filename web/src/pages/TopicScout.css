@@ -1,0 +1,15 @@
+.topic-scout-schedule-layout {
+  display: grid;
+  grid-template-columns: minmax(360px, 1fr) minmax(320px, .9fr);
+  gap: 1rem;
+}
+
+.topic-scout-schedule-layout > div {
+  min-width: 0;
+}
+
+@media (max-width: 800px) {
+  .topic-scout-schedule-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

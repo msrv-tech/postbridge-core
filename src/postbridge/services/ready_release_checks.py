@@ -1,0 +1,123 @@
+"""Read-only validation of buffered outputs through the ordinary publication contracts."""
+
+import json
+from pathlib import Path
+
+from botocore.exceptions import BotoCoreError, ClientError
+from sqlalchemy import select
+
+from postbridge.config import get_settings
+from postbridge.domain.models import PostPayload
+from postbridge.models.domain import ContentItemOrm, MediaAssetOrm, MediaGenerationJobOrm, PublicationPlanOrm, VideoPostDraftOrm
+from postbridge.infrastructure.media_storage import _s3_client, managed_media_url
+from postbridge.services import editorial_media, video_auto_publication
+from postbridge.services.postbridge_workspace_content import SOURCE_TYPE, _load_extra
+from postbridge.services.publication_target_executor import _set_article_media
+from postbridge.services.video_media import video_error
+from postbridge.services.video_publication import approval_for_content, publication_view
+
+
+def stored_asset_available(asset):
+    settings = get_settings()
+    if not asset or not asset.byte_size:
+        return False
+    try:
+        if settings.media_storage_type == "s3":
+            result = _s3_client(settings).head_object(Bucket=settings.s3_bucket, Key=asset.object_key)
+            return result.get("ContentLength") == asset.byte_size
+        if settings.media_storage_type == "local":
+            root = Path(settings.media_storage_path).resolve()
+            path = (root / asset.object_key).resolve()
+            return path.is_relative_to(root) and path.is_file() and path.stat().st_size == asset.byte_size
+    except (OSError, BotoCoreError, ClientError):
+        return False
+    return False
+
+
+def _video_snapshot(session, task, receipt, material):
+    run_id = receipt.get("run_id")
+    execution = video_auto_publication.execution(session, task.tenant_id, run_id)
+    if execution.task_id != task.id:
+        raise video_error("VIDEO_SCHEDULE_NOT_FOUND", "Output does not belong to this schedule")
+    original_input = execution.input_snapshot.get("material_selection") or {}
+    original_assets = {frame["asset_id"] for frame in original_input.get("frames", [])}
+    if not original_assets and not original_input:
+        original_assets = {scene["asset_id"] for scene in execution.input_snapshot.get("video", {}).get("scenes", [])
+                           if scene.get("asset_id")}
+    if original_assets != set(material["asset_ids"]):
+        raise video_error("VIDEO_OUTPUT_CHANGED", "Completed video does not use this verified material set")
+    policy = video_auto_publication.assert_policy(session, task.tenant_id, execution)
+    revisions = video_auto_publication.execution_revisions(session, execution)
+    languages = {revision.production_options.get("language", "ru") for revision in revisions}
+    template = execution.input_snapshot.get("video") or {}
+    requested_languages = set(policy.language_bridge_ids)
+    if not requested_languages and template:
+        requested_languages = {template.get("language", "ru")}
+        requested_languages.update(variant["language"] for variant in execution.input_snapshot.get("variants", []))
+    if requested_languages and languages != requested_languages:
+        raise video_error("VIDEO_NOT_READY", "Wait for all approved language outputs")
+    outputs = []
+    for revision in revisions:
+        post_id = session.scalar(select(VideoPostDraftOrm.content_item_id).where(
+            VideoPostDraftOrm.revision_id == revision.id, VideoPostDraftOrm.tenant_id == task.tenant_id))
+        post = session.get(ContentItemOrm, post_id, populate_existing=True) if post_id else None
+        if not post or post.tenant_id != task.tenant_id or post.status != "draft" or approval_for_content(session, post.id):
+            raise video_error("VIDEO_NOT_READY", "Wait for the unassigned draft of each completed variant")
+        approved = video_auto_publication.auto_approval(session, task.tenant_id, run_id, post.id)
+        view = publication_view(session, task.tenant_id, post.id)
+        if not view["enabled"] or not stored_asset_available(session.get(MediaAssetOrm, view["snapshot"]["output_asset_id"])):
+            raise video_error("VIDEO_NOT_READY", "The ready MP4 or approved delivery capability is unavailable")
+        outputs.append({"content_item_id": post.id, "revision_id": revision.id, "version": revision.version,
+                        "language": revision.production_options.get("language", "ru"),
+                        "approval": approved.model_dump(mode="json")})
+    return {"kind": "video", "run_id": run_id, "outputs": outputs, "publish_at": execution.input_snapshot.get("publish_at")}
+
+
+def _editorial_snapshot(session, task, receipt, material):
+    content = session.get(ContentItemOrm, receipt.get("content_item_id"), populate_existing=True)
+    if not content or content.tenant_id != task.tenant_id or content.source_type != SOURCE_TYPE or content.status != "draft":
+        raise editorial_media._diagnostic("DRAFT_REQUIRED", "Wait for an unassigned draft from this workspace")
+    consent, bridge, target = editorial_media._route(session, task)
+    if _load_extra(content.body_structured_json).get("scheduled_publish_at") or session.scalar(
+        select(PublicationPlanOrm.id).where(PublicationPlanOrm.tenant_id == task.tenant_id,
+            PublicationPlanOrm.content_item_id == content.id).limit(1)
+    ):
+        raise editorial_media._diagnostic("REVIEW_REQUIRED", "The draft already has a publication plan")
+    post = PostPayload(content.id, content.body_markdown or "", content.media_url, content.media_urls)
+    _set_article_media(session, content, post)
+    if not post.text.strip():
+        raise editorial_media._diagnostic("DRAFT_REQUIRED", "The draft needs publishable text")
+    editorial_media._check_image(post)
+    media_ids = material["asset_ids"]
+    if job_id := receipt.get("media_job_id"):
+        job = session.get(MediaGenerationJobOrm, job_id)
+        if (not job or job.tenant_id != task.tenant_id or job.content_item_id != content.id
+                or job.status != "completed" or not job.media_asset_id
+                or not (job.request_payload or {}).get("_editorial_image_billed")
+                or _load_extra(content.body_structured_json).get("material_selection_version") != material["evidence_id"]):
+            raise editorial_media._diagnostic("IMAGE_REQUIRED", "Wait for the generated image and its billing receipt")
+        media_ids = [job.media_asset_id]
+    assets = [session.get(MediaAssetOrm, asset_id) for asset_id in media_ids]
+    if (len(assets) != 1 or not assets[0] or assets[0].tenant_id != task.tenant_id
+            or set(post.article_media) != {managed_media_url(assets[0].id, assets[0].object_key)}):
+        raise editorial_media._diagnostic("IMAGE_REQUIRED", "The draft uses a different managed image")
+    return {"kind": "editorial", "content_item_id": content.id, "material_ids": material["asset_ids"],
+            "image_asset_id": assets[0].id,
+            "content_hash": editorial_media._content_fingerprint(content, post), "bridge_id": bridge.id,
+            "target_channel_id": target.id, "consent": consent.model_dump(mode="json")}
+
+
+def inspect_existing_issue(session, task, receipt, material):
+    """Call before readiness and again before binding, using Core's existing checks."""
+    if receipt.get("verified_source"):
+        from postbridge.services.ready_release_buffer import _buffer, _error
+        from postbridge.services.ready_release_refill import material_snapshot
+
+        row = _buffer(session, task)
+        if not row or not material_snapshot(session, task, row, material):
+            raise _error("MATERIALS_CHANGED", "The verified source evidence no longer matches the schedule")
+    if task.mode == "video_autopilot" and receipt.get("kind") == "video":
+        return _video_snapshot(session, task, receipt, material)
+    if editorial_media.STRATEGY in json.loads(task.task_config_json or "{}") and receipt.get("kind") == "editorial":
+        return _editorial_snapshot(session, task, receipt, material)
+    raise video_error("VIDEO_NOT_READY", "The production receipt does not match this schedule")

@@ -326,9 +326,11 @@ def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None 
             return {"agent_run_id": run.id} if run else {}
         orchestrator = EditorialExecutionService(session)
         task_config = orchestrator.parse_task_config(task.task_config_json)
-        if "editorial_media" in task_config and task.content_item_id:
+        if "editorial_media" in task_config:
             from postbridge.services.editorial_media import schedule_ready_draft
-            return schedule_ready_draft(session, tenant_id=tenant_id, task_id=task_id, scheduled_for=scheduled_for)
+            from postbridge.services.ready_release_buffer import enabled
+            if task.content_item_id or enabled(session, task):
+                return schedule_ready_draft(session, tenant_id=tenant_id, task_id=task_id, scheduled_for=scheduled_for)
         photo_policy = None
         if task_config.get("editorial_photo"):
             from postbridge.agent.scheduling import next_run_at_from_cron
@@ -435,6 +437,7 @@ def process_due_agent_tasks_task() -> int:
         from postbridge.services.editorial_media import STRATEGY as MEDIA_STRATEGY
         from postbridge.services.editorial_photo import PHOTO_STRATEGY
         from postbridge.services.material_selections import MATERIAL_GRAPHS, enqueue
+        from postbridge.services.ready_release_buffer import enabled
         task_refs = []
         video_count = 0
         for row in due:
@@ -445,7 +448,8 @@ def process_due_agent_tasks_task() -> int:
                 config = EditorialExecutionService.parse_task_config(getattr(row, "task_config_json", None))
                 if config.get("materials"):
                     enqueue(session, row.id, row.tenant_id, scheduled=True)
-                elif config.get("editorial_photo") or ("editorial_media" in config and row.content_item_id):
+                elif config.get("editorial_photo") or ("editorial_media" in config and
+                                                        (row.content_item_id or enabled(session, row))):
                     at = row.next_run_at
                     stamp = at if at.tzinfo else at.replace(tzinfo=UTC)
                     if "editorial_media" in config:

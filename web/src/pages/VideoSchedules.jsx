@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import AppShell from '../components/AppShell'
 import AgentSectionLayout from '../components/AgentSectionLayout'
+import ReadyReleaseBuffer, { supportsReadyReleaseBuffer } from '../components/ReadyReleaseBuffer'
 import { useAuth } from '../useAuth'
 import { useI18n } from '../i18n'
 import { clearToken } from '../adapters/sessionToken'
@@ -100,6 +101,9 @@ function HostedVideoSchedules() {
           {task.budget && <ScheduleBudget task={task} workspaceId={workspaceId} onChange={(budget) => {
             if (context.current === workspaceId) setTasks((old) => old.map((item) => item.id === task.id ? { ...item, budget } : item))
           }} />}
+          {supportsReadyReleaseBuffer(task, 'video') && <ReadyReleaseBuffer
+            key={JSON.stringify([workspaceId, user?.user_id || user?.id, task.id])} workspaceId={workspaceId}
+            task={task} user={user} kind="video" />}
           {task.status !== 'archived' && <div className="inline-actions">
             <button className="btn btn-secondary" onClick={() => { setEditing(task); setQuestion(''); field.current?.focus(); field.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }}>{t('videoSchedule.agentEdit')}</button>
             {task.status === 'active' && <button className="btn btn-secondary" disabled={busy} onClick={() => pause(task)}>{t('videoSchedule.pause')}</button>}

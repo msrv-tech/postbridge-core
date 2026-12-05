@@ -356,6 +356,11 @@ def _prepare(db, task, run, config):
     policy = SelectionPolicy.model_validate(config)
     ready = db.scalars(_ready(db, task.tenant_id, task.id)).all()
     provider, edition_key, topic, photos, attempts = find_selection(policy, ready)
+    snapshot = _save_selection(db, task, run, config, provider, edition_key, topic, photos)
+    return {"material_selection": snapshot, "catalogue_attempts": attempts}
+
+
+def _save_selection(db, task, run, config, provider, edition_key, topic, photos):
     frames = []
     for record, data, mime, digest in photos:
         stored = store_media_asset(db, tenant_id=task.tenant_id, data=data, content_type=mime,
@@ -368,7 +373,67 @@ def _prepare(db, task, run, config):
     db.add(MaterialSelectionOrm(id=run.id, tenant_id=task.tenant_id, source_task_id=task.id,
                                 edition_key=edition_key, snapshot=snapshot))
     run.status = "completed"
-    return {"material_selection": snapshot, "catalogue_attempts": attempts}
+    return snapshot
+
+
+def validate_buffer_probes(config, probes):
+    policy = SelectionPolicy.model_validate(config)
+    if any(probe.source_id not in policy.providers or probe.source_id not in CATALOGUES
+           or probe.query not in policy.queries for probe in probes):
+        raise material_error("MATERIAL_SOURCE_INVALID", "Select source and query pairs from the material schedule")
+    return policy
+
+
+def verify_for_buffer(db, tenant_id, source_task_id, probes, *, consumer_id, used_selection_ids, image_only):
+    """Run the ordinary catalogue verification within the configured probe budget."""
+    task = db.scalar(select(AgentTaskOrm).where(AgentTaskOrm.id == source_task_id,
+        AgentTaskOrm.tenant_id == tenant_id).with_for_update(skip_locked=True).execution_options(populate_existing=True))
+    if task is None:
+        return None, 0
+    source_task(db, tenant_id, task.id)
+    _assert_actor(task)
+    config = json.loads(task.task_config_json)["materials"]["source"]
+    policy = validate_buffer_probes(config, probes)
+    if image_only and policy.min_frames != 1:
+        raise material_error("MATERIAL_SOURCE_INVALID", "An editorial cover needs a source policy that permits one image")
+    history = db.scalars(_ready(db, tenant_id, task.id)).all()
+    revision = _policy_revision(config)
+    reusable = {(row.snapshot["provider"], row.snapshot["buffer_search"]["query"]): row.snapshot
+                for row in history if row.id not in used_selection_ids and row.snapshot["source_revision"] == revision
+                and row.snapshot.get("buffer_search", {}).get("task_id") == consumer_id}
+    if reusable:
+        from postbridge.services.ready_release_buffer import _media_available
+        for probe in probes:
+            snapshot = reusable.get((probe.source_id, probe.query))
+            if snapshot and _media_available(db, task, [frame["asset_id"] for frame in snapshot["frames"]]):
+                return (probe, snapshot), 0
+    deadline = monotonic() + 76
+    attempts = []
+    for probe in probes:
+        if monotonic() >= deadline:
+            break
+        scope = CatalogueScope(tuple(policy.places), policy.year_from, policy.year_to)
+        candidate = policy.model_copy(update={"queries": [probe.query], **({"max_frames": 1} if image_only else {})})
+        local_deadline = min(deadline, monotonic() + 30)
+        try:
+            with open_catalogue(probe.source_id, scope, local_deadline) as catalogue:
+                result = _choose(catalogue, candidate, history, first=False, deadline=local_deadline)
+            code = "ready" if result else "insufficient"
+        except CatalogError as exc:
+            result, code = None, exc.code
+        attempts.append({"provider": probe.source_id, "status": code})
+        if result:
+            run = AgentRunOrm(id=str(uuid4()), tenant_id=tenant_id, channel_id=task.channel_id, agent_task_id=task.id,
+                graph_name=SOURCE_GRAPH, trigger_type="scheduled", status="running", user_request=task.goal_text)
+            db.add(run)
+            db.flush()
+            snapshot = _save_selection(db, task, run, config, probe.source_id, *result)
+            snapshot["buffer_search"] = {"task_id": consumer_id, "query": probe.query}
+            _finish(run)
+            run.trace_json = json.dumps({"result": {"catalogue_attempts": attempts, "material_selection": snapshot}})
+            db.flush()
+            return (probe, snapshot), len(attempts)
+    return None, len(attempts)
 
 
 def source_lines(bundle, language):
@@ -394,22 +459,26 @@ def uses_verified_year(bundle, title, *texts):
             and all(value in known for text in (title, *texts) if text for value in re.findall(pattern, text)))
 
 
-def _draft(db, task, run, config, bundle):
-    language = DraftPolicy.model_validate(config).language
+def create_verified_draft(db, task, bundle, language):
     urls = []
     for frame in bundle["frames"]:
         asset = db.get(MediaAssetOrm, frame["asset_id"])
-        if not asset or asset.tenant_id != run.tenant_id:
+        if not asset or asset.tenant_id != task.tenant_id:
             raise material_error("MATERIAL_NOT_READY", "A verified attachment is no longer available")
         urls.append(managed_media_url(asset.id, asset.object_key))
     text = [f"{bundle['place']}, {bundle['year']}.", *(f"• {frame['title']}" for frame in bundle["frames"]),
             source_lines(bundle, language)]
-    content = create_postbridge_content_item(db, tenant_id=run.tenant_id, author_user_id=task.created_by,
+    content = create_postbridge_content_item(db, tenant_id=task.tenant_id, author_user_id=task.created_by,
         title=bundle["topic"][:500], content_md="\n\n".join(text), content_plain=None, media_url=urls[0], media_urls=urls,
         summary=None, link_url=None, cta=None, tags=None, author=None, cover_image_url=None, status="draft")
     content.language = language
     extra = _load_extra(content.body_structured_json)
     content.body_structured_json = _dump_extra({**extra, "material_selection_version": bundle["version"]})
+    return content
+
+
+def _draft(db, task, run, config, bundle):
+    content = create_verified_draft(db, task, bundle, DraftPolicy.model_validate(config).language)
     run.content_item_id, run.status = content.id, "awaiting_review"
     return {"material_selection": bundle, "content_item_id": content.id}
 

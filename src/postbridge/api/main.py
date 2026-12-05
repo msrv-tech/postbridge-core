@@ -15,6 +15,7 @@ from postbridge.api.app_public import public_router as app_public_public_router
 from postbridge.api.app_public import router as app_public_router
 from postbridge.api.live_sync import router as live_sync_router
 from postbridge.api.publication_internal import router as publication_internal_router
+from postbridge.api.ready_release import router as ready_release_router
 from postbridge.api.service_internal import router as service_internal_router
 from postbridge.botkit.platforms.telegram.runtime import setup_telegram_bot_webhook
 from postbridge.config import get_settings, validate_base_settings
@@ -51,6 +52,7 @@ app.include_router(app_public_public_router)
 app.include_router(app_public_router)
 app.include_router(live_sync_router)
 app.include_router(publication_internal_router)
+app.include_router(ready_release_router)
 app.include_router(service_internal_router)
 app.include_router(agent_internal_router)
 app.include_router(video_router)

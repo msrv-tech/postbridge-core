@@ -191,7 +191,14 @@ def publication_view(session: Session, tenant_id: str, content_id: str):
             "error_code": target.error_code} for target in targets]}
 
 
-def approve_publication(session: Session, tenant_id: str, content_id: str, payload: ApproveVideoPublication, *, schedule_run_id=None):
+def approve_publication(session: Session, tenant_id: str, content_id: str, payload: ApproveVideoPublication, *,
+                        schedule_run_id=None, commit: bool = True, buffer_release_id=None):
+    if schedule_run_id:
+        from postbridge.models.domain import VideoAgentExecutionOrm
+        execution = session.get(VideoAgentExecutionOrm, schedule_run_id)
+        if execution and (required := execution.input_snapshot.get("ready_buffer_release_id")):
+            if required != buffer_release_id:
+                raise video_error("VIDEO_APPROVAL_CONFLICT", "Use the all-language approval for the assigned ready release")
     requested_tiktok = {str(key): value.model_dump(mode="json") for key, value in payload.tiktok_options.items()}
     # Refresh tokens before taking the post lock: rotation commits independently
     # of the immutable approval. Replays do not need a working provider API.
@@ -287,7 +294,7 @@ def approve_publication(session: Session, tenant_id: str, content_id: str, paylo
         schedule_version=1, schedule_history=[{**timing, "version": 1, "created_at": now.isoformat()}],
         deadline_at=(payload.publish_at or now) + DELIVERY_GRACE)
     session.add(approval)
-    session.commit()
+    session.commit() if commit else session.flush()
     return publication_view(session, tenant_id, content_id)
 
 

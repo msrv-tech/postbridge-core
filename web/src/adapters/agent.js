@@ -187,3 +187,17 @@ export function cleanupAgentRuntime(workspaceId, payload) {
     body: JSON.stringify(payload),
   })
 }
+
+export function getReadyReleaseBuffer(workspaceId, taskId, signal) {
+  return api(`/workspaces/${encodeURIComponent(workspaceId)}/agent/tasks/${encodeURIComponent(taskId)}/ready-buffer`, {
+    cache: 'no-store',
+    signal,
+  })
+}
+
+export function saveReadyReleaseBuffer(workspaceId, taskId, settings) {
+  return api(`/workspaces/${encodeURIComponent(workspaceId)}/agent/tasks/${encodeURIComponent(taskId)}/ready-buffer`, {
+    method: 'PUT',
+    body: JSON.stringify(settings),
+  })
+}

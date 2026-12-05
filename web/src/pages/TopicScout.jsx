@@ -17,9 +17,12 @@ import { useAuth } from '../useAuth'
 import AppShell from '../components/AppShell'
 import { useWorkspaceSwitchGuard } from '../components/WorkspaceNavigation'
 import AgentSectionLayout from '../components/AgentSectionLayout'
+import ReadyReleaseBuffer, { supportsReadyReleaseBuffer } from '../components/ReadyReleaseBuffer'
 import { isBillingEnabled } from '../adapters/billing'
 import { getVideoScheduleBridges } from '../adapters/video'
 import { useI18n } from '../i18n'
+import './TopicScout.css'
+import { isSelfhostMode } from '../adapters/runtime'
 
 function isAgentEditorialChannel(channel) {
   return channel?.platform === 'postbridge'
@@ -696,7 +699,7 @@ export default function TopicScout() {
         )}
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(360px, 1fr) minmax(320px, 0.9fr)', gap: '1rem' }}>
+      <div className="topic-scout-schedule-layout">
         <div style={{ display: 'grid', gap: '1rem' }}>
           <div className="card" style={{ minHeight: '30rem' }}>
             <h2 style={{ marginTop: 0 }}>{t('topicScout.tasks.title')}</h2>
@@ -829,6 +832,9 @@ export default function TopicScout() {
                     <div>{taskStatusLabel(selectedTask.status, t)}</div>
                   </div>
                 </div>
+                {!isSelfhostMode() && supportsReadyReleaseBuffer(selectedTask, 'editorial') && <ReadyReleaseBuffer
+                  key={JSON.stringify([workspaceId, user?.user_id || user?.id, selectedTask.id])} workspaceId={workspaceId}
+                  task={selectedTask} user={user} kind="editorial" />}
               </div>
             )}
           </div>

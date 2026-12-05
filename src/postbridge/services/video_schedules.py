@@ -211,7 +211,8 @@ def folder_scenes(session, tenant_id, config):
     return [{"asset_id": asset.id, "duration_seconds": 5, "caption": ""} for asset in assets]
 
 
-def enqueue_video_agent_run(session, *, tenant_id, task_id, occurrence_key=None, scheduled=False, now=None):
+def enqueue_video_agent_run(session, *, tenant_id, task_id, occurrence_key=None, scheduled=False, now=None,
+                            buffer_material=None):
     if not get_settings().video_studio_enabled and scheduled:
         return None
     require_enabled()
@@ -222,7 +223,12 @@ def enqueue_video_agent_run(session, *, tenant_id, task_id, occurrence_key=None,
         raise video_error("VIDEO_SCHEDULE_NOT_FOUND", "Video task not found")
     if scheduled and (task.status != "active" or task.next_run_at is None or utc(task.next_run_at) > now):
         return None
-    key = f"slot:{utc(task.next_run_at).isoformat()}" if scheduled else f"manual:{occurrence_key or uuid4()}"
+    if buffer_material is not None:
+        if scheduled or task.status != "active":
+            return None
+        key = f"buffer:{occurrence_key}"
+    else:
+        key = f"slot:{utc(task.next_run_at).isoformat()}" if scheduled else f"manual:{occurrence_key or uuid4()}"
     if len(key) > 80:
         raise video_error("VIDEO_SCHEDULE_INVALID", "Run request key is too long")
     run_id = str(uuid5(NAMESPACE_URL, f"postbridge-video-run:{task.id}:{key}"))
@@ -230,10 +236,17 @@ def enqueue_video_agent_run(session, *, tenant_id, task_id, occurrence_key=None,
     if previous:
         return previous
     config = validate_template(json.loads(task.task_config_json), task.goal_text)
+    if scheduled:
+        from postbridge.services.ready_release_buffer import enabled
+        if enabled(session, task):
+            from postbridge.services.ready_release_handoff import use_due_video_buffer
+            return use_due_video_buffer(session, task, config, now=now)
     active = session.scalar(select(AgentRunOrm.id).where(AgentRunOrm.agent_task_id == task.id,
         AgentRunOrm.status.in_(["queued", "running"])).limit(1))
+    if active and buffer_material is not None:
+        return None
     run = AgentRunOrm(id=run_id, tenant_id=tenant_id, channel_id=task.channel_id, agent_task_id=task.id,
-        graph_name="video_autopilot", trigger_type="scheduled" if scheduled else "manual",
+        graph_name="video_autopilot", trigger_type="scheduled" if scheduled or buffer_material is not None else "manual",
         user_request=task.goal_text, status="cancelled" if active else "queued",
         completed_at=now if active else None, error_code="VIDEO_SCHEDULE_OVERLAP" if active else None)
     session.add(run)
@@ -244,7 +257,11 @@ def enqueue_video_agent_run(session, *, tenant_id, task_id, occurrence_key=None,
         if not production["scenes"] and not active:
             run.status, run.error_code, run.completed_at = "failed", "VIDEO_FOLDER_EMPTY", now
     selection = None
-    if config.material_source_task_id and run.status == "queued":
+    if buffer_material is not None:
+        selection = buffer_material
+        production["scenes"] = [{"asset_id": frame["asset_id"], "duration_seconds": 5, "caption": ""}
+                                for frame in selection["frames"]]
+    elif config.material_source_task_id and run.status == "queued":
         from postbridge.domain.errors import PostbridgeError
         from postbridge.services.material_selections import claim
         try:
@@ -255,7 +272,7 @@ def enqueue_video_agent_run(session, *, tenant_id, task_id, occurrence_key=None,
             run.status, run.error_code, run.error_message, run.completed_at = "failed", exc.code, exc.message, now
     production["request_key"] = f"agent-video:{run_id}"
     publish_at = None
-    if config.production_lead_minutes:
+    if config.production_lead_minutes and buffer_material is None:
         slot = utc(task.next_run_at) if scheduled else now.replace(second=0, microsecond=0) + timedelta(minutes=1)
         publish_at = slot + timedelta(minutes=config.production_lead_minutes)
         if publish_at <= now and not active:
@@ -265,13 +282,16 @@ def enqueue_video_agent_run(session, *, tenant_id, task_id, occurrence_key=None,
         input_snapshot={"video": production, "created_by": task.created_by,
             "count": config.count, "variants": [v.model_dump() for v in config.variants],
             "max_units_per_run": config.max_units_per_run, "max_units_per_month": config.max_units_per_month,
-            "notify": config.notify, "timezone": task.timezone,
+            "notify": config.notify if buffer_material is None else False, "timezone": task.timezone,
             "publish_at": publish_at.isoformat() if publish_at else None,
             "production_lead_minutes": config.production_lead_minutes,
             "material_folder": config.material_folder,
             **({"material_selection": selection} if selection else {}),
+            **({"ready_buffer_preparation": True, "ready_buffer_release_id": occurrence_key}
+               if buffer_material is not None else {}),
             "auto_publication": config.auto_publication.model_dump() if config.auto_publication else None}, notification_acknowledged=1 if active else 0))
-    task.last_run_at = now
+    if buffer_material is None:
+        task.last_run_at = now
     if scheduled:
         # Advance from now: missed occurrences never produce a catch-up spending burst.
         task.next_run_at = next_production_at(task.schedule_cron, task.timezone, config, base=now)

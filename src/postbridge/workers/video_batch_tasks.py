@@ -78,6 +78,14 @@ def _refresh(db, row):
 
 
 def _grant(db, row, item):
+    from postbridge.models.domain import VideoAgentExecutionOrm
+
+    run_id = row.policy_json.get("agent_run_id")
+    execution = db.get(VideoAgentExecutionOrm, run_id) if run_id else None
+    if execution and (release_id := execution.input_snapshot.get("ready_buffer_release_id")):
+        from postbridge.services.ready_release_refill import preparation_is_current
+        if not preparation_is_current(db, release_id, row.tenant_id):
+            raise video_error("READY_BUFFER_POLICY_CHANGED", "The video preparation was revoked")
     settings = get_settings()
     if settings.postbridge_app_mode == "saas":
         with httpx.Client(timeout=30) as client:
@@ -100,7 +108,7 @@ def _grant(db, row, item):
         not s.get("asset_id") or s.get("regenerate_image") or s.get("regenerate_video") for s in item.payload_json.get("scenes", []))
     if not paid:
         return {"reservation_id": None, "limit_units": 0}
-    from postbridge.models.domain import TenantOrm, VideoAgentExecutionOrm
+    from postbridge.models.domain import TenantOrm
     db.scalar(select(TenantOrm).where(TenantOrm.id == row.tenant_id).with_for_update())
     root = _batch(db, row.tenant_id, row.policy_json.get("root_batch_id", row.id))
     # A root admits one original/voice at a time; include all descendant charges.

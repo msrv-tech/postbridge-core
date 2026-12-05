@@ -1,0 +1,246 @@
+"""Replenish enabled schedules through the existing catalogue and producer workers."""
+
+from datetime import UTC, datetime, timedelta
+import json
+from types import SimpleNamespace
+from uuid import NAMESPACE_URL, uuid5
+
+import httpx
+from sqlalchemy import select
+
+from postbridge.config import get_settings
+from postbridge.domain.errors import PostbridgeError
+from postbridge.models.domain import AgentRunOrm, AgentTaskOrm, MaterialSelectionOrm, MediaGenerationJobOrm
+from postbridge.models.ready_release import ReadyReleaseBufferOrm, ReadyReleaseOrm
+from postbridge.services import editorial_media, material_selections, ready_release_buffer as buffer
+from postbridge.services.video_schedules import enqueue_video_agent_run, utc, validate_template
+
+REFILL_INTERVAL = timedelta(minutes=1)
+REFILL_LEASE = timedelta(minutes=4)
+
+
+def configured_source(db, task, settings):
+    config = json.loads(task.task_config_json or "{}")
+    if task.mode == "video_autopilot":
+        template = validate_template(config, task.goal_text)
+        if not template.auto_publication or not template.production_lead_minutes or settings.generate_image:
+            raise buffer._error("VIDEO_CONSENT_REQUIRED", "Confirm timed delivery and reviewed video bridges")
+        source_id = template.material_source_task_id
+        if settings.material_source_task_id and str(settings.material_source_task_id) != source_id:
+            raise buffer._error("MATERIAL_SOURCE_INVALID", "Use the material task selected by the video schedule")
+    elif editorial_media.STRATEGY in config:
+        source_id = settings.material_source_task_id
+        if settings.generate_image and get_settings().postbridge_app_mode != "saas":
+            raise buffer._error("IMAGE_BUDGET_REQUIRED", "Image generation requires a hosted workspace budget")
+    else:
+        raise buffer._error("SCHEDULE_REQUIRED", "Choose a video or single-image editorial schedule")
+    source = material_selections.source_task(db, task.tenant_id, source_id)
+    if source.channel_id != task.channel_id or not source.created_by:
+        raise buffer._error("MATERIAL_SOURCE_INVALID", "Select an authorized material task on this source channel")
+    config = json.loads(source.task_config_json)["materials"]["source"]
+    policy = material_selections.validate_buffer_probes(config, settings.sources)
+    if task.mode != "video_autopilot" and policy.min_frames != 1:
+        raise buffer._error("MATERIAL_SOURCE_INVALID", "An editorial cover needs a source policy that permits one image")
+    return source, material_selections._policy_revision(config)
+
+
+def preparation_is_current(db, release_id, tenant_id):
+    item = db.get(ReadyReleaseOrm, release_id)
+    task = db.get(AgentTaskOrm, item.task_id) if item else None
+    if not task or task.tenant_id != tenant_id or task.status != "active":
+        return False
+    row = buffer._buffer(db, task)
+    return bool(row and item.status == "preparing" and item.policy_hash == buffer._policy(task, row)
+                and material_snapshot(db, task, row, item.material)
+                and buffer._media_available(db, task, item.material["asset_ids"]))
+
+
+def material_snapshot(db, task, row, material):
+    settings = buffer.ReadyBufferSettings.model_validate(row.settings)
+    try:
+        source, revision = configured_source(db, task, settings)
+    except PostbridgeError:
+        return None
+    selection = db.get(MaterialSelectionOrm, material["evidence_id"])
+    if (selection and selection.tenant_id == task.tenant_id and selection.source_task_id == source.id
+            and selection.snapshot["source_revision"] == revision
+            and {frame["asset_id"] for frame in selection.snapshot["frames"]} == set(material["asset_ids"])):
+        return selection.snapshot
+    return None
+
+
+def _lock(db, task_id, tenant_id):
+    return db.scalar(select(AgentTaskOrm).where(AgentTaskOrm.id == task_id, AgentTaskOrm.tenant_id == tenant_id,
+        AgentTaskOrm.status == "active").with_for_update(skip_locked=True).execution_options(populate_existing=True))
+
+
+def _editorial_prepare(db, task, item, settings, snapshot):
+    from postbridge.services.editorial_image_billing import ORIGIN, ORIGIN_KEY
+
+    editorial_media._route(db, task)
+    draft = material_selections.create_verified_draft(db, task, snapshot, settings.editorial_language)
+    receipt = {"kind": "editorial", "content_item_id": draft.id}
+    if settings.generate_image:
+        job_id = str(uuid5(NAMESPACE_URL, f"postbridge:ready-image:{item.id}"))
+        db.add(MediaGenerationJobOrm(id=job_id, tenant_id=task.tenant_id, requester_user_id=task.created_by,
+            content_item_id=draft.id, target="media", status="pending", correlation_id=f"ready-buffer:{item.id}",
+            request_payload={ORIGIN_KEY: ORIGIN, "target": "media", "title": draft.title,
+                             "content_md": draft.body_markdown, "content_item_id": draft.id,
+                             "ready_buffer_release_id": item.id}))
+        receipt["media_job_id"] = job_id
+    return receipt
+
+
+def _start_one(db, task, row, settings, items):
+    if any(item.status == "preparing" for item in items):
+        return
+    for item in items:
+        if item.status != "materials_ready":
+            continue
+        snapshot = material_snapshot(db, task, row, item.material)
+        if not snapshot:
+            item.status = "invalidated"
+            continue
+        try:
+            with db.begin_nested():
+                if task.mode == "video_autopilot":
+                    from postbridge.services.video_auto_publication import assert_policy
+                    assert_policy(db, task.tenant_id, SimpleNamespace(task_id=task.id,
+                        input_snapshot={"created_by": task.created_by,
+                                        "auto_publication": json.loads(task.task_config_json)["auto_publication"]}))
+                    run = enqueue_video_agent_run(db, tenant_id=task.tenant_id, task_id=task.id,
+                                                  occurrence_key=item.id, buffer_material=snapshot)
+                    if not run:
+                        return
+                    receipt = {"kind": "video", "run_id": run.id}
+                else:
+                    receipt = _editorial_prepare(db, task, item, settings, snapshot)
+                receipt["verified_source"] = True
+                if not buffer.stage_production(db, task.tenant_id, task.id, item.id, lambda *_: receipt):
+                    raise buffer._error("MATERIALS_UNAVAILABLE", "The verified materials are no longer available")
+        except PostbridgeError as exc:
+            buffer.record_shortage(db, task.tenant_id, task.id, exc.code, stage="approval", now=datetime.now(UTC))
+        return
+
+
+def _observe(db, task, row, items, *, now):
+    for item in items:
+        if item.status == "ready" and item.issue["production_receipt"].get("verified_source"):
+            if not material_snapshot(db, task, row, item.material):
+                item.status = "invalidated"
+                buffer.record_shortage(db, task.tenant_id, task.id, "READY_BUFFER_MATERIALS_CHANGED", stage="materials", now=now)
+            continue
+        if item.status != "preparing":
+            continue
+        receipt = item.issue["production_receipt"]
+        if receipt["kind"] == "video":
+            job = db.get(AgentRunOrm, receipt["run_id"])
+        elif receipt.get("media_job_id"):
+            job = db.get(MediaGenerationJobOrm, receipt["media_job_id"])
+        else:
+            job = None
+        if job and job.status in {"failed", "cancelled"}:
+            item.status = "invalidated"
+            code = job.error_code or "READY_BUFFER_PRODUCTION_FAILED"
+            buffer.record_shortage(db, task.tenant_id, task.id, code,
+                                   stage="budget" if "BUDGET" in code else "production", now=now)
+            return False
+        if not material_snapshot(db, task, row, item.material):
+            item.status = "invalidated"
+            buffer.record_shortage(db, task.tenant_id, task.id, "READY_BUFFER_MATERIALS_CHANGED", stage="materials", now=now)
+            continue
+        if not job or job.status in {"completed", "awaiting_review"}:
+            buffer.register_ready(db, task.tenant_id, task.id, item.id)
+    return True
+
+
+def prepare_finished_drafts(db, task_id, tenant_id):
+    """Draft preparation commits through the ordinary video editor, outside the schedule lock."""
+    from postbridge.services.video_auto_publication import prepare_auto_posts
+
+    task = db.get(AgentTaskOrm, task_id)
+    if not task or task.tenant_id != tenant_id or task.status != "active" or task.mode != "video_autopilot":
+        return
+    row = buffer._buffer(db, task)
+    if not row:
+        return
+    items = buffer._eligible(db, row, buffer._policy(task, row))
+    for item in items:
+        if item.status == "preparing":
+            run_id = item.issue["production_receipt"]["run_id"]
+            run = db.get(AgentRunOrm, run_id)
+            if run and run.status == "awaiting_review":
+                try:
+                    prepare_auto_posts(db, tenant_id, run_id)
+                except PostbridgeError:
+                    db.rollback()
+
+
+def run_cycle(db, task_id, tenant_id, *, now=None):
+    now = now or datetime.now(UTC)
+    task = _lock(db, task_id, tenant_id)
+    row = buffer._buffer(db, task) if task else None
+    if not row or (row.next_refill_at and utc(row.next_refill_at) > now):
+        return
+    settings = buffer.ReadyBufferSettings.model_validate(row.settings)
+    try:
+        source, revision = configured_source(db, task, settings)
+        source_id = source.id
+        material_selections._assert_actor(task)
+    except (PostbridgeError, httpx.HTTPError) as exc:
+        buffer.record_shortage(db, tenant_id, task_id, getattr(exc, "code", "MATERIAL_AUTH_SERVICE_UNAVAILABLE"),
+                               stage="approval", now=now)
+        row.next_refill_at = now + REFILL_INTERVAL
+        db.commit()
+        return
+    policy = buffer._policy(task, row)
+    items = buffer._eligible(db, row, policy)
+    if not _observe(db, task, row, items, now=now):
+        row.next_refill_at = now + REFILL_LEASE
+        db.commit()
+        return
+    items = [item for item in items if item.status != "invalidated"]
+    _start_one(db, task, row, settings, items)
+    if len(items) >= settings.horizon:
+        row.next_refill_at = now + REFILL_INTERVAL
+        db.commit()
+        return
+    editorial = task.mode != "video_autopilot"
+    lease = now + REFILL_LEASE
+    row.next_refill_at = lease
+    used = set(db.scalars(select(ReadyReleaseOrm.material["evidence_id"].as_string()).where(
+        ReadyReleaseOrm.task_id == task_id)))
+    db.commit()
+    probes = list(dict.fromkeys(settings.sources))[:settings.max_attempts]
+    source_failure = None
+    try:
+        verified, attempts = material_selections.verify_for_buffer(db, tenant_id, source_id, probes,
+                                                                  consumer_id=task_id, used_selection_ids=used,
+                                                                  image_only=editorial)
+    except (PostbridgeError, httpx.HTTPError) as exc:
+        db.rollback()
+        verified, attempts = None, 0
+        source_failure = getattr(exc, "code", "MATERIAL_AUTH_SERVICE_UNAVAILABLE")
+    db.commit()
+    task = _lock(db, task_id, tenant_id)
+    row = buffer._buffer(db, task) if task else None
+    if not row or not row.next_refill_at or utc(row.next_refill_at) != lease or buffer._policy(task, row) != policy:
+        return
+    selected = None
+    if verified:
+        probe, snapshot = verified
+        if snapshot["source_revision"] == revision:
+            selected = buffer.VerifiedMaterials(asset_ids=[frame["asset_id"] for frame in snapshot["frames"]],
+                                                evidence_id=snapshot["version"], fingerprint=snapshot["edition_key"])
+    if source_failure:
+        buffer.record_shortage(db, tenant_id, task_id, source_failure,
+                               stage="approval" if "AUTH" in source_failure or "REVOKED" in source_failure else "materials",
+                               now=now)
+    else:
+        buffer.refill(db, tenant_id, task_id, lambda probe: [selected] if selected and probe == verified[0] else [], now=now)
+        if row.last_shortage and row.last_shortage["stage"] == "materials":
+            row.last_shortage = {**row.last_shortage, "attempts": attempts}
+    _start_one(db, task, row, settings, buffer._eligible(db, row, policy))
+    _observe(db, task, row, buffer._eligible(db, row, policy), now=now)
+    row.next_refill_at = now + REFILL_INTERVAL
+    db.commit()

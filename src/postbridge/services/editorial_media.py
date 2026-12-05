@@ -115,10 +115,29 @@ def schedule_ready_draft(session, *, tenant_id: str, task_id: str, scheduled_for
         return {}
     if occurrence != due:
         return {}
+    from postbridge.services import ready_release_buffer
+    buffered = None
+    content_id = task.content_item_id
+    if ready_release_buffer.enabled(session, task):
+        deadline = next_run_at_from_cron(task.schedule_cron, base=due, timezone=task.timezone)
+        if deadline is None:
+            task.next_run_at = None
+            session.commit()
+            return {"diagnostic": "READY_BUFFER_SCHEDULE_REQUIRED"}
+        buffered = ready_release_buffer.claim(session, tenant_id, task_id,
+            ready_release_buffer.ReleaseSlot(opens_at=due, slot_at=due, deadline_at=deadline), now=now)
+        if buffered["state"] == "claimed" and now < deadline:
+            content_id = buffered["issue"]["content_item_id"]
+        else:
+            task.last_run_at = now
+            task.next_run_at = next_run_at_from_cron(task.schedule_cron, base=now, timezone=task.timezone)
+            session.commit()
+            return {"diagnostic": buffered.get("code") or (buffered.get("last_shortage") or {}).get("code")
+                    or "READY_BUFFER_NO_READY_ISSUE"}
     task.last_run_at = now
     task.next_run_at = next_run_at_from_cron(task.schedule_cron, base=now, timezone=task.timezone)
     content = session.scalar(select(ContentItemOrm).where(
-        ContentItemOrm.id == task.content_item_id, ContentItemOrm.tenant_id == tenant_id,
+        ContentItemOrm.id == content_id, ContentItemOrm.tenant_id == tenant_id,
         ContentItemOrm.source_type == SOURCE_TYPE,
     ).with_for_update().execution_options(populate_existing=True))
     if content is None:
@@ -132,6 +151,8 @@ def schedule_ready_draft(session, *, tenant_id: str, task_id: str, scheduled_for
             PublicationPlanOrm.strategy == STRATEGY).limit(1)).first()
     if existing is not None:
         session.commit()
+        if buffered and _load_extra(content.body_structured_json).get(STRATEGY, {}).get("ready_release_id") != buffered["release_id"]:
+            return {"diagnostic": "EDITORIAL_MEDIA_REVIEW_REQUIRED"}
         return {"content_item_id": content.id, "publication_target_id": existing[1], "status": existing[2]}
     if content.status != "draft":
         session.commit()
@@ -147,6 +168,12 @@ def schedule_ready_draft(session, *, tenant_id: str, task_id: str, scheduled_for
         if not post.text.strip():
             raise _diagnostic("DRAFT_REQUIRED", "The draft needs publishable text")
         _check_image(post)
+        if buffered and (
+            buffered["issue"]["content_hash"] != _content_fingerprint(content, post)
+            or buffered["issue"]["target_channel_id"] != target.id
+            or buffered["issue"]["consent"] != consent.model_dump(mode="json")
+        ):
+            raise _diagnostic("REVIEW_REQUIRED", "The ready draft changed before publication")
         with session.begin_nested():
             adaptation = adapt_post_for_bridge(session, tenant_id=tenant_id,
                 post={"text": post.text, "title": content.title, "summary": extra.get("summary"),
@@ -166,6 +193,7 @@ def schedule_ready_draft(session, *, tenant_id: str, task_id: str, scheduled_for
                 "consent": consent.model_dump(mode="json"), "plan_id": chain.publication_plan_id,
                 "scheduled_for": due.astimezone(UTC).isoformat(), "content_hash": _content_fingerprint(content, post),
                 "render_hash": fingerprint(render.body_text),
+                **({"ready_release_id": buffered["release_id"]} if buffered else {}),
             }
         extra.pop("editorial_media_diagnostic", None)
         result = {"content_item_id": content.id, "publication_target_id": chain.publication_target_ids[0], "status": "pending"}
@@ -186,7 +214,16 @@ def verify_scheduled_target(session, target, content, post) -> bool:
             or _load_extra(content.body_structured_json).get("scheduled_publish_at")):
         raise _diagnostic("REVIEW_REQUIRED", "The authorized image draft is no longer available")
     task = session.get(AgentTaskOrm, snapshot.get("task_id")) if snapshot.get("task_id") else None
-    if task is None or task.tenant_id != target.tenant_id or task.content_item_id != content.id:
+    if task is None or task.tenant_id != target.tenant_id:
+        raise _diagnostic("CONSENT_REQUIRED", "The image schedule is no longer available")
+    release_id = snapshot.get("ready_release_id")
+    if release_id:
+        from postbridge.services.ready_release_buffer import permits_editorial_delivery
+        if not permits_editorial_delivery(session, task, release_id=release_id, content_id=content.id,
+                                         target_id=target.channel_id, slot=snapshot.get("scheduled_for"),
+                                         now=datetime.now(UTC)):
+            raise _diagnostic("CONSENT_REQUIRED", "The ready release is unavailable for this slot")
+    elif task.content_item_id != content.id:
         raise _diagnostic("CONSENT_REQUIRED", "The image schedule is no longer available")
     consent, _, channel = _route(session, task)
     if (consent.model_dump(mode="json") != snapshot.get("consent") or channel.id != target.channel_id

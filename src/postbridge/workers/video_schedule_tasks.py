@@ -38,7 +38,10 @@ def dispatch_video_agent_executions(factory=None):
             .order_by(VideoAgentExecutionOrm.created_at).limit(20)) if e.input_snapshot.get("publish_at")]
         completed = db.scalars(select(VideoAgentExecutionOrm.id).join(AgentRunOrm,
             AgentRunOrm.id == VideoAgentExecutionOrm.id).where(VideoAgentExecutionOrm.notification_acknowledged == 0,
-            AgentRunOrm.status.in_(["awaiting_review", "failed", "cancelled"])).limit(20)).all()
+            AgentRunOrm.status.in_(["awaiting_review", "failed", "cancelled"]),
+            or_(AgentRunOrm.status != "awaiting_review",
+                VideoAgentExecutionOrm.input_snapshot["ready_buffer_preparation"].as_boolean().is_not(True)))
+            .limit(20)).all()
     for run_id in pending:
         celery_app.send_task("postbridge.video.prepare_agent_run", args=[run_id], queue="video")
     for run_id in set(completed + overdue):
@@ -139,6 +142,10 @@ def prepare_video_agent_run(run_id):
         run.status, run.started_at = "running", run.started_at or now
         db.commit()
         try:
+            if release_id := execution.input_snapshot.get("ready_buffer_release_id"):
+                from postbridge.services.ready_release_refill import preparation_is_current
+                if not preparation_is_current(db, release_id, execution.tenant_id):
+                    raise video_error("READY_BUFFER_POLICY_CHANGED", "The video preparation was revoked")
             body = VideoCreate.model_validate(execution.input_snapshot["video"])
             snapshot = execution.input_snapshot
             if snapshot.get("count", 1) > 1 or snapshot.get("variants"):
@@ -195,7 +202,9 @@ def report_video_agent_run(run_id):
     with SESSION_LOCAL() as db:
         execution = db.get(VideoAgentExecutionOrm, run_id)
         run = db.get(AgentRunOrm, run_id)
-        if execution is None:
+        if execution is None or run is None:
+            return
+        if execution.input_snapshot.get("ready_buffer_preparation") and run.status == "awaiting_review":
             return
         active = run.status in {"queued", "running"}
         due = execution.input_snapshot.get("publish_at")
