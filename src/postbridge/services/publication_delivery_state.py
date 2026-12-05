@@ -4,12 +4,14 @@ No response/transport flag alone permits a resend. The checkpoint is committed
 before entering a publisher; a lost acknowledgement requires reconciliation.
 Approved video publications keep their existing independent state machine.
 """
+from dataclasses import asdict
 from datetime import UTC, datetime
 import json
 
 from sqlalchemy import select
 
 from postbridge.domain.errors import ValidationError
+from postbridge.domain.models import TelegramAlbumReceipt
 from postbridge.models.domain import PublicationTargetOrm, VideoDeliveryStateOrm
 from postbridge.models.domain import ChannelOrm
 from postbridge.integrations.platform_policy import assert_channel_enabled, disabled_platforms
@@ -37,7 +39,9 @@ def text_delivery_state(session, target_id):
     return {"outcome": "unknown"}
 
 
-def write_text_delivery(session, target_id, outcome, *, attempt_id, error_code=None):
+def write_text_delivery(
+    session, target_id, outcome, *, attempt_id, error_code=None, telegram_album: TelegramAlbumReceipt | None = None,
+):
     row = session.get(VideoDeliveryStateOrm, target_id)
     if row is None:
         row = VideoDeliveryStateOrm(target_id=target_id)
@@ -45,6 +49,8 @@ def write_text_delivery(session, target_id, outcome, *, attempt_id, error_code=N
     state = {"kind": TEXT_DELIVERY_KIND, "attempt_id": attempt_id, "outcome": outcome}
     if error_code:
         state["error_code"] = error_code
+    if telegram_album is not None:
+        state["telegram_album"] = asdict(telegram_album)
     row.encrypted_state = json.dumps(state, sort_keys=True)
     row.updated_at = datetime.now(UTC)
     session.flush()

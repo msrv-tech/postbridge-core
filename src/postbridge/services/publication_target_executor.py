@@ -410,6 +410,8 @@ class PublicationTargetExecutor:
         try:
             post = approved_payload(self.session, target, content, render, check_time=not resuming_video) or _build_post_payload(
                 content_item_id=content_item_id_for_payload, render=render, content=content)
+            if content is not None and content.tenant_id != target.tenant_id:
+                raise ValidationError(code="VALIDATION_CONTENT_NOT_FOUND", message="Publication content not found")
             if not video_approval and content is not None:
                 _set_article_media(self.session, content, post)
             from postbridge.services.editorial_media import verify_scheduled_target
@@ -508,7 +510,8 @@ class PublicationTargetExecutor:
         target = self.session.get(PublicationTargetOrm, target_id)
         if target:
             if not video_approval:
-                write_text_delivery(self.session, target_id, "sent", attempt_id=text_attempt_id)
+                write_text_delivery(self.session, target_id, "sent", attempt_id=text_attempt_id,
+                                    telegram_album=post.telegram_album_receipt)
             target.status = PUBLICATION_TARGET_PUBLISHED
             target.published_at = now
             target.external_post_id = str(external_id) if external_id else None

@@ -1321,6 +1321,25 @@ def create_postbridge_content(
     return content_item_to_api_dict(row)
 
 
+class StandaloneShortsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    feed_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    content_ids: list[UUID] = Field(min_length=1, max_length=200)
+
+
+@router.post("/internal/service/news/standalone-shorts", include_in_schema=False)
+def read_standalone_shorts(
+    payload: StandaloneShortsRequest,
+    tenant_id: str = Depends(require_service_tenant),
+    session: Session = Depends(get_db_session),
+) -> dict:
+    from postbridge.services.news_projection import standalone_shorts
+
+    return {"items": standalone_shorts(session, tenant_id=tenant_id, feed_id=payload.feed_id,
+                                      content_ids=[str(item) for item in payload.content_ids])}
+
+
 @router.get("/internal/service/content-items/postbridge", include_in_schema=False)
 def list_postbridge_content(
     tenant_id: str = Depends(require_service_tenant),

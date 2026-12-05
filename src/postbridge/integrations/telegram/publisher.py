@@ -14,7 +14,7 @@ import httpx
 from postbridge.api.schemas import TelegramCredentials
 from postbridge.config import Settings, get_settings
 from postbridge.domain.errors import ConfigurationError, ExternalApiError
-from postbridge.domain.models import PostPayload
+from postbridge.domain.models import PostPayload, TelegramAlbumReceipt
 from postbridge.integrations.media_download import (
     DownloadedMedia, article_media_error, article_media_type, media_urls, read_article_media,
 )
@@ -26,6 +26,7 @@ from postbridge.integrations.telegram.proxy_config import (
 
 TG_BOT_API = "https://api.telegram.org/bot"
 _PHOTO_UPLOAD_MAX_BYTES = 10_000_000
+_VIDEO_UPLOAD_MAX_BYTES = 50_000_000
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +59,30 @@ def _caption(text: str, link_url: str | None) -> str:
     # Counting UTF-16 units is conservative for text containing astral characters.
     prefix = body.encode("utf-16-le")[:budget * 2].decode("utf-16-le", errors="ignore").rstrip()
     return "\n\n".join(part for part in (prefix, link) if part)
+
+
+def _unknown_receipt(chat_id: str) -> ExternalApiError:
+    return ExternalApiError(code="EXTERNAL_API_TELEGRAM_UNKNOWN_RESULT", message="Telegram returned an incomplete media receipt",
+                            source="telegram", retryable=True, details={"target_channel": chat_id})
+
+
+def _media_result(response: httpx.Response, chat_id: str) -> object:
+    response.raise_for_status()
+    try:
+        body = response.json()
+    except ValueError:
+        raise _unknown_receipt(chat_id) from None
+    return body.get("result") if isinstance(body, dict) and body.get("ok") is True else None
+
+
+def _message_id(message: object) -> int | None:
+    value = message.get("message_id") if isinstance(message, dict) else None
+    return value if type(value) is int and value > 0 else None
+
+
+def _file_id_present(media: object) -> bool:
+    file_id = media.get("file_id") if isinstance(media, dict) else None
+    return isinstance(file_id, str) and bool(file_id.strip())
 
 
 class TelegramPublisher:
@@ -117,22 +142,16 @@ class TelegramPublisher:
 
         try:
             if payload.telegram_album:
-                return self._send_album(token, chat_id, payload.telegram_album, _caption(text, payload.link_url))
+                photos = [DownloadedMedia("", data, "image/png", f"photo{index}.png")
+                          for index, data in enumerate(payload.telegram_album)]
+                messages = self._send_album(token, chat_id, photos, _caption(text, payload.link_url))
+                return str(messages[0]["message_id"])
+            if payload.article_media is not None:
+                urls = media_urls(payload, limit=3)
+                if urls:
+                    return self._send_article_media(token, chat_id, payload, urls, _caption(text, payload.link_url))
             if payload.media_type == "video":
                 return self._send_video(token, chat_id, payload.media_url or "", _caption(text, payload.link_url))
-            if payload.article_media is not None:
-                urls = media_urls(payload, limit=2)
-                if len(urls) > 1:
-                    raise article_media_error("telegram", "UNSUPPORTED", "This article bridge supports one native attachment")
-                if urls:
-                    url = urls[0]
-                    caption = _caption(text, payload.link_url)
-                    if article_media_type(payload, url, source="telegram") == "video/mp4":
-                        return self._send_video(token, chat_id, url, caption)
-                    photo = read_article_media(payload, url, source="telegram", max_bytes=_PHOTO_UPLOAD_MAX_BYTES)
-                    if not is_valid_telegram_photo(photo.data, png=photo.content_type == "image/png"):
-                        raise article_media_error("telegram", "INVALID", "The managed photo does not meet Telegram image limits")
-                    return self._send_uploaded_photo(token, chat_id, photo, caption)
             media_url = payload.media_url or (payload.media_urls[0] if payload.media_urls else None)
             if media_url is not None:
                 caption = _caption(text, payload.link_url)
@@ -160,24 +179,67 @@ class TelegramPublisher:
                 details={"target_channel": target_channel, "reason": type(exc).__name__},
             ) from exc
 
-    def _send_album(self, token: str, chat_id: str, photos: tuple[bytes, ...], caption: str) -> str:
+    def _send_article_media(self, token: str, chat_id: str, payload: PostPayload, urls: list[str], caption: str) -> str | None:
+        if len(urls) > 2:
+            raise article_media_error("telegram", "UNSUPPORTED", "Use one native attachment or a two-photo album")
+        types = [article_media_type(payload, url, source="telegram") for url in urls]
+        if types == ["video/mp4"]:
+            video = read_article_media(payload, urls[0], source="telegram", max_bytes=_VIDEO_UPLOAD_MAX_BYTES)
+            return self._send_uploaded_video(token, chat_id, video, caption)
+        if "video/mp4" in types:
+            raise article_media_error("telegram", "UNSUPPORTED", "Use a single MP4 or a photo-only album")
+
+        photos = []
+        for url in urls:
+            photo = read_article_media(payload, url, source="telegram", max_bytes=_PHOTO_UPLOAD_MAX_BYTES)
+            if not is_valid_telegram_photo(photo.data, png=photo.content_type == "image/png"):
+                raise article_media_error("telegram", "INVALID", "The managed photo does not meet Telegram image limits")
+            photos.append(photo)
+        if len(photos) == 1:
+            return self._send_uploaded_photo(token, chat_id, photos[0], caption)
+
+        messages = self._send_album(token, chat_id, photos, caption)
+        group_id = messages[0].get("media_group_id")
+        if not isinstance(group_id, str) or not group_id.strip():
+            raise _unknown_receipt(chat_id)
+        for message in messages:
+            sizes = message.get("photo")
+            if (message.get("media_group_id") != group_id or not isinstance(sizes, list)
+                    or not any(_file_id_present(size) for size in sizes)):
+                raise _unknown_receipt(chat_id)
+        message_ids = tuple(message["message_id"] for message in messages)
+        payload.telegram_album_receipt = TelegramAlbumReceipt(media_group_id=group_id, message_ids=message_ids)
+        return str(message_ids[0])
+
+    def _send_album(self, token: str, chat_id: str, photos: list[DownloadedMedia], caption: str) -> list[dict]:
         media = [{"type": "photo", "media": f"attach://photo{index}", **({"caption": caption} if index == 0 else {})}
                  for index in range(len(photos))]
-        files = {f"photo{index}": (f"photo{index}.png", photo, "image/png") for index, photo in enumerate(photos)}
+        files = {f"photo{index}": (photo.filename, photo.data, photo.content_type) for index, photo in enumerate(photos)}
         # The ordinary delivery journal will hold an ambiguous POST. Do not
         # repeat the send through a different transport.
-        with httpx.Client(timeout=httpx.Timeout(self._BOT_API_TIMEOUT),
-                          proxy=httpx_proxy_arg(self.settings.telegram_proxy_url)) as client:
-            response = client.post(f"{TG_BOT_API}{token}/sendMediaGroup",
-                data={"chat_id": chat_id, "media": json.dumps(media, ensure_ascii=False)}, files=files)
-            response.raise_for_status()
-            body = response.json()
-        results = body.get("result") if isinstance(body, dict) and body.get("ok") is True else None
-        if (not isinstance(results, list) or len(results) != len(photos)
-                or any(not isinstance(message, dict) or not message.get("message_id") for message in results)):
-            raise ExternalApiError(code="EXTERNAL_API_TELEGRAM_UNKNOWN_RESULT", message="Telegram returned no album receipt",
-                source="telegram", retryable=True, details={"target_channel": chat_id})
-        return str(results[0]["message_id"])
+        response = self._request_bot_api(
+            "POST", f"{TG_BOT_API}{token}/sendMediaGroup", allow_direct_fallback=False,
+            data={"chat_id": chat_id, "media": json.dumps(media, ensure_ascii=False)}, files=files,
+        )
+        results = _media_result(response, chat_id)
+        if not isinstance(results, list) or len(results) != len(photos):
+            raise _unknown_receipt(chat_id)
+        ids = [_message_id(message) for message in results]
+        if None in ids or len(set(ids)) != len(photos):
+            raise _unknown_receipt(chat_id)
+        return results
+
+    def _send_uploaded_video(self, token: str, chat_id: str, video: DownloadedMedia, caption: str) -> str:
+        response = self._request_bot_api(
+            "POST", f"{TG_BOT_API}{token}/sendVideo", allow_direct_fallback=False,
+            data={"chat_id": chat_id, "caption": caption, "supports_streaming": "true"},
+            files={"video": (video.filename, video.data, video.content_type)},
+        )
+        message = _media_result(response, chat_id)
+        message_id = _message_id(message)
+        if message_id is None or not _file_id_present(message.get("video")):
+            raise _unknown_receipt(chat_id)
+        return str(message_id)
 
     def _send_video(self, token: str, chat_id: str, video_url: str, caption: str) -> str:
         # One attempt only. A timeout after POST may mean the video was already sent.

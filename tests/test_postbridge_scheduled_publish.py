@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import json
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from email import policy
+from email.parser import BytesParser
+from threading import Event
 from uuid import uuid4
 
 import httpx
@@ -12,7 +17,7 @@ import requests
 from sqlalchemy import select
 
 from postbridge.db import Base, ENGINE, SESSION_LOCAL, init_db
-from postbridge.domain.errors import ExternalApiError
+from postbridge.domain.errors import ExternalApiError, ValidationError
 from postbridge.models.domain import AgentRunOrm, BridgeOrm, ChannelOrm, ContentItemOrm, MediaAssetOrm, PublicationTargetOrm, TenantOrm
 from postbridge.services import postbridge_scheduled_publish as sched_mod
 from postbridge.services.postbridge_scheduled_publish import (
@@ -306,41 +311,101 @@ def test_scheduled_ai_text_survives_live_sync_ingest_and_executor(
     assert fake.posts[0].text == "Adapted MAX text\n\nhttps://x.test"
 
 
-@pytest.mark.parametrize(("mime", "method", "field", "ai_failure", "lose_ack"), [
-    ("image/jpeg", "sendPhoto", "photo", False, False),
-    ("image/jpeg", "sendPhoto", "photo", True, False),
-    ("image/jpeg", "sendPhoto", "photo", True, True),
-    ("video/mp4", "sendVideo", "video", True, True),
+@pytest.fixture(scope="module")
+def telegram_article_files(tmp_path_factory):
+    from tests.test_telegram_managed_photo_integrity import _fixture_image
+
+    album_cover = subprocess.check_output(
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "smptebars=size=320x240",
+         "-frames:v", "1", "-threads", "1", "-vcodec", "mjpeg", "-f", "image2pipe", "pipe:1"],
+        timeout=15,
+    )
+    path = tmp_path_factory.mktemp("telegram-mp4") / "clip.mp4"
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=15",
+         "-t", "1", "-an", "-threads", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+         "-movflags", "+faststart", str(path)],
+        check=True, timeout=15,
+    )
+    return {"cover": (_fixture_image("mjpeg"), "image/jpeg"), "other": (album_cover, "image/jpeg"),
+            "clip": (path.read_bytes(), "video/mp4")}
+
+
+@pytest.mark.parametrize(("kind", "ai_failure", "outcome"), [
+    ("photo", False, "sent"),
+    ("photo", True, "sent"),
+    ("photo", True, "timeout"),
+    ("video", False, "sent"),
+    ("video", True, "timeout"),
+    ("video", False, "wrong_type"),
+    ("video", False, "http_400"),
+    ("video", False, "invalid_bytes"),
+    ("video", False, "oversize"),
+    ("album", True, "sent"),
+    ("album", False, "concurrent"),
+    ("album", False, "timeout"),
+    ("album", False, "proxy_error"),
+    ("album", False, "partial_ack"),
+    ("album", False, "duplicate_ids"),
+    ("album", False, "wrong_group"),
+    ("album", False, "wrong_type"),
+    ("album", False, "foreign_object"),
+    ("album", False, "corrupt_second"),
+    ("album", False, "non_managed_url"),
+    ("mixed", False, "unsupported"),
+    ("too_many", False, "unsupported"),
 ])
 def test_scheduled_native_telegram_uses_managed_media_and_never_resends(
-    monkeypatch, mime, method, field, ai_failure, lose_ack,
+    monkeypatch, telegram_article_files, kind, ai_failure, outcome,
 ):
-    from postbridge.integrations.telegram.publisher import TelegramPublisher
-    from tests.test_telegram_managed_photo_integrity import _fixture_image
+    from postbridge.services.publication_delivery_state import prepare_manual_dispatch, text_delivery_state
 
     tenant, content_id, source_id, target_id = _seed_scheduled_draft(
         bridge_settings={"adaptation": {"mode": "ai_auto"}},
     )
-    asset_id, youtube_id = str(uuid4()), str(uuid4())
+    youtube_id = str(uuid4())
     base = "https://postbridge.example.test/core/media"
-    url = f"{base}/{asset_id}"
-    photo = _fixture_image("mjpeg") if mime == "image/jpeg" else None
+    objects = {}
+    urls = []
+    attachments = {
+        "photo": ("cover",), "video": ("clip",), "album": ("cover", "other"),
+        "mixed": ("cover", "clip"), "too_many": ("cover", "other", "cover"),
+    }[kind]
     monkeypatch.setenv("MEDIA_STORAGE_TYPE", "s3")
     monkeypatch.setenv("MEDIA_BASE_URL", base)
     monkeypatch.setenv("S3_BUCKET", "fixture-bucket")
     monkeypatch.setenv("S3_ACCESS_KEY", "fixture-access")
     monkeypatch.setenv("S3_SECRET_KEY", "fixture-secret")
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token")
+    monkeypatch.setenv("TELEGRAM_PROXY_URL", "socks5://proxy.example.test:1080")
+    monkeypatch.setenv("TELEGRAM_PROXY_FALLBACK_DIRECT", "true")
     with SESSION_LOCAL() as db:
         target = db.get(ChannelOrm, target_id)
         target.platform, target.external_id = "telegram", "@native_fixture"
+        foreign_tenant = str(uuid4())
+        if outcome == "foreign_object":
+            db.add(TenantOrm(id=foreign_tenant, name="Other workspace"))
+            db.flush()
+        for index, name in enumerate(attachments):
+            asset_id = str(uuid4())
+            data, mime = telegram_article_files[name]
+            if outcome == "invalid_bytes":
+                data = b"bogus MP4" + data[9:]
+            if outcome == "corrupt_second" and index == 1:
+                data = data[:-2]
+            key = f"fixture/{asset_id}"
+            objects[key] = data
+            urls.append(f"{base}/{asset_id}")
+            db.add(MediaAssetOrm(id=asset_id, tenant_id=foreign_tenant if index == 1 and outcome == "foreign_object" else tenant,
+                                 object_key=key, content_type=mime, byte_size=50_000_001 if outcome == "oversize" else len(data)))
+        if outcome == "non_managed_url":
+            urls[1] = "https://other.example.test/cover.jpg"
         row = db.get(ContentItemOrm, content_id)
         extra = _load_extra(row.body_structured_json)
         extra["content_plain"] = ("fallback 🚀 " * 460).strip()
         row.body_structured_json = json.dumps({"postbridge_extra": extra})
-        row.media_url, row.media_urls = url, [url]
-        db.add(MediaAssetOrm(id=asset_id, tenant_id=tenant, object_key=f"fixture/{asset_id}",
-                             content_type=mime, byte_size=len(photo) if photo else 512))
+        # The primary URL is also the first entry in the attachment array.
+        row.media_url, row.media_urls = urls[0], urls
         db.add(ChannelOrm(id=youtube_id, tenant_id=tenant, platform="youtube", kind="destination",
                           external_id="UCfixtures", title="Video only", status="connected"))
         db.flush()
@@ -353,40 +418,84 @@ def test_scheduled_native_telegram_uses_managed_media_and_never_resends(
             raise RuntimeError("Injected AI failure")
         return "Generated 🚀 " * 145, {"total_tokens": 9}
 
+    queued, requests, object_reads, proxies = [], [], [], []
     monkeypatch.setattr("postbridge.services.bridge_adaptation._default_generator", generate)
-    queued, requests = [], []
     monkeypatch.setattr(sched_mod, "queue_live_sync_publish", lambda **job: queued.append(job))
-
-    def send(path, body):
-        requests.append((path, body))
-        if path == "sendPhoto":
-            assert body[field] == ("postbridge-media.jpg", photo, "image/jpeg")
-        else:
-            assert body[field] == url
-        assert len(body["caption"].encode("utf-16-le")) // 2 <= 1024
-        assert body["caption"].endswith("https://x.test") and body["caption"].count("https://x.test") == 1
-        assert ("fallback" if ai_failure else "Generated") in body["caption"]
-        if lose_ack:
-            raise httpx.ReadTimeout("Stub lost final response")
-        return "5321"
+    pre_dispatch_error = outcome in {"invalid_bytes", "oversize", "foreign_object", "corrupt_second", "non_managed_url", "unsupported"}
+    sent = outcome in {"sent", "concurrent"}
+    bot_entered, finish_ack = Event(), Event()
 
     def read(key, *, max_bytes):
-        assert key == f"fixture/{asset_id}" and max_bytes == len(photo)
-        return photo
+        object_reads.append(key)
+        assert max_bytes == len(objects[key])
+        return objects[key]
 
-    def bot(self, method, endpoint, *, allow_direct_fallback, data, files):
-        assert method == "POST" and endpoint.endswith("/sendPhoto") and allow_direct_fallback is False
-        assert data["chat_id"] == "@native_fixture"
-        send("sendPhoto", {**data, **files})
-        return httpx.Response(200, request=httpx.Request(method, endpoint), json={"ok": True, "result": {"message_id": 5321}})
+    def bot(request):
+        requests.append(request)
+        assert not pre_dispatch_error
+        method = {"photo": "sendPhoto", "video": "sendVideo", "album": "sendMediaGroup"}[kind]
+        assert request.method == "POST" and request.url.host == "api.telegram.org"
+        assert request.url.path.endswith("/" + method)
+        multipart = request.headers["Content-Type"]
+        assert multipart.startswith("multipart/form-data;")
+        parts = BytesParser(policy=policy.default).parsebytes(
+            f"Content-Type: {multipart}\r\nMIME-Version: 1.0\r\n\r\n".encode() + request.content
+        )
+        fields = {part.get_param("name", header="content-disposition"): part for part in parts.iter_parts()}
+        assert fields["chat_id"].get_payload(decode=True) == b"@native_fixture"
+        if kind == "album":
+            media = json.loads(fields["media"].get_payload(decode=True))
+            assert [(item["type"], item["media"]) for item in media] == [
+                ("photo", "attach://photo0"), ("photo", "attach://photo1"),
+            ]
+            assert "caption" not in media[1]
+            caption = media[0]["caption"]
+            file_fields = ["photo0", "photo1"]
+            receipt = [{"message_id": message_id, "media_group_id": "group-42", "photo": [{"file_id": file_id}]}
+                       for message_id, file_id in ((5321, "photo-a"), (5322, "photo-b"))]
+            if outcome == "partial_ack":
+                receipt.pop()
+            elif outcome == "duplicate_ids":
+                receipt[1]["message_id"] = receipt[0]["message_id"]
+            elif outcome == "wrong_group":
+                receipt[1]["media_group_id"] = "group-43"
+            elif outcome == "wrong_type":
+                receipt[1]["document"] = receipt[1].pop("photo")
+        else:
+            caption = fields["caption"].get_payload(decode=True).decode()
+            file_fields = [kind]
+            receipt = {"message_id": 5321}
+            if kind == "video":
+                assert fields["supports_streaming"].get_payload(decode=True) == b"true"
+                receipt["document" if outcome == "wrong_type" else "video"] = {"file_id": "video-a"}
+        assert len(caption.encode("utf-16-le")) // 2 <= 1024
+        assert caption.endswith("https://x.test") and caption.count("https://x.test") == 1
+        assert ("fallback" if ai_failure else "Generated") in caption
+        for field, asset in zip(file_fields, attachments, strict=True):
+            data, mime = telegram_article_files[asset]
+            assert fields[field].get_content_type() == mime
+            assert fields[field].get_filename() == "postbridge-media." + ("mp4" if mime == "video/mp4" else "jpg")
+            assert fields[field].get_payload(decode=True) == data
+        assert all(url.encode() not in request.content for url in urls)
+        if outcome == "timeout":
+            raise httpx.ReadTimeout("Stub lost final response", request=request)
+        if outcome == "proxy_error":
+            raise httpx.ProxyError("Stub could not confirm proxy outcome", request=request)
+        if outcome == "http_400":
+            return httpx.Response(400, json={"ok": False, "description": "Fixture rejected upload"})
+        if outcome == "concurrent":
+            bot_entered.set()
+            assert finish_ack.wait(timeout=10)
+        return httpx.Response(200, json={"ok": True, "result": receipt})
+
+    httpx_client = httpx.Client
+
+    def bot_client(*, proxy, **kwargs):
+        proxies.append(proxy)
+        return httpx_client(transport=httpx.MockTransport(bot), **kwargs)
 
     monkeypatch.setattr("postbridge.integrations.media_download.read_media_object", read)
-    monkeypatch.setattr(TelegramPublisher, "_request_bot_api", bot)
-    monkeypatch.setattr(TelegramPublisher, "_send_photo", lambda *args: pytest.fail("Do not send the article photo by URL"))
-    monkeypatch.setattr(TelegramPublisher, "_send_video",
-                        lambda self, token, chat, video, caption: send("sendVideo", {"video": video, "caption": caption}))
-    monkeypatch.setattr(TelegramPublisher, "_send_document",
-                        lambda *args: pytest.fail("An article JPEG/MP4 must not use a document fallback"))
+    monkeypatch.setattr(httpx, "Client", bot_client)
     with SESSION_LOCAL() as db:
         assert process_due_scheduled_postbridge_publishes(db) == 1
         assert process_due_scheduled_postbridge_publishes(db) == 0
@@ -400,16 +509,46 @@ def test_scheduled_native_telegram_uses_managed_media_and_never_resends(
         result = ingest()
         assert not result.skipped and result.target_id
         assert ingest().skipped
-    if lose_ack:
-        with pytest.raises(ExternalApiError):
+
+    if outcome == "concurrent":
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(process_publication_target_task.run, result.target_id)
+            try:
+                assert bot_entered.wait(timeout=10)
+                assert process_publication_target_task.run(result.target_id) == 0
+            finally:
+                finish_ack.set()
+            assert first.result(timeout=10) == 1
+    elif not sent:
+        with pytest.raises(ExternalApiError) as failed:
             process_publication_target_task.run(result.target_id)
+        if pre_dispatch_error:
+            assert failed.value.details["publication_outcome"] == "not_sent"
     else:
         assert process_publication_target_task.run(result.target_id) == 1
     assert process_publication_target_task.run(result.target_id) == 0
     with SESSION_LOCAL() as db:
         target = db.get(PublicationTargetOrm, result.target_id)
-        assert (target.status, target.external_post_id) == (("unknown", None) if lose_ack else ("published", "5321"))
-    assert [path for path, _ in requests] == [method]
+        delivery = text_delivery_state(db, target.id)
+        if sent:
+            assert (target.status, target.external_post_id, delivery["outcome"]) == ("published", "5321", "sent")
+            if kind == "album":
+                assert delivery["telegram_album"] == {"media_group_id": "group-42", "message_ids": [5321, 5322]}
+        elif pre_dispatch_error:
+            assert (target.status, target.external_post_id, delivery["outcome"]) == ("failed", None, "not_sent")
+        else:
+            assert (target.status, target.external_post_id, delivery["outcome"]) == ("unknown", None, "unknown")
+            assert "telegram_album" not in delivery
+            with pytest.raises(ValidationError) as manual:
+                prepare_manual_dispatch(db, target)
+            assert manual.value.code == "VALIDATION_PUBLICATION_RECONCILIATION_REQUIRED"
+    if pre_dispatch_error:
+        assert requests == [] and proxies == []
+        if outcome in {"foreign_object", "non_managed_url", "oversize", "unsupported"}:
+            assert object_reads == []
+    else:
+        assert len(requests) == 1 and proxies == ["socks5://proxy.example.test:1080"]
+        assert object_reads == list(objects)
 
 
 @pytest.mark.parametrize("lose_ack", [False, True])

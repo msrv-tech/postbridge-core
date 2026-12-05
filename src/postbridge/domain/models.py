@@ -22,6 +22,12 @@ class ManagedPostMedia:
     byte_size: int
 
 
+@dataclass(frozen=True, slots=True)
+class TelegramAlbumReceipt:
+    media_group_id: str
+    message_ids: tuple[int, ...]
+
+
 @dataclass(slots=True)
 class PostPayload:
     """Полезная нагрузка поста: ID, текст, опционально media_url или media_urls (альбом)."""
@@ -42,6 +48,7 @@ class PostPayload:
     article_media: dict[str, ManagedPostMedia] | None = None
     link_url: str | None = None
     on_provider_acceptance: Callable[[str], None] | None = None
+    telegram_album_receipt: TelegramAlbumReceipt | None = None
 
 
 @dataclass(slots=True)
