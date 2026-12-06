@@ -10,7 +10,7 @@ def test_translate_uses_requested_locale():
         params={"title": "Новости"},
     )
 
-    assert result == 'Канал "Новости" подключён.\n\nПродолжите в веб-приложении, чтобы завершить настройку, миграцию или AI-сценарии.'
+    assert result == 'Бот добавлен в канал «Новости». Откройте Postbridge, чтобы настроить публикацию.'
 
 
 def test_translate_falls_back_to_english_for_unknown_locale():

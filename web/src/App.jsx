@@ -154,6 +154,13 @@ function ConnectorWorkspaceRoute() {
   return <ProtectedRoute guestPath={publicPath}><Connectors /></ProtectedRoute>
 }
 
+function MigrationRoute() {
+  const { pathname, search } = useLocation()
+  const returnTo = normalizeAuthReturnTo(pathname + search)
+  const guestPath = returnTo ? `/?${new URLSearchParams({ return_to: returnTo })}` : '/'
+  return <ProtectedRoute guestPath={guestPath}><Wizard /></ProtectedRoute>
+}
+
 function AdminRoute({ children }) {
   const { user, loading } = useAuth();
   if (loading) return <LoadingSkeleton />;
@@ -286,11 +293,7 @@ export default function App() {
               <Admin />
             </ProtectedRoute>
           } />
-          <Route path="/workspaces/:workspaceId/migrate" element={
-            <ProtectedRoute>
-              <Wizard />
-            </ProtectedRoute>
-          } />
+          <Route path="/workspaces/:workspaceId/migrate" element={<MigrationRoute />} />
           <Route path="/workspaces/:workspaceId/connect-vk" element={
             <ProtectedRoute>
               <ConnectVkLegacyRedirect />

@@ -47,6 +47,58 @@ const posts = [
   },
 ]
 
+test('Telegram bot link opens pending channel settings and selects the activated destination', async ({ page }) => {
+  await mockSaasBff(page)
+  let channel = {
+    id: 'telegram-fresh',
+    user_id: saasUser.id,
+    title: 'New Telegram channel',
+    platform: 'telegram',
+    platform_channel_id: '-1004256472132',
+    status: 'pending',
+    can_read: true,
+    can_write: false,
+  }
+  const registry = '**/workspaces/ws-1/channel-registry'
+  await page.route(registry, async (route) => {
+    const original = {
+      id: 'channel-postbridge', platform: 'postbridge', title: 'Postbridge source',
+      platform_channel_id: 'pb/ws-1', can_read: true, can_write: false,
+    }
+    const other = { ...channel, id: 'telegram-other', platform_channel_id: '-1004256472133', status: 'active', can_write: true }
+    await route.fulfill({ json: { items: [original, other, channel] } })
+  })
+  await page.route(`${registry}/telegram-fresh`, async (route) => {
+    if (route.request().method() === 'PATCH') {
+      const settings = route.request().postDataJSON()
+      expect(settings).toMatchObject({ can_read: false, can_write: true })
+      channel = { ...channel, ...settings, status: 'active' }
+    }
+    await route.fulfill({ json: channel })
+  })
+  await page.addInitScript(() => {
+    localStorage.setItem('postbridge_token', 'saas-token')
+    localStorage.setItem('postbridge.locale', 'en')
+  })
+  await page.goto(`/workspaces/ws-1/migrate?channel_id=${channel.platform_channel_id}`)
+  await expect(page).toHaveURL(/\/channels\/telegram-fresh\/edit$/)
+  await expect(page.getByText('Turn on publishing and save to finish connecting this channel.', { exact: false })).toBeVisible()
+  await page.getByRole('button', { name: 'Can be a source (read)' }).click()
+  await page.getByRole('button', { name: 'Can be a destination (publish)' }).click()
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(page.getByLabel('Destination channel')).toHaveValue(channel.id)
+  await expect(page.getByLabel('Source channel')).toHaveValue('channel-postbridge')
+})
+
+test('Telegram bot link keeps the channel when sign-in is required', async ({ page }) => {
+  await mockSaasBff(page)
+  await page.route('**/me', (route) => route.fulfill({ status: 401 }))
+  const activationPath = '/workspaces/ws-1/migrate?channel_id=-1004256472132'
+  await page.goto(activationPath)
+  await expect(page).toHaveURL(/\/?\?return_to=/)
+  expect(new URL(page.url()).searchParams.get('return_to')).toBe(activationPath)
+})
+
 async function mockSaasBff(page, calls = []) {
   await page.route('**/*', async (route) => {
     const request = route.request()

@@ -1,7 +1,8 @@
 import PlatformLogo from '../components/PlatformLogo'
 import { useState, useEffect, useMemo } from 'react'
-import { Link, useParams, useNavigate, useLocation } from 'react-router-dom'
+import { Link, Navigate, useParams, useNavigate, useLocation } from 'react-router-dom'
 import { createChannelRegistryItem, createConnection, listChannelRegistry } from '../adapters/channels'
+import { isSelfhostMode } from '../adapters/runtime'
 import VideoBridgeSettings, { defaultVideoBridgeSettings } from '../components/VideoBridgeSettings'
 import AppShell from '../components/AppShell'
 import { useWorkspaceSwitchGuard } from '../components/WorkspaceNavigation'
@@ -17,6 +18,8 @@ export default function Wizard() {
   const { workspaceId } = useParams()
   const navigate = useNavigate()
   const location = useLocation()
+  const search = new URLSearchParams(location.search)
+  const telegramChatId = isSelfhostMode() ? null : search.get('channel_id')
   const [channels, setChannels] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -38,13 +41,17 @@ export default function Wizard() {
 
   const sourceChannels = useMemo(() => channels.filter((ch) => ch.can_read), [channels])
   const targetChannels = useMemo(() => channels.filter((ch) => ch.can_write), [channels])
+  const telegramChannel = telegramChatId && channels.find((ch) =>
+    ch.platform === 'telegram' && ch.platform_channel_id === telegramChatId
+  )
 
   const sourceChannel = sourceChannels.find((ch) => ch.id === sourceChannelId)
   const targetChannel = targetValue ? targetChannels.find((ch) => ch.id === targetValue) : null
 
   useEffect(() => {
     if (!channels.length) return
-    const externalTarget = targetChannels.find((ch) => ch.platform !== 'postbridge')
+    const externalTarget = (telegramChannel?.can_write && telegramChannel) ||
+      targetChannels.find((ch) => ch.platform !== 'postbridge')
     const postbridgeSource = sourceChannels.find((ch) => ch.platform === 'postbridge')
     const externalSource = sourceChannels.find((ch) => ch.platform !== 'postbridge')
     if (!sourceChannelId && sourceChannels.length > 0) {
@@ -56,7 +63,7 @@ export default function Wizard() {
     if (!targetValue) {
       setTargetValue(externalTarget?.id || targetChannels[0]?.id || '')
     }
-  }, [channels, sourceChannelId, sourceChannels, targetChannels, targetValue])
+  }, [channels, sourceChannelId, sourceChannels, targetChannels, targetValue, telegramChannel])
 
   const videoMode = ['youtube', 'tiktok'].includes(targetChannel?.platform) || (sourceChannel?.platform === 'postbridge' && videoEnabled)
   useWorkspaceSwitchGuard({
@@ -134,6 +141,21 @@ export default function Wizard() {
     )
   }
 
+  if (telegramChannel?.status === 'pending') {
+    const channelPath = `/workspaces/${encodeURIComponent(workspaceId)}/channels/${encodeURIComponent(telegramChannel.id)}`
+    return <Navigate to={`${channelPath}/edit`} state={{ fromTelegramBot: true }} replace />
+  }
+
+  if (telegramChatId && !telegramChannel) {
+    const channelsPath = `/workspaces/${encodeURIComponent(workspaceId)}/channels`
+    return (
+      <AppShell title={t('wizard.title')}>
+        <p className="error">{error || t('wizard.telegramChannelUnavailable')}</p>
+        <Link to={channelsPath} className="btn btn-secondary">{t('common.back')}</Link>
+      </AppShell>
+    )
+  }
+
   if (channels.length === 0) {
     return (
       <AppShell
@@ -189,7 +211,7 @@ export default function Wizard() {
       }
     >
       <div className="wizard-layout">
-        {new URLSearchParams(location.search).get('success') === 'channel_added' && (
+        {search.get('success') === 'channel_added' && (
           <div className="card" style={{ borderColor: 'var(--primary)', background: 'rgba(59, 130, 246, 0.08)', gridColumn: '1 / -1' }}>
             <p className="success">{t('wizard.channelAdded')}</p>
           </div>

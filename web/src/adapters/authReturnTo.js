@@ -8,10 +8,15 @@ export function normalizeAuthReturnTo(value) {
   }
   try {
     const parsed = new URL(value, window.location.origin)
-    if (parsed.origin !== window.location.origin || !['/oauth/authorize', '/external-apps/moysklad-app/authorize', '/external-apps/amocrm-widget/authorize'].includes(parsed.pathname)) {
-      return null
+    if (parsed.origin !== window.location.origin) return null
+    if (['/oauth/authorize', '/external-apps/moysklad-app/authorize', '/external-apps/amocrm-widget/authorize'].includes(parsed.pathname)) {
+      return `${parsed.pathname}${parsed.search}${parsed.hash}`
     }
-    return `${parsed.pathname}${parsed.search}${parsed.hash}`
+    const channelId = parsed.searchParams.get('channel_id')
+    if (/^\/workspaces\/[a-zA-Z0-9_-]+\/migrate$/.test(parsed.pathname) && /^-[1-9][0-9]*$/.test(channelId || '')) {
+      return `${parsed.pathname}?channel_id=${channelId}`
+    }
+    return null
   } catch {
     return null
   }

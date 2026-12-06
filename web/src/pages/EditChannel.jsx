@@ -1,6 +1,6 @@
 import PlatformLogo from '../components/PlatformLogo'
 import { useState, useEffect, useRef } from 'react'
-import { Link, useParams, useNavigate } from 'react-router-dom'
+import { Link, useParams, useNavigate, useLocation } from 'react-router-dom'
 import { getChannelRegistryItem, isChannelPlatformEnabled, isMetaChannelPlatform, updateChannelRegistryItem } from '../adapters/channels'
 import { isSelfhostMode } from '../adapters/runtime'
 import AppShell from '../components/AppShell'
@@ -53,6 +53,7 @@ export default function EditChannel() {
 function ChannelEditor({ workspaceId, channelId, actorId }) {
   const { t } = useI18n()
   const navigate = useNavigate()
+  const location = useLocation()
   const request = useRef(null)
   const [channel, setChannel] = useState(null)
   const [title, setTitle] = useState('')
@@ -62,6 +63,7 @@ function ChannelEditor({ workspaceId, channelId, actorId }) {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const hostedMeta = !isSelfhostMode() && isMetaChannelPlatform(channel?.platform)
+  const pendingTelegram = !isSelfhostMode() && channel?.platform === 'telegram' && channel.status === 'pending'
   const allowChanges = !hostedMeta || isChannelPlatformEnabled(channel.platform)
   const channelsPath = `/workspaces/${encodeURIComponent(workspaceId)}/channels`
 
@@ -91,12 +93,19 @@ function ChannelEditor({ workspaceId, channelId, actorId }) {
     setError('')
     setSaving(true)
     try {
-      await updateChannelRegistryItem(workspaceId, channelId, {
+      const saved = await updateChannelRegistryItem(workspaceId, channelId, {
         title: title.trim() || channel?.platform_channel_id,
         can_read: canRead,
         can_write: canWrite,
       })
-      if (!stayOnPage && !signal?.aborted) navigate(`${channelsPath}?success=channel_updated`)
+      if (!stayOnPage && !signal?.aborted) {
+        if (location.state?.fromTelegramBot && pendingTelegram && saved?.status === 'active' && saved.can_write) {
+          const query = new URLSearchParams({ channel_id: saved.platform_channel_id, success: 'channel_added' })
+          navigate(`/workspaces/${encodeURIComponent(workspaceId)}/migrate?${query}`, { replace: true })
+        } else {
+          navigate(`${channelsPath}?success=channel_updated`)
+        }
+      }
       return true
     } catch (e) {
       if (!signal?.aborted) setError(e.message)
@@ -148,7 +157,7 @@ function ChannelEditor({ workspaceId, channelId, actorId }) {
       {allowChanges && <div className="card">
         <h3><PlatformLogo platform={channel.platform} compact />{t('editChannel.settings.title')}</h3>
         <p className="muted" style={{ marginBottom: '1rem' }}>
-          {t('editChannel.settings.text')}
+          {t(pendingTelegram ? 'editChannel.telegramPending' : 'editChannel.settings.text')}
         </p>
         {channel.platform === 'rss' && (channel.rss_feed_url || (channel.platform_channel_id?.startsWith('http') && channel.platform_channel_id)) && (
           <p className="section-copy" style={{ marginBottom: '1rem', fontSize: '0.9rem' }}>
