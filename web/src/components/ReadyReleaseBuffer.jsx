@@ -5,7 +5,9 @@ import { useWorkspaceSwitchGuard } from './WorkspaceNavigation'
 import './ReadyReleaseBuffer.css'
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
-const stages = new Set(['materials', 'production', 'budget', 'approval'])
+const stages = new Set(['materials', 'production', 'budget', 'approval', 'format', 'delivery'])
+const outcomeStates = new Set(['waiting', 'recovering', 'delivered', 'missed', 'verification_required'])
+const noticeStates = new Set(['pending', 'queued', 'recipient_unavailable'])
 
 export function supportsReadyReleaseBuffer(task, kind) {
   return uuid.test(task?.id) && Boolean(task.schedule_cron) && (kind === 'video' || Boolean(task.task_config?.editorial_media))
@@ -39,6 +41,65 @@ function readStatus(value) {
   return value
 }
 
+function releaseReason(t, code) {
+  return t(`readyBuffer.reason.${code}`, {
+    defaultValue: t(`api.error.${code}`, { defaultValue: code }),
+  })
+}
+
+function ReleaseDetails({ record, children }) {
+  const { t } = useI18n()
+  return <dl className="ready-release-buffer-details">
+    {children}
+    {stages.has(record.stage) && <><dt>{t('readyBuffer.outcome.stage')}</dt><dd>{t(`readyBuffer.stage.${record.stage}`)}</dd></>}
+    {record.reason && <><dt>{t('readyBuffer.outcome.reason')}</dt><dd>{releaseReason(t, record.reason)}</dd></>}
+    {record.action && <><dt>{t('readyBuffer.outcome.action')}</dt>
+      <dd>{t(`readyBuffer.action.${record.action}`, { defaultValue: record.action })}</dd></>}
+  </dl>
+}
+
+function ReleaseOutcomes({ recovery, outcome }) {
+  const { locale, t } = useI18n()
+  const recovering = recovery?.state === 'recovering'
+  const hasOutcome = outcomeStates.has(outcome?.state)
+  if (!recovering && !hasOutcome) return null
+
+  const channels = hasOutcome && Array.isArray(outcome.channels) ? outcome.channels.filter(channel => channel?.title) : []
+  const time = value => {
+    const date = typeof value === 'string' ? new Date(value) : null
+    if (!date || !Number.isFinite(date.getTime())) return null
+    return <time dateTime={value}>{new Intl.DateTimeFormat(locale, {
+      year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
+    }).format(date)}</time>
+  }
+  const slot = hasOutcome && time(outcome.slot_at)
+  const deadline = hasOutcome && time(outcome.deadline_at)
+
+  return <div className="ready-release-buffer-outcomes">
+    {recovering && <section aria-label={t('readyBuffer.outcome.current')}>
+      <h4>{t('readyBuffer.outcome.current')}</h4>
+      <ReleaseDetails record={recovery} />
+    </section>}
+    {hasOutcome && <section aria-label={t('readyBuffer.outcome.latest')}>
+      <h4>{t('readyBuffer.outcome.latest')}</h4>
+      <strong>{t(`readyBuffer.outcome.state.${outcome.state}`)}</strong>
+      <ReleaseDetails record={outcome}>
+        {slot && <><dt>{t('readyBuffer.outcome.slot')}</dt><dd>{slot}</dd></>}
+        {deadline && <><dt>{t('readyBuffer.outcome.deadline')}</dt><dd>{deadline}</dd></>}
+        {channels.length > 0 && <>
+          <dt>{t('readyBuffer.outcome.channels')}</dt>
+          <dd><ul>{channels.map(channel => <li key={channel.id}>
+            {channel.title}{channel.platform && <> · {t(`platform.${channel.platform}`, { defaultValue: channel.platform })}</>}
+          </li>)}</ul></dd>
+        </>}
+      </ReleaseDetails>
+      {noticeStates.has(outcome.notice_state) && <p className="ready-release-buffer-notice">
+        {t(`readyBuffer.notice.${outcome.notice_state}`)}
+      </p>}
+    </section>}
+  </div>
+}
+
 function BufferStatus({ state }) {
   const { t } = useI18n()
   const shortage = state.last_shortage
@@ -52,11 +113,10 @@ function BufferStatus({ state }) {
     {shortage?.code && <div className="ready-release-buffer-shortage" role="status">
       <strong>{t('readyBuffer.shortage', { count: shortage.slots_missing })}</strong>
       {stages.has(shortage.stage) && <div>{t(`readyBuffer.stage.${shortage.stage}`)}</div>}
-      <div>{t(`readyBuffer.reason.${shortage.code}`, {
-        defaultValue: t(`api.error.${shortage.code}`, { defaultValue: shortage.code }),
-      })}</div>
+      <div>{releaseReason(t, shortage.code)}</div>
       {shortage.attempts > 0 && <div>{t('readyBuffer.attempts', { count: shortage.attempts })}</div>}
     </div>}
+    <ReleaseOutcomes recovery={state.current_recovery} outcome={state.last_outcome} />
   </>
 }
 

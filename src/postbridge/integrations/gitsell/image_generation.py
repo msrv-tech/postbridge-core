@@ -71,7 +71,8 @@ def _exchange(method: str, path: str, *, base_url: str, api_key: str | None, req
         if not isinstance(provider_code, str) or not re.fullmatch(r"[A-Z0-9_]{1,80}", provider_code):
             provider_code = "IMAGE_REQUEST_REJECTED"
         raise _error(REJECTED, "GitSell rejected the image operation", provider_code=provider_code,
-                     billed_gt=units, status_code=status_code, external_request_id=provider_id)
+                     billed_gt=units, status_code=status_code, external_request_id=provider_id,
+                     upstream_called=detail.get("upstream_called") if isinstance(detail, dict) else None)
     if status != "succeeded" or status_code not in (200, 410):
         raise _error(UNKNOWN, "GitSell did not confirm a terminal image operation", status_code=status_code)
 

@@ -35,13 +35,17 @@ def enqueue_publication_target_status_changed(
             "correlation_id": cid,
         }
     if target.error_code == "VIDEO_DELIVERY_MISSED":
-        from postbridge.models.domain import VideoPublicationApprovalOrm, VideoPostDraftOrm
+        from postbridge.models.domain import VideoAgentExecutionOrm, VideoPublicationApprovalOrm, VideoPostDraftOrm
         approval = session.scalar(select(VideoPublicationApprovalOrm).where(
             VideoPublicationApprovalOrm.publication_plan_id == target.publication_plan_id,
             VideoPublicationApprovalOrm.tenant_id == target.tenant_id))
         receipt = session.get(VideoPostDraftOrm, approval.post_draft_id) if approval else None
         if receipt:
             err.update(video_content_id=receipt.content_item_id, delivery_version=approval.schedule_version)
+            execution = session.get(VideoAgentExecutionOrm, approval.auto_agent_run_id) if approval.auto_agent_run_id else None
+            if (execution and execution.tenant_id == target.tenant_id and approval.schedule_version == 1
+                    and (release_id := execution.input_snapshot.get("ready_buffer_release_id"))):
+                err["ready_buffer_release_id"] = release_id
     payload = {
         "event_id": str(uuid4()),
         "contract_version": PUBLICATION_STATUS_CONTRACT_VERSION,

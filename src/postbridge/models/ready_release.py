@@ -42,3 +42,24 @@ class ReadyReleaseOrm(Base):
     slot_deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     next_admission_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
+
+
+class ReadyReleaseOutcomeOrm(Base):
+    """The stable occurrence receipt, even when there was no release to claim."""
+
+    __tablename__ = "ready_release_outcomes"
+    __table_args__ = (
+        UniqueConstraint("task_id", "slot_at", name="uq_ready_release_outcome_slot"),
+        Index("ix_ready_release_outcome_next", "next_check_at"),
+        Index("ix_ready_release_outcome_release", "release_id"),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False)
+    task_id: Mapped[str] = mapped_column(ForeignKey("agent_tasks.id", ondelete="CASCADE"), nullable=False)
+    release_id: Mapped[str | None] = mapped_column(String(36))
+    slot_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    deadline_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False)
+    evidence: Mapped[dict] = mapped_column(JSON, nullable=False)
+    notice_state: Mapped[str | None] = mapped_column(String(32))
+    next_check_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

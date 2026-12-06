@@ -79,19 +79,28 @@ def use_due_video_buffer(session, task, config, *, now):
     task.last_run_at = now
     task.next_run_at = next_production_at(task.schedule_cron, task.timezone, config, base=now)
     settings = get_settings()
-    if settings.postbridge_app_mode == "saas" and not (settings.saas_base_url and settings.status_event_webhook_token):
-        buffer.record_shortage(session, task.tenant_id, task.id, "READY_BUFFER_HOSTED_VIDEO_ADMISSION_REQUIRED",
-                               stage="approval", now=now)
-        return None
-    if not config.production_lead_minutes or not config.auto_publication:
+    if not config.production_lead_minutes:
         buffer.record_shortage(session, task.tenant_id, task.id, "READY_BUFFER_VIDEO_CONSENT_REQUIRED", stage="approval", now=now)
         return None
     publish_at = due + timedelta(minutes=config.production_lead_minutes)
     slot = buffer.ReleaseSlot(opens_at=due, slot_at=publish_at, deadline_at=publish_at)
+    from postbridge.services.ready_release_outcomes import record_slot
+
+    if settings.postbridge_app_mode == "saas" and not (settings.saas_base_url and settings.status_event_webhook_token):
+        code = "READY_BUFFER_HOSTED_VIDEO_ADMISSION_REQUIRED"
+    elif not config.auto_publication:
+        code = "READY_BUFFER_VIDEO_CONSENT_REQUIRED"
+    else:
+        code = None
+    if code:
+        buffer.record_shortage(session, task.tenant_id, task.id, code, stage="approval", now=now)
+        record_slot(session, task, slot, {"code": code}, now=now)
+        return None
     try:
         # Either all language approvals are accepted with this claim or the whole operation rolls back.
         with session.begin_nested():
             result = buffer.claim(session, task.tenant_id, task.id, slot, now=now)
+            record_slot(session, task, slot, result, now=now)
             if result["state"] != "claimed":
                 if result.get("code"):
                     buffer.record_shortage(session, task.tenant_id, task.id, result["code"], stage="approval", now=now)
@@ -104,4 +113,5 @@ def use_due_video_buffer(session, task, config, *, now):
             return session.get(AgentRunOrm, value["run_id"])
     except PostbridgeError as exc:
         buffer.record_shortage(session, task.tenant_id, task.id, exc.code, stage="approval", now=now)
+        record_slot(session, task, slot, {"code": exc.code}, now=now)
         return None

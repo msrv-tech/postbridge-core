@@ -2,13 +2,16 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 from botocore.exceptions import BotoCoreError, ClientError
 from sqlalchemy import select
 
 from postbridge.config import get_settings
+from postbridge.domain.errors import ValidationError
 from postbridge.domain.models import PostPayload
-from postbridge.models.domain import ContentItemOrm, MediaAssetOrm, MediaGenerationJobOrm, PublicationPlanOrm, VideoPostDraftOrm
+from postbridge.integrations.platform_policy import is_platform_enabled
+from postbridge.models.domain import BridgeOrm, ContentItemOrm, MediaAssetOrm, MediaGenerationJobOrm, PublicationPlanOrm, VideoPostDraftOrm
 from postbridge.infrastructure.media_storage import _s3_client, managed_media_url
 from postbridge.services import editorial_media, video_auto_publication
 from postbridge.services.postbridge_workspace_content import SOURCE_TYPE, _load_extra
@@ -32,6 +35,89 @@ def stored_asset_available(asset):
     except (OSError, BotoCoreError, ClientError):
         return False
     return False
+
+
+def shortage_stage(code):
+    if code.startswith("BILLING_") or "BUDGET" in code or code == "VIDEO_RECONCILIATION_REQUIRED":
+        return "budget"
+    if code in {
+        "READY_BUFFER_INPUT_FORMAT_UNSUPPORTED", "VIDEO_SCHEDULE_INVALID", "VIDEO_BRIDGE_UNSUPPORTED",
+        "VIDEO_BRIDGE_SETTINGS_INVALID", "VIDEO_AUTO_LANGUAGE_UNMAPPED", "VIDEO_DESTINATION_OPTIONS_INVALID",
+        "VIDEO_CAPTION_TOO_LONG", "VIDEO_DELIVERY_FILE_TOO_LARGE", "VIDEO_PUBLIC_MEDIA_REQUIRED",
+    }:
+        return "format"
+    if code.startswith("MATERIAL_") or code in {
+        "MATERIALS_UNAVAILABLE", "READY_BUFFER_MATERIALS_CHANGED", "READY_BUFFER_MATERIALS_UNAVAILABLE",
+        "EDITORIAL_MEDIA_IMAGE_REQUIRED",
+    }:
+        if code not in {"MATERIAL_ACTOR_REVOKED", "MATERIAL_AUTH_SERVICE_UNAVAILABLE"}:
+            return "materials"
+    if code.startswith(("EDITORIAL_MEDIA_CONSENT", "EDITORIAL_MEDIA_BRIDGE", "EDITORIAL_MEDIA_REVIEW", "VIDEO_BRIDGE",
+                        "VIDEO_DESTINATION", "VIDEO_AUTO_PUBLICATION")) or code in {
+        "MATERIAL_ACTOR_REVOKED", "MATERIAL_AUTH_SERVICE_UNAVAILABLE", "VIDEO_CONSENT_REQUIRED",
+        "VIDEO_SCHEDULE_ACTOR_REVOKED", "VIDEO_STUDIO_DISABLED", "VIDEO_PUBLICATION_DISABLED",
+        "READY_BUFFER_POLICY_CHANGED",
+    }:
+        return "approval"
+    return "production"
+
+
+def assert_production_route(session, task):
+    if task.mode != "video_autopilot":
+        editorial_media._route(session, task)
+        return
+    from postbridge.services.material_selections import _assert_actor
+    from postbridge.services.video_bridges import context_for
+    from postbridge.services.video_publication import assert_destination_credentials
+
+    settings = get_settings()
+    if not settings.video_studio_enabled:
+        raise video_error("VIDEO_STUDIO_DISABLED", "Video production is not enabled")
+    if not settings.video_publication_enabled:
+        raise video_error("VIDEO_PUBLICATION_DISABLED", "Video publication is not enabled")
+    _assert_actor(task)
+    saved = json.loads(task.task_config_json or "{}").get("auto_publication")
+    if not saved:
+        raise video_error("VIDEO_AUTO_PUBLICATION_REVOKED", "Automatic publication consent is absent")
+    try:
+        policy = video_auto_publication.AutoPublicationPolicy.model_validate(saved)
+    except ValueError:
+        raise video_error("VIDEO_CONSENT_REQUIRED", "Review automatic publication consent") from None
+    post = SimpleNamespace(title=None, body_markdown="Video", body_structured_json=None)
+    destinations = {}
+    for bridge_id in policy.bridge_ids:
+        bridge = session.get(BridgeOrm, bridge_id, populate_existing=True)
+        if not bridge or bridge.tenant_id != task.tenant_id or bridge.source_channel_id != task.channel_id:
+            raise video_error("VIDEO_BRIDGE_UNAVAILABLE", "The reviewed video bridge is unavailable")
+        target, _, context = context_for(session, task.tenant_id, bridge, post)
+        if context["settings_hash"] != policy.expected_bridges[bridge_id]:
+            raise video_error("VIDEO_BRIDGE_CHANGED", "Review the changed video bridge")
+        if target.platform == "tiktok":
+            raise video_error("VIDEO_BRIDGE_UNSUPPORTED", "This destination requires approval per video")
+        if not is_platform_enabled(target.platform):
+            raise video_error("VIDEO_DESTINATION_UNAVAILABLE", "The selected video platform is unavailable")
+        assert_destination_credentials(session, task.tenant_id, target, active_only=True)
+        destinations[bridge_id] = target.id
+    groups = policy.language_bridge_ids.values() if policy.language_bridge_ids else [policy.bridge_ids]
+    for group in groups:
+        if len({destinations[key] for key in group}) != len(group):
+            raise video_error("VIDEO_DESTINATION_OPTIONS_INVALID", "Choose one bridge per video destination")
+
+
+def assert_material_input(session, task, material, *, generate_image=False):
+    ids = material["asset_ids"]
+    assets = session.scalars(select(MediaAssetOrm).where(
+        MediaAssetOrm.tenant_id == task.tenant_id, MediaAssetOrm.id.in_(ids))).all()
+    if not assets or len(assets) != len(ids) or not all(stored_asset_available(asset) for asset in assets):
+        raise ValidationError(code="READY_BUFFER_MATERIALS_UNAVAILABLE",
+                              message="Wait for the verified managed material inputs")
+    permitted = {"image/jpeg", "image/png"}
+    if task.mode == "video_autopilot" or generate_image:
+        permitted.add("image/webp")
+    if any(asset.content_type not in permitted for asset in assets):
+        raise ValidationError(code="READY_BUFFER_INPUT_FORMAT_UNSUPPORTED",
+                              message="The verified material format does not match this schedule")
+
 
 
 def _video_snapshot(session, task, receipt, material):

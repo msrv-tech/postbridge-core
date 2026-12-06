@@ -173,6 +173,39 @@ def test_early_video_enqueues_real_batch_and_late_outputs_get_next_exact_hosted_
     assert db.scalar(select(func.count()).select_from(AgentRunOrm).where(AgentRunOrm.agent_task_id == schedule_id)) == 1
 
 
+    from postbridge.db import PublicationStatusEventOutboxOrm
+    from postbridge.models.domain import VideoPublicationApprovalOrm
+    from postbridge.models.ready_release import ReadyReleaseOutcomeOrm
+    from postbridge.services.ready_release_outcomes import observe
+    from postbridge.services.video_delivery_time import DELIVERY_GRACE, expire_pending
+
+    first, second = db.scalars(select(ReadyReleaseOutcomeOrm).where(
+        ReadyReleaseOutcomeOrm.task_id == schedule_id).order_by(ReadyReleaseOutcomeOrm.slot_at)).all()
+    assert first.release_id is None and second.release_id == release_id
+    observe(db, first, now=utc(first.deadline_at), hosted=True)
+    assert first.state == "missed" and first.notice_state == "pending"
+    targets = db.scalars(select(PublicationTargetOrm).order_by(PublicationTargetOrm.id)).all()
+    sent, unmet = targets
+    sent.status, sent.published_at, sent.external_post_id = "published", utc(second.slot_at), "fixture-provider-proof"
+    db.flush()
+    observe(db, second, now=utc(second.slot_at) + timedelta(seconds=1), hosted=True)
+    assert second.state == "waiting" and second.notice_state is None
+    assert utc(second.deadline_at) == utc(second.slot_at) + DELIVERY_GRACE
+    approval = db.scalar(select(VideoPublicationApprovalOrm).where(
+        VideoPublicationApprovalOrm.publication_plan_id == unmet.publication_plan_id))
+    assert expire_pending(db, approval) == 1
+    db.flush()
+    event = db.scalar(select(PublicationStatusEventOutboxOrm).where(
+        PublicationStatusEventOutboxOrm.publication_target_id == unmet.id))
+    assert json.loads(event.payload_json)["publication_target"]["error"]["ready_buffer_release_id"] == release_id
+    observe(db, second, now=utc(second.deadline_at), hosted=True)
+    assert second.state == "missed" and second.notice_state == "pending"
+    assert second.evidence["reason"] == "VIDEO_DELIVERY_MISSED"
+    assert [channel["id"] for channel in second.evidence["channels"]] == [unmet.channel_id]
+    assert sent.external_post_id == "fixture-provider-proof"
+    assert db.scalar(select(func.count()).select_from(PublicationTargetOrm)) == 2
+
+
 def test_early_editorial_waits_for_exact_image_job_and_settlement_then_claims_next_slot(ready_database, monkeypatch):
     tenant, schedule_id, _, original, target, _ = _editorial("max")
     other, *_ = _editorial("telegram")

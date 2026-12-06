@@ -143,9 +143,8 @@ def prepare_video_agent_run(run_id):
         db.commit()
         try:
             if release_id := execution.input_snapshot.get("ready_buffer_release_id"):
-                from postbridge.services.ready_release_refill import preparation_is_current
-                if not preparation_is_current(db, release_id, execution.tenant_id):
-                    raise video_error("READY_BUFFER_POLICY_CHANGED", "The video preparation was revoked")
+                from postbridge.services.ready_release_refill import require_current_preparation
+                require_current_preparation(db, release_id, execution.tenant_id)
             body = VideoCreate.model_validate(execution.input_snapshot["video"])
             snapshot = execution.input_snapshot
             if snapshot.get("count", 1) > 1 or snapshot.get("variants"):

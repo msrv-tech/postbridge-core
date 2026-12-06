@@ -14,6 +14,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from postbridge.config import get_settings
+from postbridge.domain.errors import PostbridgeError
 from postbridge.domain.models import PostPayload
 from postbridge.infrastructure.media_storage import managed_media_url
 from postbridge.models.domain import (ChannelOrm, ContentItemOrm, MediaAssetOrm, PublicationPlanOrm,
@@ -126,6 +127,22 @@ def _slug(channel):
     return _resolve_target_channel_slug(channel)
 
 
+def assert_destination_credentials(session, tenant_id, ch, *, active_only=False):
+    from postbridge.integrations.channel_credentials import load_channel_credential_row
+    from postbridge.integrations.registry import decode_publish_credentials_for_platform
+
+    credential_row = load_channel_credential_row(session, ch.id, tenant_id, active_only=active_only)
+    credentials = decode_publish_credentials_for_platform(ch.platform, credential_row)
+    if not credentials or ch.platform == "telegram" and not credentials.bot_token:
+        raise video_error("VIDEO_DESTINATION_UNAVAILABLE", "Connect bot credentials for every selected channel")
+    if ch.platform == "youtube" and credentials.channel_id != _slug(ch).removeprefix("youtube/"):
+        raise video_error("VIDEO_DESTINATION_UNAVAILABLE", "YouTube credentials belong to another channel")
+    if ch.platform == "tiktok" and credentials.open_id != _slug(ch).removeprefix("tiktok/"):
+        raise video_error("VIDEO_DESTINATION_UNAVAILABLE", "TikTok credentials belong to another account")
+    if ch.platform == "instagram" and credentials.instagram_user_id != _slug(ch).removeprefix("instagram/"):
+        raise video_error("VIDEO_DESTINATION_UNAVAILABLE", "Instagram credentials belong to another account")
+
+
 VIDEO_FORMATS = {"telegram": "video", "instagram": "reel", "youtube": "short", "tiktok": "tiktok"}
 
 
@@ -175,6 +192,16 @@ def publication_view(session: Session, tenant_id: str, content_id: str):
     destinations = session.scalars(select(ChannelOrm).where(ChannelOrm.tenant_id == tenant_id,
         ChannelOrm.platform.in_(VIDEO_FORMATS), ChannelOrm.kind == "destination", ChannelOrm.status == "connected")).all()
     from postbridge.services.video_bridges import reviewed_bridges
+    from postbridge.services.video_stage_recovery import has_scheduled_recovery, target_recovery_state
+    recovery = bool(approval and has_scheduled_recovery(session, approval))
+    window_open = False
+    if recovery and get_settings().video_publication_enabled:
+        try:
+            assert_window(approval, now_utc())
+        except PostbridgeError:
+            pass
+        else:
+            window_open = True
     return {"bridges": reviewed_bridges(session, tenant_id, post), "enabled": get_settings().video_publication_enabled, "content_item_id": content_id,
         "source_duration_seconds": _source_duration(session, receipt),
         "snapshot": {k: v for k, v in snapshot.items() if k not in {"destinations", "object_key"}},
@@ -188,7 +215,9 @@ def publication_view(session: Session, tenant_id: str, content_id: str):
             "platform": target.platform, "status": target.status, "external_post_id": target.external_post_id, "external_url": target.external_url,
             "format": snapshot.get("destinations", {}).get(target.channel_id, {}).get("options", {}).get("format", "video"),
             "options": snapshot.get("destinations", {}).get(target.channel_id, {}).get("options", {}),
-            "error_code": target.error_code} for target in targets]}
+            "error_code": target.error_code,
+            **(target_recovery_state(session, target, approval, window_open=window_open) if recovery else {})}
+            for target in targets]}
 
 
 def approve_publication(session: Session, tenant_id: str, content_id: str, payload: ApproveVideoPublication, *,
@@ -246,8 +275,6 @@ def approve_publication(session: Session, tenant_id: str, content_id: str, paylo
         raise video_error("VIDEO_DESTINATION_UNAVAILABLE", "Choose connected video destinations")
     if set(requested_tiktok) != {ch.id for ch in channels if ch.platform == "tiktok"}:
         raise video_error("VIDEO_DESTINATION_OPTIONS_INVALID", "Review every selected TikTok account and its per-video settings")
-    from postbridge.integrations.channel_credentials import load_channel_credential_row
-    from postbridge.integrations.registry import decode_publish_credentials_for_platform
     for ch in channels:
         settings = options.get(ch.id)
         if ch.platform != "telegram" and (settings or {}).get("format") != VIDEO_FORMATS[ch.platform]:
@@ -272,15 +299,7 @@ def approve_publication(session: Session, tenant_id: str, content_id: str, paylo
             options[ch.id] = {**settings, "tiktok": requested_tiktok[ch.id]}
         if ch.platform != "youtube" and (parsed.scheme != "https" or parsed.username or parsed.password or private_host):
             raise video_error("VIDEO_PUBLIC_MEDIA_REQUIRED", "A public HTTPS media URL is required for delivery")
-        credentials = decode_publish_credentials_for_platform(ch.platform, load_channel_credential_row(session, ch.id, tenant_id))
-        if not credentials or ch.platform == "telegram" and not credentials.bot_token:
-            raise video_error("VIDEO_DESTINATION_UNAVAILABLE", "Connect bot credentials for every selected channel")
-        if ch.platform == "youtube" and credentials.channel_id != _slug(ch).removeprefix("youtube/"):
-            raise video_error("VIDEO_DESTINATION_UNAVAILABLE", "YouTube credentials belong to another channel")
-        if ch.platform == "tiktok" and credentials.open_id != _slug(ch).removeprefix("tiktok/"):
-            raise video_error("VIDEO_DESTINATION_UNAVAILABLE", "TikTok credentials belong to another account")
-        if ch.platform == "instagram" and credentials.instagram_user_id != _slug(ch).removeprefix("instagram/"):
-            raise video_error("VIDEO_DESTINATION_UNAVAILABLE", "Instagram credentials belong to another account")
+        assert_destination_credentials(session, tenant_id, ch, active_only=buffer_release_id is not None)
     snapshot["destinations"] = {ch.id: {"slug": _slug(ch), "platform": ch.platform, "title": ch.title,
         **({"options": options[ch.id]} if ch.id in options else {}),
         **({"bridge": contexts[ch.id]} if ch.id in contexts else {})} for ch in channels}
@@ -343,10 +362,22 @@ def approved_payload(session, target, content, render, *, check_time=True):
 def retry_failed_target(session, tenant_id, content_id, target_id):
     post, _ = _post(session, tenant_id, content_id, lock=True)
     approval = approval_for_content(session, post.id)
-    target = session.get(PublicationTargetOrm, target_id)
+    target = session.get(PublicationTargetOrm, target_id, populate_existing=True)
     if not approval or not target or target.publication_plan_id != approval.publication_plan_id:
         raise video_error("VIDEO_DESTINATION_UNAVAILABLE", "Publication target not found")
-    if target.status != "failed" or target.error_code not in {"EXTERNAL_API_TELEGRAM_PUBLISH_ERROR", "EXTERNAL_API_INSTAGRAM_REJECTED", "EXTERNAL_API_YOUTUBE_REJECTED", "EXTERNAL_API_TIKTOK_REJECTED"}:
+    from postbridge.services.video_stage_recovery import has_scheduled_recovery, provider_rejected_before_publication
+    recovery = has_scheduled_recovery(session, approval)
+    if recovery and (target.status == "published" and target.external_post_id
+                     or target.retry_count == 1 and target.status in {"pending", "processing", "publishing"}):
+        result = publication_view(session, tenant_id, content_id)
+        session.rollback()
+        return result
+    if recovery:
+        proven = target.retry_count == 0 and provider_rejected_before_publication(session, target, approval.snapshot)
+    else:
+        proven = target.error_code in {"EXTERNAL_API_TELEGRAM_PUBLISH_ERROR", "EXTERNAL_API_INSTAGRAM_REJECTED",
+                                       "EXTERNAL_API_YOUTUBE_REJECTED", "EXTERNAL_API_TIKTOK_REJECTED"}
+    if target.status != "failed" or not proven:
         raise video_error("VIDEO_RETRY_UNSAFE", "Only a confirmed rejected delivery may be retried")
     approved_payload(session, target, post, None)
     target.status, target.error_code, target.error_message = "pending", None, None

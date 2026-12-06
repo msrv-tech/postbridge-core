@@ -61,6 +61,8 @@ def dispatch_video_jobs():
 @celery_app.task(name="postbridge.video.render", acks_late=True, reject_on_worker_lost=True,
                  soft_time_limit=2400, time_limit=2450)
 def process_video_job(job_id: str):
+    from postbridge.services.video_stage_recovery import RECOVERY, enroll_scheduled_job, recover_assembly, remember_assembly
+
     if not get_settings().video_studio_enabled:
         return
     now, token = datetime.now(UTC), str(uuid4())
@@ -80,8 +82,13 @@ def process_video_job(job_id: str):
             return
         job.status, job.stage, job.lease_token = "running", "preparing", token
         job.lease_until = now + timedelta(seconds=2500)
-        job.attempts += 1
         revision = session.get(VideoRevisionOrm, job.revision_id)
+        if not job.attempts:
+            enroll_scheduled_job(session, job, revision)
+        job.attempts += 1
+        recovery = (job.progress_json or {}).get(RECOVERY) or {}
+        assembly = recovery.get("assembly")
+        resume_assembly = bool(assembly and assembly["revision_id"] == revision.id)
         scenes, tenant_id = [{**scene, "scene_id": scene.get("scene_id") or str(uuid5(NAMESPACE_URL, f"video:{revision.id}:scene:{index}"))}
             for index, scene in enumerate(revision.scenes)], job.tenant_id
         options = dict(revision.production_options or {})
@@ -116,27 +123,34 @@ def process_video_job(job_id: str):
                             raise ValueError("Source asset too large")
                         inspect_media(path)
                         sources[asset_id] = path
-            copy_sources(scenes)
-            paid_engine = None
-            if options.get("mode") == "autopilot" or options.get("narration_enabled") or any(not s.get("asset_id") or s.get("regenerate_image") or s.get("regenerate_video") for s in scenes):
-                from postbridge.services.video_autopilot import VideoAutopilot
-                paid_engine = VideoAutopilot(SESSION_LOCAL, job_id, token)
-                if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
-                    raise video_error("VIDEO_RENDERER_UNAVAILABLE", "Video processing is not configured")
-                # Verify canonical storage before the first paid generation.
-                probe = directory / "storage-probe.txt"
-                probe.write_bytes(b"video-ready")
-                probe_key = f"tenants/{tenant_id}/video-probes/{job_id}-{token}"
-                upload_media_file(probe_key, probe, "text/plain")
-                delete_media_object(probe_key)
-            if options.get("mode") == "autopilot":
-                scenes = paid_engine.produce(
-                    brief=brief, options=options, input_scenes=scenes, directory=directory, on_stage=set_stage)
-            elif any(not s.get("asset_id") or s.get("regenerate_image") or s.get("regenerate_video") for s in scenes):
-                scenes = paid_engine.materialize(scenes, options=options, directory=directory, on_stage=set_stage)
-            if options.get("narration_enabled"):
-                from postbridge.services.video_speech import produce_speech
-                scenes = produce_speech(paid_engine, scenes=scenes, options=options, directory=directory, on_stage=set_stage)
+            if resume_assembly:
+                scenes = assembly["scenes"]
+            else:
+                copy_sources(scenes)
+                paid_engine = None
+                generated = any(not s.get("asset_id") or s.get("regenerate_image") or s.get("regenerate_video") for s in scenes)
+                if options.get("mode") == "autopilot" or options.get("narration_enabled") or generated:
+                    from postbridge.services.video_autopilot import VideoAutopilot
+                    paid_engine = VideoAutopilot(SESSION_LOCAL, job_id, token)
+                    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+                        raise video_error("VIDEO_RENDERER_UNAVAILABLE", "Video processing is not configured")
+                    # Verify canonical storage before the first paid generation.
+                    probe = directory / "storage-probe.txt"
+                    probe.write_bytes(b"video-ready")
+                    probe_key = f"tenants/{tenant_id}/video-probes/{job_id}-{token}"
+                    upload_media_file(probe_key, probe, "text/plain")
+                    delete_media_object(probe_key)
+                if options.get("mode") == "autopilot":
+                    scenes = paid_engine.produce(
+                        brief=brief, options=options, input_scenes=scenes, directory=directory, on_stage=set_stage)
+                elif generated:
+                    scenes = paid_engine.materialize(scenes, options=options, directory=directory, on_stage=set_stage)
+                if options.get("narration_enabled"):
+                    from postbridge.services.video_speech import produce_speech
+                    scenes = produce_speech(paid_engine, scenes=scenes, options=options, directory=directory, on_stage=set_stage)
+                if recovery:
+                    with SESSION_LOCAL() as session:
+                        remember_assembly(session, job_id, token, scenes)
             copy_sources(scenes)
             from postbridge.models.domain import VideoSpeechAssetOrm
             from postbridge.services.video_media import inspect_speech
@@ -173,7 +187,8 @@ def process_video_job(job_id: str):
             for index, scene in enumerate(scenes):
                 at = elapsed + scene["duration_seconds"] / 2
                 elapsed += scene["duration_seconds"]
-                preview_id = str(uuid5(NAMESPACE_URL, f"video:{job_id}:preview:{index}"))
+                preview_identity = f"{job_id}:{token}" if recovery else job_id
+                preview_id = str(uuid5(NAMESPACE_URL, f"video:{preview_identity}:preview:{index}"))
                 preview_path = directory / f"preview-{index}.jpg"
                 _ffmpeg(["-ss", str(at), "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov", "-i", str(output),
                     "-vf", "scale=360:640", "-frames:v", "1", "-q:v", "4", "-threads", "1", "-filter_threads", "1", str(preview_path)])
@@ -230,11 +245,13 @@ def process_video_job(job_id: str):
     except Exception as exc:
         code = exc.code if isinstance(exc, PostbridgeError) else "VIDEO_RENDER_FAILED"
         with SESSION_LOCAL() as session:
-            session.execute(update(VideoProductionJobOrm).where(
-                VideoProductionJobOrm.id == job_id, VideoProductionJobOrm.status == "running",
-                VideoProductionJobOrm.lease_token == token,
-            ).values(status="failed", stage="failed", error_code=code, completed_at=datetime.now(UTC)))
-            session.commit()
+            job = session.scalar(select(VideoProductionJobOrm).where(
+                VideoProductionJobOrm.id == job_id).with_for_update())
+            if job and job.status == "running" and job.lease_token == token:
+                now = datetime.now(UTC)
+                if not recover_assembly(job, code, now):
+                    job.status, job.stage, job.error_code, job.completed_at = "failed", "failed", code, now
+                session.commit()
         logger.warning("Video assembly failed: %s (%s)", job_id, code)
     finally:
         for cleanup_key in ([uploaded_key] if uploaded_key else []) + preview_uploads:

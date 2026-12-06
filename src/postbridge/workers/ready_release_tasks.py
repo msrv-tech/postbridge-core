@@ -10,9 +10,10 @@ from postbridge.config import get_settings
 from postbridge.db import SESSION_LOCAL
 from postbridge.domain.errors import PostbridgeError
 from postbridge.models.domain import AgentTaskOrm
-from postbridge.models.ready_release import ReadyReleaseBufferOrm, ReadyReleaseOrm
+from postbridge.models.ready_release import ReadyReleaseBufferOrm, ReadyReleaseOrm, ReadyReleaseOutcomeOrm
 from postbridge.services import ready_release_buffer as buffer
 from postbridge.services.ready_release_handoff import read_video_claim
+from postbridge.services.ready_release_outcomes import notice_payload, observe, record_admission_failure
 from postbridge.services.ready_release_refill import prepare_finished_drafts, run_cycle
 from postbridge.services.video_schedules import utc
 from postbridge.workers.celery_app import celery_app
@@ -90,6 +91,7 @@ def request_ready_admission(task_id, tenant_id, release_id):
             if claim["state"] == "pending":
                 buffer.record_shortage(db, tenant_id, task_id, code,
                                        stage="approval", now=datetime.now(UTC))
+                record_admission_failure(db, release_id, code)
                 db.commit()
 
 
@@ -110,8 +112,59 @@ def dispatch_ready_buffers():
                 .join(ReadyReleaseBufferOrm, ReadyReleaseBufferOrm.task_id == ReadyReleaseOrm.task_id)
                 .where(ReadyReleaseOrm.status == "claimed", ReadyReleaseOrm.next_admission_at <= now)
                 .order_by(ReadyReleaseOrm.next_admission_at, ReadyReleaseOrm.id).limit(25)).all()
+        outcomes = db.scalars(select(ReadyReleaseOutcomeOrm.id).where(ReadyReleaseOutcomeOrm.next_check_at <= now)
+            .order_by(ReadyReleaseOutcomeOrm.next_check_at, ReadyReleaseOutcomeOrm.id).limit(25)).all()
+    for outcome_id in outcomes:
+        process_ready_outcome.delay(outcome_id)
     for task_id, tenant_id, release_id in claims:
         request_ready_admission.delay(task_id, tenant_id, release_id)
     for task_id, tenant_id in schedules:
         refill_ready_buffer.delay(task_id, tenant_id)
-    return len(schedules) + len(claims)
+    return len(schedules) + len(claims) + len(outcomes)
+
+
+@celery_app.task(name="postbridge.ready_buffer.process_outcome", soft_time_limit=40, time_limit=50)
+def process_ready_outcome(outcome_id):
+    settings = get_settings()
+    hosted = settings.postbridge_app_mode == "saas"
+    now = datetime.now(UTC)
+    with SESSION_LOCAL() as db:
+        task_id = db.scalar(select(ReadyReleaseOutcomeOrm.task_id).where(
+            ReadyReleaseOutcomeOrm.id == outcome_id, ReadyReleaseOutcomeOrm.next_check_at <= now))
+        # Match the schedule/approval transaction's lock order before deciding the slot.
+        if not task_id or not db.scalar(select(AgentTaskOrm.id).where(AgentTaskOrm.id == task_id)
+                                       .with_for_update(skip_locked=True)):
+            return
+        row = db.scalar(select(ReadyReleaseOutcomeOrm).where(
+            ReadyReleaseOutcomeOrm.id == outcome_id, ReadyReleaseOutcomeOrm.next_check_at <= now
+        ).with_for_update(skip_locked=True))
+        if not row:
+            return
+        observe(db, row, now=now, hosted=hosted)
+        payload = None
+        if row.notice_state == "pending":
+            # Callback retries deduplicate in the durable SaaS outbox. They never resend SMTP.
+            row.next_check_at = now + timedelta(minutes=1)
+            if hosted and settings.saas_base_url and settings.status_event_webhook_token:
+                payload = notice_payload(row)
+        db.commit()
+    if payload is None:
+        return
+    try:
+        with httpx.Client(timeout=30) as client:
+            response = client.post(f"{settings.saas_base_url.rstrip('/')}/internal/agent/ready-buffer-outcomes/{outcome_id}",
+                headers={"X-Core-Event-Token": settings.status_event_webhook_token}, json=payload)
+        if response.status_code != 200:
+            return
+        receipt = response.json()
+    except (httpx.HTTPError, ValueError):
+        return
+    if (not isinstance(receipt, dict) or receipt.get("outcome_id") != outcome_id
+            or receipt.get("state") not in {"queued", "recipient_unavailable"}):
+        return
+    with SESSION_LOCAL() as db:
+        row = db.scalar(select(ReadyReleaseOutcomeOrm).where(ReadyReleaseOutcomeOrm.id == outcome_id
+            ).with_for_update())
+        if row and row.notice_state == "pending":
+            row.notice_state, row.next_check_at = receipt["state"], None
+            db.commit()

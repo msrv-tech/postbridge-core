@@ -30,6 +30,8 @@ from postbridge.models.domain import (
     PublicationTargetOrm,
 )
 
+HIGH_CONFIDENCE_DUPLICATE_SIMILARITY = 0.82
+
 
 def get_channel_context(session: Session, *, tenant_id: str, channel_id: str) -> dict[str, Any]:
     channel = session.get(ChannelOrm, channel_id)
@@ -200,7 +202,7 @@ def search_similar_publications(
             top_k=limit,
         ):
             score = float(item.get("score") or 0.0)
-            if score < 0.82:
+            if score < HIGH_CONFIDENCE_DUPLICATE_SIMILARITY:
                 continue
             _append_similarity_match(
                 matches,
@@ -216,7 +218,8 @@ def search_similar_publications(
 
     matches.sort(key=lambda item: float(item.get("score") or 0.0), reverse=True)
     matches = matches[:limit]
-    high_confidence = [item for item in matches if float(item.get("score") or 0.0) >= 0.82]
+    high_confidence = [item for item in matches
+                       if float(item.get("score") or 0.0) >= HIGH_CONFIDENCE_DUPLICATE_SIMILARITY]
     return {
         "matches": matches,
         "match_count": len(matches),

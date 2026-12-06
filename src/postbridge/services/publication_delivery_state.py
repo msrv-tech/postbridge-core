@@ -157,8 +157,32 @@ def prepare_manual_dispatch(session, target, *, correlation_id=None):
         raise ValidationError(code="VALIDATION_PUBLICATION_RECONCILIATION_REQUIRED", message=UNKNOWN_MESSAGE,
                               details={"target_id": target.id, "delivery_outcome": "unknown", "reconciliation_required": True})
     if target.status == "failed":
+        _assert_buffered_editorial_retry(session, target)
         target.status, target.error_code, target.error_message = "pending", None, None
         target.retry_count += 1
         target.updated_at = datetime.now(UTC)
         enqueue_publication_target_status_changed(session, target, correlation_id=correlation_id)
     session.commit()
+
+
+def _assert_buffered_editorial_retry(session, target):
+    from postbridge.models.domain import AgentTaskOrm, ContentItemOrm, PublicationPlanOrm
+    from postbridge.services.postbridge_workspace_content import _load_extra
+
+    plan = session.get(PublicationPlanOrm, target.publication_plan_id)
+    if not plan or plan.strategy != "editorial_media":
+        return
+    content = session.get(ContentItemOrm, plan.content_item_id)
+    snapshot = _load_extra(content.body_structured_json).get("editorial_media", {}) if content else {}
+    release_id = snapshot.get("ready_release_id")
+    if not release_id:
+        return
+    from postbridge.services.ready_release_buffer import permits_editorial_delivery
+    task = session.get(AgentTaskOrm, snapshot.get("task_id"))
+    if (target.retry_count or target.external_post_id or not task or task.tenant_id != target.tenant_id
+            or task.status != "active"
+            or not permits_editorial_delivery(session, task, release_id=release_id, content_id=content.id,
+                target_id=target.channel_id, slot=snapshot.get("scheduled_for"), now=datetime.now(UTC))):
+        raise ValidationError(code="VALIDATION_PUBLICATION_RECONCILIATION_REQUIRED",
+                              message="The assigned editorial target cannot be retried",
+                              details={"target_id": target.id})

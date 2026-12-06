@@ -2740,3 +2740,158 @@ test('video edit preview in the English assistant applies only by confirmation a
   await expect(card.getByRole('button', { name: 'Apply edits' })).toHaveCount(0)
   expect(applyCount).toBe(1)
 })
+
+async function mockReadyReleaseSchedule(page, { locale, kind, initial }) {
+  await mockSaasBff(page)
+  const taskId = '51000000-0000-4000-8000-000000000001'
+  const sourceId = '51000000-0000-4000-8000-000000000002'
+  const task = { id: taskId, channel_id: 'channel-postbridge', mode: kind === 'video' ? 'video_autopilot' : 'topic_scout',
+    status: 'active', goal_text: 'Harbor archive issues', schedule_cron: '0 9 * * *', timezone: 'UTC', created_by: saasUser.id,
+    task_config: kind === 'video' ? { material_source_task_id: sourceId, auto_publication: {}, production_lead_minutes: 30 }
+      : { editorial_media: {} } }
+  const source = { id: sourceId, channel_id: task.channel_id, mode: 'topic_scout', status: 'active',
+    goal_text: 'Archive materials', task_config: { materials: { source: {
+      providers: ['wikimedia_commons'], queries: ['harbor'], min_frames: 1,
+    } } } }
+  const base = '/workspaces/ws-1'
+  const writes = []
+  let state = initial
+  await page.route(`**${base}/videos/schedules`, route => route.fulfill({ json: { items: [task] } }))
+  await page.route(`**${base}/agent/tasks`, route => route.fulfill({ json: { items: [task, source] } }))
+  await page.route(`**${base}/agent/runs`, route => route.fulfill({ json: { items: [] } }))
+  await page.route(`**${base}/agent/review-queue`, route => route.fulfill({ json: { items: [] } }))
+  await page.route(`**${base}/agent/tasks/${taskId}/ready-buffer`, route => {
+    const request = route.request()
+    if (request.method() === 'GET') return route.fulfill({ json: state })
+    expect(request.method()).toBe('PUT')
+    const { enabled, ...settings } = request.postDataJSON()
+    writes.push({ enabled, ...settings })
+    state = enabled ? { enabled, settings, horizon: settings.horizon, materials_ready: 0, preparing: 0, issues_ready: 0 }
+      : { enabled }
+    return route.fulfill({ json: state })
+  })
+  await page.addInitScript(locale => {
+    localStorage.setItem('postbridge_token', 'synthetic-schedule-auth')
+    localStorage.setItem('postbridge.locale', locale)
+    localStorage.setItem('postbridge_support_assistant_hidden_ws-1', '1')
+  }, locale)
+  await page.goto(`${base}/agents/${kind === 'video' ? 'videos' : 'topic-scout'}?task=${taskId}`)
+  return { writes, sourceId, update: value => { state = value } }
+}
+
+const releaseBufferStatus = {
+  enabled: true, horizon: 2, materials_ready: 2, preparing: 1, issues_ready: 0,
+  settings: { horizon: 2, max_attempts: 2, sources: [{ source_id: 'wikimedia_commons', query: 'harbor' }] },
+}
+
+const releaseOutcome = {
+  outcome_id: '51000000-0000-4000-8000-000000000003',
+  slot_at: '2026-12-05T05:30:00Z', deadline_at: '2026-12-05T06:00:00Z',
+  channels: [
+    { id: '51000000-0000-4000-8000-000000000004', title: 'Harbor community', platform: 'telegram' },
+    { id: '51000000-0000-4000-8000-000000000005', title: 'Harbor news', platform: 'max' },
+  ],
+}
+
+test('ready buffer shows current recovery alongside the previous release without confusing delivery with email', async ({ page }, testInfo) => {
+  const recovery = { release_id: '51000000-0000-4000-8000-000000000006', state: 'recovering', stage: 'production',
+    reason: 'VIDEO_RENDER_FAILED', action: 'retry_saved_assembly' }
+  const outcome = { ...releaseOutcome, state: 'missed', stage: 'budget', reason: 'VIDEO_SCHEDULE_MONTHLY_BUDGET',
+    action: 'kept_draft', notice_state: 'queued' }
+  const { update, writes } = await mockReadyReleaseSchedule(page, { locale: 'en', kind: 'video',
+    initial: { ...releaseBufferStatus, current_recovery: recovery, last_outcome: outcome } })
+  const buffer = page.getByRole('region', { name: 'Ready release buffer' })
+  const current = buffer.getByRole('region', { name: 'Current recovery' })
+  const latest = buffer.getByRole('region', { name: 'Latest scheduled release' })
+  await expect(current).toContainText('Production')
+  await expect(current).toContainText('The previous assembly attempt did not finish.')
+  await expect(current).toContainText('Retrying assembly from saved materials.')
+  await expect(current).not.toContainText('Harbor community')
+  await expect(latest).toContainText('Scheduled release missed')
+  await expect(latest).toContainText('Budget check')
+  await expect(latest).toContainText('This schedule reached its monthly budget.')
+  await expect(latest).toContainText('The draft was kept.')
+  await expect(latest.getByRole('listitem')).toHaveText(['Harbor community · Telegram', 'Harbor news · MAX'])
+  await expect(latest.locator('time')).toHaveCount(2)
+  await expect(latest).toContainText('Email notification queued for sending.')
+  await expect(buffer.getByText('Delivery confirmed', { exact: true })).toHaveCount(0)
+  await buffer.screenshot({ path: testInfo.outputPath('recovery-and-previous-release.png') })
+
+  update({ ...releaseBufferStatus, last_outcome: { ...outcome, notice_state: null } })
+  await buffer.getByRole('button', { name: 'Refresh' }).click()
+  await expect(latest).toContainText('Scheduled release missed')
+  await expect(latest.getByText(/Email notification/)).toHaveCount(0)
+
+  update({ ...releaseBufferStatus, last_outcome: { ...outcome, state: 'verification_required', stage: 'delivery',
+    reason: 'READY_BUFFER_DELIVERY_UNCONFIRMED', action: 'verify_existing_delivery', notice_state: 'pending' } })
+  await buffer.getByRole('button', { name: 'Refresh' }).click()
+  await expect(latest).toContainText('Delivery needs verification')
+  await expect(latest).toContainText('Check the outcome of the existing delivery.')
+  await expect(latest).toContainText('Email notification is awaiting acceptance into the queue.')
+  await expect(latest).not.toContainText('Scheduled release missed')
+  await expect(latest).not.toContainText('Delivery confirmed')
+  await expect(current).toHaveCount(0)
+
+  update({ ...releaseBufferStatus, last_outcome: { ...outcome, state: 'recovering', stage: 'delivery',
+    reason: 'READY_BUFFER_DELIVERY_PENDING', action: 'retry_original_target', notice_state: null } })
+  await buffer.getByRole('button', { name: 'Refresh' }).click()
+  await expect(latest.getByText('Recovering', { exact: true })).toBeVisible()
+  await expect(latest).toContainText('Retrying delivery to the original channel.')
+  await expect(latest.getByText(/Email notification/)).toHaveCount(0)
+
+  update({ ...releaseBufferStatus, last_outcome: { ...outcome, state: 'waiting', stage: 'approval',
+    reason: 'READY_BUFFER_ADMISSION_PENDING', action: 'waiting_for_slot', notice_state: null } })
+  await buffer.getByRole('button', { name: 'Refresh' }).click()
+  await expect(latest.getByText('Waiting', { exact: true })).toBeVisible()
+
+  update({ ...releaseBufferStatus, last_outcome: { ...outcome, state: 'delivered', stage: 'delivery',
+    reason: 'READY_BUFFER_DELIVERED', action: 'published_in_slot', notice_state: null } })
+  await buffer.getByRole('button', { name: 'Refresh' }).click()
+  await expect(latest).toContainText('Delivery confirmed')
+  await expect(latest).toContainText('The release was published before the deadline.')
+  await expect(latest.getByText(/Email notification/)).toHaveCount(0)
+  expect(writes).toEqual([])
+})
+
+test('ready buffer renders Russian outcome details and keeps legacy editorial settings usable', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const { update, writes, sourceId } = await mockReadyReleaseSchedule(page, {
+    locale: 'ru', kind: 'editorial', initial: { enabled: false },
+  })
+  const buffer = page.getByRole('region', { name: 'Запас готовых выпусков' })
+  const current = buffer.getByRole('region', { name: 'Текущее восстановление' })
+  const latest = buffer.getByRole('region', { name: 'Последний выпуск' })
+  await expect(buffer).toContainText('Запас выключен.')
+  await expect(current).toHaveCount(0)
+  await expect(latest).toHaveCount(0)
+
+  await buffer.getByRole('button', { name: 'Настроить запас' }).click()
+  await expect(buffer.getByRole('combobox', { name: 'Расписание подбора материалов' })).toHaveValue(sourceId)
+  await buffer.getByRole('spinbutton', { name: 'Плановый запас (выпуски)' }).fill('3')
+  await buffer.getByRole('checkbox', { name: 'Генерировать изображение для выпуска' }).check()
+  await buffer.getByRole('button', { name: 'Включить запас' }).click()
+  await expect(buffer.getByRole('button', { name: 'Изменить настройки запаса' })).toBeVisible()
+  expect(writes[0]).toEqual({ enabled: true, horizon: 3, max_attempts: 2,
+    material_source_task_id: sourceId, generate_image: true, editorial_language: 'en',
+    sources: [{ source_id: 'wikimedia_commons', query: 'harbor' }] })
+  await expect(current).toHaveCount(0)
+  await expect(latest).toHaveCount(0)
+
+  update({ ...releaseBufferStatus, last_outcome: { ...releaseOutcome, state: 'missed', stage: 'format',
+    reason: 'READY_BUFFER_INPUT_FORMAT_UNSUPPORTED', action: 'stopped_for_slot', notice_state: 'recipient_unavailable' } })
+  await buffer.getByRole('button', { name: 'Обновить' }).click()
+  await expect(latest).toContainText('Выпуск пропущен')
+  await expect(latest).toContainText('Проверка формата')
+  await expect(latest).toContainText('Формат материалов или выпуска не поддерживается.')
+  await expect(latest).toContainText('Попытки для этого выпуска остановлены.')
+  await expect(latest).toContainText('Нет получателя для уведомления по почте.')
+  await expect(latest.getByRole('listitem').first()).toHaveText('Harbor community · Телеграм')
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+  await buffer.screenshot({ path: testInfo.outputPath('editorial-outcome-mobile.png') })
+
+  await buffer.getByRole('button', { name: 'Выключить запас' }).click()
+  await expect(buffer).toContainText('Запас выключен.')
+  await expect(latest).toHaveCount(0)
+  expect(writes[1]).toEqual({ enabled: false })
+  expect(writes).toHaveLength(2)
+})

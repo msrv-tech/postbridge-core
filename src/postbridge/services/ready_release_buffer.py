@@ -140,24 +140,32 @@ def _update_status(session, row, code, *, stage, attempts, slots_missing, now):
     session.flush()
 
 
-def status(session: Session, tenant_id: str, task_id: str) -> dict:
+def status(session: Session, tenant_id: str, task_id: str, *, include_outcome=True) -> dict:
     task = _task(session, tenant_id, task_id, lock=False)
     row = _buffer(session, task, refresh=False)
     if row is None:
         return {"enabled": False}
     policy = _policy(task, row)
     eligible = _eligible(session, row, policy) if task.status == "active" else []
-    return {"enabled": True, "horizon": row.settings["horizon"], "settings": row.settings, "materials_ready": len(eligible),
+    result = {"enabled": True, "horizon": row.settings["horizon"], "settings": row.settings, "materials_ready": len(eligible),
         "preparing": sum(item.status == "preparing" for item in eligible),
         "issues_ready": sum(item.status == "ready" for item in eligible),
         "last_shortage": row.last_shortage if task.status == "active" else None, "updated_at": row.updated_at}
+    if include_outcome:
+        from postbridge.services.ready_release_outcomes import latest_outcome, preparation_recovery
+
+        if outcome := latest_outcome(session, task):
+            result["last_outcome"] = outcome
+        if recovery := preparation_recovery(session, task, eligible):
+            result["current_recovery"] = recovery
+    return result
 
 
 def record_shortage(session, tenant_id, task_id, code, *, stage, now):
     task = _task(session, tenant_id, task_id, lock=True)
     row = _buffer(session, task)
     if row:
-        missing = max(1, row.settings["horizon"] - status(session, tenant_id, task_id)["issues_ready"])
+        missing = max(1, row.settings["horizon"] - status(session, tenant_id, task_id, include_outcome=False)["issues_ready"])
         _update_status(session, row, code, stage=stage, attempts=0, slots_missing=missing, now=now)
 
 
@@ -230,7 +238,7 @@ def stage_production(session: Session, tenant_id: str, task_id: str, release_id:
     if not _media_available(session, task, item.material["asset_ids"]):
         item.status = "invalidated"
         _update_status(session, row, "READY_BUFFER_MATERIALS_UNAVAILABLE", stage="materials", attempts=0,
-                       slots_missing=max(1, row.settings["horizon"] - status(session, tenant_id, task_id)["issues_ready"]),
+                       slots_missing=max(1, row.settings["horizon"] - status(session, tenant_id, task_id, include_outcome=False)["issues_ready"]),
                        now=datetime.now(UTC))
         return False
     try:
@@ -238,7 +246,7 @@ def stage_production(session: Session, tenant_id: str, task_id: str, release_id:
         receipt = preflight(task, item.material)
     except PostbridgeError as exc:
         _update_status(session, row, exc.code, stage="budget" if "BUDGET" in exc.code else "approval", attempts=0,
-                       slots_missing=max(1, row.settings["horizon"] - status(session, tenant_id, task_id)["issues_ready"]),
+                       slots_missing=max(1, row.settings["horizon"] - status(session, tenant_id, task_id, include_outcome=False)["issues_ready"]),
                        now=datetime.now(UTC))
         return False
     if receipt.get("kind") == "video":
@@ -269,7 +277,7 @@ def register_ready(session: Session, tenant_id: str, task_id: str, release_id: s
         snapshot = inspect_existing_issue(session, task, item.issue["production_receipt"], item.material)
     except PostbridgeError as exc:
         _update_status(session, row, exc.code, stage="production", attempts=0,
-                       slots_missing=max(1, row.settings["horizon"] - status(session, tenant_id, task_id)["issues_ready"]),
+                       slots_missing=max(1, row.settings["horizon"] - status(session, tenant_id, task_id, include_outcome=False)["issues_ready"]),
                        now=datetime.now(UTC))
         return False
     issue_hash = fingerprint(snapshot)
@@ -280,14 +288,14 @@ def register_ready(session: Session, tenant_id: str, task_id: str, release_id: s
     if any((other.issue or {}).get("hash") == issue_hash for other in prior_issues):
         item.status = "invalidated"
         _update_status(session, row, "READY_BUFFER_DUPLICATE_ISSUE", stage="production", attempts=0,
-                       slots_missing=max(1, row.settings["horizon"] - status(session, tenant_id, task_id)["issues_ready"]),
+                       slots_missing=max(1, row.settings["horizon"] - status(session, tenant_id, task_id, include_outcome=False)["issues_ready"]),
                        now=datetime.now(UTC))
         session.flush()
         return False
     item.issue = {**item.issue, "snapshot": snapshot, "hash": issue_hash}
     item.status = "ready"
     session.flush()
-    shortage = max(0, row.settings["horizon"] - status(session, tenant_id, task_id)["issues_ready"])
+    shortage = max(0, row.settings["horizon"] - status(session, tenant_id, task_id, include_outcome=False)["issues_ready"])
     _update_status(session, row, "READY_BUFFER_PRODUCTION_PENDING" if shortage else None, stage="production",
                    attempts=0, slots_missing=shortage, now=datetime.now(UTC))
     return True
@@ -302,6 +310,7 @@ def claim(session: Session, tenant_id: str, task_id: str, slot: ReleaseSlot, *, 
     row = _buffer(session, task)
     if row is None:
         return {"state": "disabled"}
+
     existing = session.scalar(select(ReadyReleaseOrm).where(
         ReadyReleaseOrm.task_id == task.id, ReadyReleaseOrm.slot_at == slot.slot_at))
     if existing is not None:
@@ -311,7 +320,7 @@ def claim(session: Session, tenant_id: str, task_id: str, slot: ReleaseSlot, *, 
     if task.status != "active":
         return {"state": "paused"}
     if not slot.opens_at <= slot.slot_at <= slot.deadline_at or now >= slot.deadline_at:
-        return {"state": "missed", "code": "READY_BUFFER_DEADLINE_MISSED"}
+        return {"state": "missed", "code": "READY_BUFFER_DEADLINE_MISSED", "last_shortage": row.last_shortage}
     if now < slot.opens_at:
         return {"state": "not_due"}
     for item in _eligible(session, row, _policy(task, row)):
@@ -326,7 +335,7 @@ def claim(session: Session, tenant_id: str, task_id: str, slot: ReleaseSlot, *, 
         except PostbridgeError as exc:
             item.status = "invalidated"
             _update_status(session, row, exc.code, stage="approval", attempts=0,
-                           slots_missing=max(1, row.settings["horizon"] - status(session, tenant_id, task_id)["issues_ready"]),
+                           slots_missing=max(1, row.settings["horizon"] - status(session, tenant_id, task_id, include_outcome=False)["issues_ready"]),
                            now=now)
             continue
         item.status = "claimed"
@@ -344,11 +353,10 @@ def claim(session: Session, tenant_id: str, task_id: str, slot: ReleaseSlot, *, 
             if get_settings().postbridge_app_mode == "saas":
                 item.next_admission_at = now
         session.flush()
-        missing = max(0, row.settings["horizon"] - status(session, tenant_id, task_id)["issues_ready"])
+        missing = max(0, row.settings["horizon"] - status(session, tenant_id, task_id, include_outcome=False)["issues_ready"])
         _update_status(session, row, "READY_BUFFER_REFILL_REQUIRED" if missing else None, stage="materials",
                        attempts=0, slots_missing=missing, now=now)
         return {"state": "claimed", "release_id": item.id, "issue": item.issue["snapshot"], "replay": False}
-    session.flush()
     return {"state": "empty", "last_shortage": row.last_shortage}
 
 

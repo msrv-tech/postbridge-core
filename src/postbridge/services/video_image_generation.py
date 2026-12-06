@@ -32,11 +32,13 @@ def use_keyed_image(step: dict, base_url: str | None) -> bool:
 
 def operation_payloads(progress: dict) -> list[dict]:
     return [
-        {"step": name, "request_key": step["correlation_id"], "state": step["state"], "status": step["gateway_status"],
-         "billed_gt": step.get("units"), "provider_request_id": step.get("external_request_id"),
-         "provider_code": step.get("provider_code"), "artifact": step.get("artifact"),
-         "asset_id": step.get("result", {}).get("asset_id")}
+        {"step": name, "request_key": attempt["correlation_id"], "state": attempt["state"], "status": attempt["gateway_status"],
+         "billed_gt": attempt.get("units"), "provider_request_id": attempt.get("external_request_id"),
+         "provider_code": attempt.get("provider_code"), "artifact": attempt.get("artifact"),
+         **({"retry_readback_status": attempt["retry_readback_status"]} if attempt.get("retry_readback_status") else {}),
+         "asset_id": attempt.get("result", {}).get("asset_id")}
         for name, step in progress.get("steps", {}).items() if step.get("kind") == KIND
+        for attempt in ([step["first_attempt"], step] if "first_attempt" in step else [step])
     ]
 
 
@@ -73,7 +75,7 @@ def _identity_matches(step, units, provider_id) -> bool:
     )
 
 
-def _record_error(engine, step, error):
+def _record_error(engine, step, error, *, from_readback=False):
     units = error.details.get("billed_gt")
     provider_id = error.details.get("external_request_id")
     if not _identity_matches(step, units, provider_id):
@@ -84,7 +86,8 @@ def _record_error(engine, step, error):
         if provider_id:
             step["external_request_id"] = provider_id
         if error.code == gateway.REJECTED:
-            step.update(state="rejected", gateway_status="terminal_rejected", provider_code=error.details["provider_code"])
+            step.update(state="rejected", gateway_status="terminal_rejected", provider_code=error.details["provider_code"],
+                        upstream_called=error.details.get("upstream_called"), rejection_readback=from_readback)
         elif error.code == gateway.EXPIRED:
             step.update(state="expired", gateway_status="artifact_expired")
         else:
@@ -117,8 +120,8 @@ def _checkpoint(engine, step, receipt):
     _save(engine)
 
 
-def _lookup(engine, step):
-    settings = get_settings()
+def _lookup(engine, step, settings=None):
+    settings = settings or get_settings()
     base = _base_url(settings)
     if sha256(base.encode()).hexdigest() != step["gateway_binding"]:
         step.update(state="unknown", gateway_status="instance_changed")
@@ -131,7 +134,7 @@ def _lookup(engine, step):
     try:
         receipt = gateway.read_image(base_url=base, api_key=settings.ai_gateway_api_key, request_key=step["correlation_id"])
     except ExternalApiError as error:
-        _record_error(engine, step, error)
+        _record_error(engine, step, error, from_readback=True)
     else:
         _checkpoint(engine, step, receipt)
 
@@ -157,37 +160,89 @@ def _store(engine, step, directory):
     return restored
 
 
+def _submit(engine, name, payload, artifact_id, settings, *, previous=None):
+    base = _base_url(settings)
+    if not settings.ai_gateway_api_key:
+        raise video_error("VIDEO_IMAGE_GATEWAY_NOT_AUTHORIZED", "The image gateway token is unavailable")
+    binding = sha256(base.encode()).hexdigest()
+    if previous and previous["gateway_binding"] != binding:
+        raise video_error("VIDEO_AI_RECONCILIATION_REQUIRED", "The original image gateway changed")
+    engine.authorize()
+    key = f"video:{engine.job_id}:{name}"
+    step = {
+        "kind": KIND, "state": "started", "gateway_status": "unconfirmed", "model": payload["model"],
+        "correlation_id": f"{key}:retry-1" if previous else key, "artifact_id": artifact_id,
+        "gateway_binding": binding, "submitted_at": datetime.now(UTC).isoformat(),
+    }
+    if previous:
+        step["first_attempt"] = previous.copy()
+    engine.progress["steps"][name] = step
+    # Persist the new attempt identity and prior receipt before the one paid call.
+    _save(engine, financial=False)
+    try:
+        receipt = gateway.generate_image(
+            base_url=base, api_key=settings.ai_gateway_api_key, request_key=step["correlation_id"],
+            timeout=min(180, settings.ai_image_generation_timeout_seconds), bounded=True,
+            payload={**payload, "max_units": engine.progress["billing"]["limit_units"] - engine.spent()},
+        )
+    except ExternalApiError as error:
+        _record_error(engine, step, error)
+    else:
+        _checkpoint(engine, step, receipt)
+    return step
+
+
+def _retry_is_confirmed(engine, step, settings, *, just_read):
+    if (not engine.progress.get("stage_recovery") or step["state"] != "rejected" or "first_attempt" in step
+            or type(step.get("units")) is not int or step["units"] != 0 or not step.get("external_request_id")
+            or step.get("retry_readback_status") == "receipt_mismatch"):
+        return False
+    code = step.get("provider_code")
+    if code != "IMAGE_UPSTREAM_ERROR" and not (
+        code == "IMAGE_OPERATION_INTERRUPTED" and step.get("upstream_called") is False
+    ):
+        return False
+    if just_read and step.get("rejection_readback"):
+        return True
+    base = _base_url(settings)
+    if sha256(base.encode()).hexdigest() != step["gateway_binding"] or not settings.ai_gateway_api_key:
+        return False
+    try:
+        gateway.read_image(base_url=base, api_key=settings.ai_gateway_api_key, request_key=step["correlation_id"])
+    except ExternalApiError as error:
+        details = error.details
+        confirmed = (error.code == gateway.REJECTED and type(details.get("billed_gt")) is int
+                     and details["billed_gt"] == 0 and details.get("external_request_id") == step["external_request_id"]
+                     and details.get("provider_code") == code and details.get("upstream_called") == step.get("upstream_called"))
+        if confirmed:
+            step["rejection_readback"] = True
+            return True
+        if error.code not in {gateway.REJECTED, gateway.EXPIRED} and details.get("billed_gt") is None:
+            step["retry_readback_status"] = "unconfirmed"
+            _save(engine)
+            return False
+    step.update(state="unknown", gateway_status="receipt_mismatch", retry_readback_status="receipt_mismatch")
+    _save(engine)
+    return False
+
+
 def generate_scene(engine, *, name, payload, artifact_id, directory):
+    settings = get_settings()
     steps = engine.progress.setdefault("steps", {})
     step = steps.get(name)
+    just_read = False
     if step and step.get("kind") == KIND:
         if step["state"] == "done":
             return step["result"]
         if step["state"] in {"started", "unknown"}:
-            _lookup(engine, step)
+            _lookup(engine, step, settings)
+            just_read = True
     else:
-        settings = get_settings()
-        base = _base_url(settings)
-        if not settings.ai_gateway_api_key:
-            raise video_error("VIDEO_IMAGE_GATEWAY_NOT_AUTHORIZED", "The image gateway token is unavailable")
-        engine.authorize()
-        step = steps[name] = {
-            "kind": KIND, "state": "started", "gateway_status": "unconfirmed", "model": payload["model"],
-            "correlation_id": f"video:{engine.job_id}:{name}", "artifact_id": artifact_id,
-            "gateway_binding": sha256(base.encode()).hexdigest(), "submitted_at": datetime.now(UTC).isoformat(),
-        }
-        # A fresh worker must see the exact key and instance before any paid request.
-        _save(engine, financial=False)
-        try:
-            receipt = gateway.generate_image(
-                base_url=base, api_key=settings.ai_gateway_api_key, request_key=step["correlation_id"],
-                timeout=min(180, settings.ai_image_generation_timeout_seconds), bounded=True,
-                payload={**payload, "max_units": engine.progress["billing"]["limit_units"] - engine.spent()},
-            )
-        except ExternalApiError as error:
-            _record_error(engine, step, error)
-        else:
-            _checkpoint(engine, step, receipt)
+        step = _submit(engine, name, payload, artifact_id, settings)
+    if _retry_is_confirmed(engine, step, settings, just_read=just_read):
+        from postbridge.services.video_stage_recovery import current_paid_recovery
+        if current_paid_recovery(engine):
+            step = _submit(engine, name, payload, artifact_id, settings, previous=step)
     if step["state"] == "received":
         return _store(engine, step, directory)
     if (step["state"] == "unknown" and step["gateway_status"] not in {"instance_changed", "unauthorized", "not_found"}

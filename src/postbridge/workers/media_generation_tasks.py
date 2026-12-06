@@ -195,9 +195,8 @@ def process_media_generation_job_task(job_id: str, correlation_id: str | None = 
         try:
             payload = job.request_payload or {}
             if release_id := payload.get("ready_buffer_release_id"):
-                from postbridge.services.ready_release_refill import preparation_is_current
-                if not preparation_is_current(session, release_id, job.tenant_id):
-                    raise ValidationError(code="READY_BUFFER_POLICY_CHANGED", message="The editorial preparation was revoked")
+                from postbridge.services.ready_release_refill import require_current_preparation
+                require_current_preparation(session, release_id, job.tenant_id)
             tenant = session.get(TenantOrm, job.tenant_id)
             if tenant is None:
                 raise RuntimeError("The generation workspace no longer exists")

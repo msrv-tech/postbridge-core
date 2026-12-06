@@ -124,8 +124,11 @@ def schedule_ready_draft(session, *, tenant_id: str, task_id: str, scheduled_for
             task.next_run_at = None
             session.commit()
             return {"diagnostic": "READY_BUFFER_SCHEDULE_REQUIRED"}
-        buffered = ready_release_buffer.claim(session, tenant_id, task_id,
-            ready_release_buffer.ReleaseSlot(opens_at=due, slot_at=due, deadline_at=deadline), now=now)
+        from postbridge.services.ready_release_outcomes import bind_editorial_plan, record_slot
+
+        slot = ready_release_buffer.ReleaseSlot(opens_at=due, slot_at=due, deadline_at=deadline)
+        buffered = ready_release_buffer.claim(session, tenant_id, task_id, slot, now=now)
+        record_slot(session, task, slot, buffered, now=now)
         if buffered["state"] == "claimed" and now < deadline:
             content_id = buffered["issue"]["content_item_id"]
         else:
@@ -150,9 +153,13 @@ def schedule_ready_draft(session, *, tenant_id: str, task_id: str, scheduled_for
     ).where(PublicationPlanOrm.tenant_id == tenant_id, PublicationPlanOrm.content_item_id == content.id,
             PublicationPlanOrm.strategy == STRATEGY).limit(1)).first()
     if existing is not None:
+        if buffered:
+            reference = _load_extra(content.body_structured_json).get(STRATEGY, {})
+            if reference.get("ready_release_id") != buffered["release_id"]:
+                session.commit()
+                return {"diagnostic": "EDITORIAL_MEDIA_REVIEW_REQUIRED"}
+            bind_editorial_plan(session, task, due, buffered["release_id"], existing[0])
         session.commit()
-        if buffered and _load_extra(content.body_structured_json).get(STRATEGY, {}).get("ready_release_id") != buffered["release_id"]:
-            return {"diagnostic": "EDITORIAL_MEDIA_REVIEW_REQUIRED"}
         return {"content_item_id": content.id, "publication_target_id": existing[1], "status": existing[2]}
     if content.status != "draft":
         session.commit()
@@ -188,6 +195,8 @@ def schedule_ready_draft(session, *, tenant_id: str, task_id: str, scheduled_for
             from postbridge.services.postbridge_scheduled_publish import _preserve_link_url
             render = session.get(RenderVariantOrm, chain.render_variant_ids[0])
             render.body_text = _preserve_link_url(adaptation.text, post.link_url)
+            if buffered:
+                bind_editorial_plan(session, task, due, buffered["release_id"], chain.publication_plan_id)
             extra[STRATEGY] = {
                 "task_id": task.id, "target_id": target.id, "external_id": target.external_id,
                 "consent": consent.model_dump(mode="json"), "plan_id": chain.publication_plan_id,

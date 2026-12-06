@@ -268,7 +268,7 @@ def _verified_image(data, mime):
             return False
 
 
-def _choose(catalog, policy, ready, *, first, deadline):
+def _choose(catalog, policy, ready, *, first, deadline, check_topic=None):
     used_references = {frame["reference"] for row in ready for frame in row.snapshot["frames"]}
     used_digests = {frame["sha256"] for row in ready for frame in row.snapshot["frames"]}
     used_topics = {row.snapshot["edition_key"] for row in ready}
@@ -287,8 +287,12 @@ def _choose(catalog, policy, ready, *, first, deadline):
             if item not in lookup_cache:
                 lookup_cache[item] = catalog.photo(item)
             record = lookup_cache[item]
-            if (record and _eligible(record, policy, used_references, first=first)
+            if (record and _eligible(record, policy, frozenset(), first=first)
                     and (not first_year or record.year == first_year)):
+                if record.reference in used_references:
+                    if check_topic:
+                        check_topic(record.title, [record], match_sources=True)
+                    continue
                 groups[normalize_text(record.place), record.year][record.reference] = record
         for (place, year), records in sorted(groups.items(), key=lambda pair: (-len(pair[1]), pair[0])):
             if len(records) < policy.min_frames or monotonic() >= deadline:
@@ -296,9 +300,12 @@ def _choose(catalog, policy, ready, *, first, deadline):
             topic_key = sha256(f"{normalize_text(policy.first_topic if first else phrases[0])}:{place}:{year}".encode()).hexdigest()
             if topic_key in used_topics:
                 continue
+            ordered = sorted(records.values(), key=lambda item: item.reference)
+            if check_topic and not check_topic(policy.first_topic if first else ordered[0].title, ordered):
+                continue
             photos = []
             digests = used_digests.copy()
-            for record in sorted(records.values(), key=lambda item: item.reference):
+            for record in ordered:
                 if monotonic() >= deadline or len(photos) == policy.max_frames:
                     break
                 data, mime = catalog.download(record)
@@ -384,14 +391,39 @@ def validate_buffer_probes(config, probes):
     return policy
 
 
-def verify_for_buffer(db, tenant_id, source_task_id, probes, *, consumer_id, used_selection_ids, image_only):
+class _TopicBlocked(Exception):
+    def __init__(self, decision):
+        self.decision = decision
+
+
+def _record_buffer_search(db, source, consumer_id, attempts, *, code=None):
+    run = AgentRunOrm(id=str(uuid4()), tenant_id=source.tenant_id, channel_id=source.channel_id,
+        agent_task_id=source.id, graph_name=SOURCE_GRAPH, trigger_type="scheduled",
+        status="failed" if code else "running", error_code=code, user_request=source.goal_text,
+        trace_json=json.dumps({"result": {"catalogue_attempts": attempts, "consumer_task_id": consumer_id}}))
+    db.add(run)
+    db.flush()
+    return run
+
+
+def verify_for_buffer(db, tenant_id, source_task_id, probes, *, consumer_id, used_selection_ids, image_only,
+                      search_audit=None):
     """Run the ordinary catalogue verification within the configured probe budget."""
+    from postbridge.models.ready_release import ReadyReleaseBufferOrm
+    from postbridge.services.topic_novelty import INDEX_PENDING, Topic, TopicHistory, lock_channel, selection_topic
+
     task = db.scalar(select(AgentTaskOrm).where(AgentTaskOrm.id == source_task_id,
         AgentTaskOrm.tenant_id == tenant_id).with_for_update(skip_locked=True).execution_options(populate_existing=True))
     if task is None:
         return None, 0
     source_task(db, tenant_id, task.id)
     _assert_actor(task)
+    consumer = db.get(AgentTaskOrm, consumer_id)
+    ready_buffer = db.get(ReadyReleaseBufferOrm, consumer_id)
+    if (not consumer or consumer.tenant_id != tenant_id or consumer.channel_id != task.channel_id
+            or not ready_buffer or not ready_buffer.active or ready_buffer.channel_id != task.channel_id
+            or ready_buffer.tenant_id != tenant_id or consumer.status != "active"):
+        raise material_error("MATERIAL_SOURCE_INVALID", "The ready buffer is outside the material source channel")
     config = json.loads(task.task_config_json)["materials"]["source"]
     policy = validate_buffer_probes(config, probes)
     if image_only and policy.min_frames != 1:
@@ -401,38 +433,96 @@ def verify_for_buffer(db, tenant_id, source_task_id, probes, *, consumer_id, use
     reusable = {(row.snapshot["provider"], row.snapshot["buffer_search"]["query"]): row.snapshot
                 for row in history if row.id not in used_selection_ids and row.snapshot["source_revision"] == revision
                 and row.snapshot.get("buffer_search", {}).get("task_id") == consumer_id}
+    attempts = []
+    blocked = []
     if reusable:
         from postbridge.services.ready_release_buffer import _media_available
         for probe in probes:
             snapshot = reusable.get((probe.source_id, probe.query))
             if snapshot and _media_available(db, task, [frame["asset_id"] for frame in snapshot["frames"]]):
-                return (probe, snapshot), 0
+                try:
+                    with db.begin_nested():
+                        lock_channel(db, tenant_id, task.channel_id)
+                        decision = TopicHistory(db, tenant_id, task.channel_id, exclude_selection=snapshot["version"]).compare(
+                            selection_topic(snapshot))
+                        if decision["decision"] != "fresh":
+                            raise _TopicBlocked(decision)
+                        row = db.get(MaterialSelectionOrm, snapshot["version"])
+                        row.snapshot = {**snapshot, "topic_novelty": {**decision, "channel_id": task.channel_id,
+                                        "policy_epoch": ready_buffer.policy_epoch}}
+                        return (probe, row.snapshot), 0
+                except _TopicBlocked as exc:
+                    blocked.append(exc.decision)
     deadline = monotonic() + 76
-    attempts = []
+    comparison = TopicHistory(db, tenant_id, task.channel_id)
     for probe in probes:
         if monotonic() >= deadline:
             break
         scope = CatalogueScope(tuple(policy.places), policy.year_from, policy.year_to)
         candidate = policy.model_copy(update={"queries": [probe.query], **({"max_frames": 1} if image_only else {})})
         local_deadline = min(deadline, monotonic() + 30)
+        rejections = []
+
+        def check_topic(headline, records, *, match_sources=False):
+            decision = comparison.compare(Topic(headline, place=records[0].place, year=records[0].year,
+                urls=tuple(record.record_url for record in records) if match_sources else ()))
+            if decision["decision"] == "repeat" or (decision["decision"] == "pending" and not match_sources):
+                rejections.append(decision)
+            return decision["decision"] == "fresh"
+
         try:
             with open_catalogue(probe.source_id, scope, local_deadline) as catalogue:
-                result = _choose(catalogue, candidate, history, first=False, deadline=local_deadline)
+                result = _choose(catalogue, candidate, history, first=False, deadline=local_deadline, check_topic=check_topic)
             code = "ready" if result else "insufficient"
         except CatalogError as exc:
             result, code = None, exc.code
-        attempts.append({"provider": probe.source_id, "status": code})
+        attempt = {"provider": probe.source_id, "query": probe.query, "status": code}
+        attempts.append(attempt)
+        if rejections:
+            blocked.extend(rejections)
+            rejection = next((item for item in rejections if item["decision"] == "pending"), rejections[0])
+            if not result and code == "insufficient":
+                attempt["status"] = "topic_index_pending" if rejection["decision"] == "pending" else "topic_repeat"
+            attempt["topic_novelty"] = rejection
         if result:
-            run = AgentRunOrm(id=str(uuid4()), tenant_id=tenant_id, channel_id=task.channel_id, agent_task_id=task.id,
-                graph_name=SOURCE_GRAPH, trigger_type="scheduled", status="running", user_request=task.goal_text)
-            db.add(run)
-            db.flush()
-            snapshot = _save_selection(db, task, run, config, probe.source_id, *result)
-            snapshot["buffer_search"] = {"task_id": consumer_id, "query": probe.query}
-            _finish(run)
-            run.trace_json = json.dumps({"result": {"catalogue_attempts": attempts, "material_selection": snapshot}})
-            db.flush()
-            return (probe, snapshot), len(attempts)
+            _, headline, photos = result
+            record = photos[0][0]
+            topic = Topic(headline, place=record.place, year=record.year, urls=tuple(photo[0].record_url for photo in photos))
+            try:
+                # The last comparison and durable reservation share a channel lock, but
+                # search and image downloads run outside that lock.
+                with db.begin_nested():
+                    lock_channel(db, tenant_id, task.channel_id)
+                    decision = TopicHistory(db, tenant_id, task.channel_id).compare(topic)
+                    if decision["decision"] != "fresh":
+                        raise _TopicBlocked(decision)
+                    run = _record_buffer_search(db, task, consumer_id, attempts)
+                    snapshot = _save_selection(db, task, run, config, probe.source_id, *result)
+                    snapshot["buffer_search"] = {"task_id": consumer_id, "query": probe.query}
+                    snapshot["topic_novelty"] = {**decision, "channel_id": task.channel_id, "policy_epoch": ready_buffer.policy_epoch}
+                    _finish(run)
+                    run.trace_json = json.dumps({"result": {"catalogue_attempts": attempts,
+                        "material_selection": snapshot, "topic_novelty": decision}})
+                    db.flush()
+                    return (probe, snapshot), len(attempts)
+            except _TopicBlocked as exc:
+                blocked.append(exc.decision)
+                status = "topic_index_pending" if exc.decision["decision"] == "pending" else "topic_repeat"
+                attempt.update(status=status, topic_novelty=exc.decision)
+    if blocked:
+        pending = [item for item in blocked if item["decision"] == "pending"]
+        code = INDEX_PENDING if pending else "READY_BUFFER_TOPIC_EXHAUSTED"
+        run = _record_buffer_search(db, task, consumer_id, attempts, code=code)
+        run.completed_at = datetime.now(UTC)
+        decision = {
+            "decision": "pending" if pending else "exhausted", "reason": code,
+            "repeated_candidates": len(blocked) - len(pending), "pending_candidates": len(pending),
+            "last_rejection": (pending or blocked)[-1],
+        }
+        run.trace_json = json.dumps({"result": {"consumer_task_id": consumer_id, "catalogue_attempts": attempts,
+                                               "topic_novelty": decision}})
+        if search_audit is not None:
+            search_audit["reason"] = code
     return None, len(attempts)
 
 

@@ -83,9 +83,8 @@ def _grant(db, row, item):
     run_id = row.policy_json.get("agent_run_id")
     execution = db.get(VideoAgentExecutionOrm, run_id) if run_id else None
     if execution and (release_id := execution.input_snapshot.get("ready_buffer_release_id")):
-        from postbridge.services.ready_release_refill import preparation_is_current
-        if not preparation_is_current(db, release_id, row.tenant_id):
-            raise video_error("READY_BUFFER_POLICY_CHANGED", "The video preparation was revoked")
+        from postbridge.services.ready_release_refill import require_current_preparation
+        require_current_preparation(db, release_id, row.tenant_id)
     settings = get_settings()
     if settings.postbridge_app_mode == "saas":
         with httpx.Client(timeout=30) as client:
