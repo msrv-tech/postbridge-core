@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
 import AppShell from '../components/AppShell'
+import CustomMcpSettings from '../components/CustomMcpSettings'
 import CommercePilot from '../components/CommercePilot'
 import CommerceMarketer from '../components/CommerceMarketer'
 import WooCommercePilot from '../components/WooCommercePilot'
@@ -10,6 +11,7 @@ import { getPublicExternalAppManifest } from '../adapters/externalApps'
 import { pilotNames } from '../adapters/commercePilots'
 import { commerceMarketerApi, commerceMarketerHref, discoverMarketers, marketerConnectors } from '../adapters/commerceMarketer'
 import { connectorAllowsSetup, safeConnectorHref } from '../adapters/connectorPolicy'
+import { isSelfhostMode } from '../adapters/runtime'
 import { preferredWorkspaceId } from '../adapters/workspace'
 import { BILLING_SUPPORT_EMAIL } from '../billingSupport'
 import { connectorCopy } from '../connectorPresentation'
@@ -139,6 +141,8 @@ export default function Connectors() {
   }, [loading])
   const content = <Content className="connector-catalog" ref={roadmapRef}>
     {!workspaceId && (!connectorId || !item) && <header className="connector-page-heading"><h1>{t('connectors.title')}</h1><p>{t('connectors.catalog.text')}</p></header>}
+    {workspaceId && actorId && !connectorId && !isSelfhostMode() &&
+      <CustomMcpSettings key={JSON.stringify([workspaceId, actorId])} workspaceId={workspaceId} />}
     {loading ? <p role="status" className="muted">{t('common.loading')}</p>
       : disabled ? <p className="muted">{t('connectors.selfhost')}</p>
         : error ? <p role="alert">{t('connectors.unavailable')}</p>

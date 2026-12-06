@@ -1,0 +1,81 @@
+.custom-mcp-settings {
+  overflow-wrap: anywhere;
+}
+
+.custom-mcp-connection {
+  margin-top: .9rem;
+}
+
+.custom-mcp-connection h3 {
+  margin: 0;
+}
+
+.custom-mcp-form fieldset {
+  border: 0;
+  display: grid;
+  gap: .75rem;
+  margin: 1rem 0 0;
+  min-inline-size: 0;
+  padding: 0;
+}
+
+.custom-mcp-form label {
+  display: grid;
+  gap: .3rem;
+}
+
+.custom-mcp-form input:not([type="checkbox"]),
+.custom-mcp-form select {
+  max-width: 100%;
+  width: 100%;
+}
+
+.custom-mcp-form .custom-mcp-confirm,
+.custom-mcp-tools label {
+  align-items: start;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: .55rem;
+}
+
+.custom-mcp-tools {
+  display: grid;
+  gap: .65rem;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.custom-mcp-tools li {
+  border: 1px solid var(--border);
+  border-radius: .6rem;
+  padding: .65rem;
+}
+
+.custom-mcp-tools p {
+  margin: .45rem 0;
+  white-space: pre-wrap;
+}
+
+.custom-mcp-tools pre {
+  max-height: 14rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.custom-mcp-remove {
+  border-top: 1px solid var(--border);
+  margin-top: .85rem;
+}
+
+.assistant-custom-mcp-source {
+  display: grid;
+  gap: .25rem;
+  overflow-wrap: anywhere;
+}
+
+.assistant-custom-mcp-source select {
+  max-width: 100%;
+  width: 100%;
+}

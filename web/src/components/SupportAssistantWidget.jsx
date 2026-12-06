@@ -1,5 +1,5 @@
 import PlatformLogo from './PlatformLogo'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { askSupportAssistant, askGeneralSupport, applyAssistantVideoAction, readAssistantAction } from '../adapters/supportAssistant'
 import {
@@ -7,11 +7,13 @@ import {
   setSupportAssistantHidden,
   supportAssistantVisibilityEvent,
 } from '../adapters/supportAssistantVisibility'
+import { customMcpError, customMcpSourcesUpdatedEvent, listCustomMcpSources } from '../adapters/customMcp'
 import { isSelfhostMode } from '../adapters/runtime'
 import { useI18n } from '../i18n'
 import { useAuth } from '../useAuth'
 import VideoEditPreviewCard, { isVideoEditPreviewCard } from './VideoEditPreviewCard'
 import { reachMetrikaGoal } from '../metrika'
+import './CustomMcpSettings.css'
 
 function assistantActionRoute(workspaceId, response) {
   if (isSafeWorkspaceRoute(workspaceId, response?.route)) return response.route
@@ -116,6 +118,13 @@ export default function SupportAssistantWidget({ workspaceId }) {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [conversationId, setConversationId] = useState('')
+  const mcpSourceLabel = useId()
+  const [mcpSelection, setMcpSelection] = useState(null)
+  const [mcpSources, setMcpSources] = useState(null)
+  const mayChooseMcp = Boolean(actorId && workspaceId && !isSelfhostMode() && !hidden && !collapsed && mode === 'generation')
+  const sources = mcpSources?.context === contextKey ? mcpSources.items : []
+  const selectedMcp = mcpSelection?.context === contextKey ? mcpSelection.item : null
+  const selectedMcpMissing = Boolean(selectedMcp && !sources.some(source => source.id === selectedMcp.id))
   const page = useMemo(() => pageFromPath(location.pathname), [location.pathname])
 
   useEffect(() => {
@@ -125,6 +134,7 @@ export default function SupportAssistantWidget({ workspaceId }) {
     setAnswer(null)
     setError('')
     setConversationId('')
+    setMcpSelection(null)
     setLoading(false)
     setCollapsed(!workspaceId || page === 'video' || connectorPage)
     requestRef.current = null
@@ -200,17 +210,49 @@ export default function SupportAssistantWidget({ workspaceId }) {
     }
   }, [drag, widgetStorageId])
 
-  const askAssistant = async (rawQuestion) => {
+  useEffect(() => {
+    if (!mayChooseMcp) return undefined
+    let request
+    function loadSources() {
+      request?.abort()
+      const current = new AbortController()
+      request = current
+      listCustomMcpSources(workspaceId, current.signal).then(result => {
+        if (!current.signal.aborted) {
+          setMcpSources({ context: contextKey, items: Array.isArray(result?.items) ? result.items : [] })
+        }
+      }).catch(() => {
+        if (!current.signal.aborted) setMcpSources({ context: contextKey, items: [] })
+      })
+    }
+    function onUpdate(event) {
+      if (event.detail?.workspaceId === workspaceId) loadSources()
+    }
+    loadSources()
+    window.addEventListener(customMcpSourcesUpdatedEvent, onUpdate)
+    window.addEventListener('focus', loadSources)
+    return () => {
+      request?.abort()
+      window.removeEventListener(customMcpSourcesUpdatedEvent, onUpdate)
+      window.removeEventListener('focus', loadSources)
+    }
+  }, [workspaceId, contextKey, mayChooseMcp])
+
+  const askAssistant = async (rawQuestion, sourceId = '') => {
     const text = String(rawQuestion || '').trim() || t('assistant.defaultQuestion')
     if (loading) return
     const requestContext = contextKey
     setCollapsed(false)
     setLoading(true)
     setError('')
+    if (sourceId || answer?.source) setAnswer(null)
     try {
       const videoContext = { workspaceId, projectId: videoProjectId, hasUnsavedChanges: false }
-      if (mode === 'generation') window.dispatchEvent(new CustomEvent('postbridge-video-draft-context', { detail: videoContext }))
-      const fingerprint = JSON.stringify({ text, contextKey, mode, ...(mode === 'generation' ? { videoContext } : {}) })
+      if (mode === 'generation' && !sourceId) {
+        window.dispatchEvent(new CustomEvent('postbridge-video-draft-context', { detail: videoContext }))
+      }
+      const fingerprint = JSON.stringify({ text, contextKey, mode, sourceId,
+        ...(mode === 'generation' && !sourceId ? { videoContext } : {}) })
       if (requestRef.current?.fingerprint !== fingerprint) requestRef.current = { fingerprint, key: crypto.randomUUID() }
       const response = mode === 'support' ? await askGeneralSupport({
         question: text, conversation_id: conversationId || undefined,
@@ -220,16 +262,18 @@ export default function SupportAssistantWidget({ workspaceId }) {
         request_key: requestRef.current.key,
         page,
         question: text,
-        conversation_id: conversationId || undefined,
-        client_context: {
-          route: `${location.pathname}${location.search}`,
-          locale,
-          video_project_id: videoContext.projectId || undefined,
-          video_has_unsaved_changes: videoContext.hasUnsavedChanges || undefined,
-          video_selected_version: videoContext.selectedVersion || undefined,
-          video_material_ids: videoContext.materialIds || undefined,
-          video_draft_brief: videoContext.brief || undefined,
-        },
+        ...(sourceId ? { source_connector_id: sourceId, client_context: { locale } } : {
+          conversation_id: conversationId || undefined,
+          client_context: {
+            route: `${location.pathname}${location.search}`,
+            locale,
+            video_project_id: videoContext.projectId || undefined,
+            video_has_unsaved_changes: videoContext.hasUnsavedChanges || undefined,
+            video_selected_version: videoContext.selectedVersion || undefined,
+            video_material_ids: videoContext.materialIds || undefined,
+            video_draft_brief: videoContext.brief || undefined,
+          },
+        }),
       })
       if (contextRef.current !== requestContext) return
       requestRef.current = null
@@ -237,13 +281,20 @@ export default function SupportAssistantWidget({ workspaceId }) {
       if (!isVideoEditPreviewCard(response.video_action) && response.video_update?.project_id === videoProjectId) {
         window.dispatchEvent(new CustomEvent('postbridge-video-updated', { detail: { workspaceId, ...response.video_update } }))
       }
-      setConversationId(response.conversation_id || conversationId)
+      if (!sourceId) setConversationId(response.conversation_id || conversationId)
       reachMetrikaGoal('support_assistant_answered', {
         ...(mode === 'generation' ? { workspace_id: workspaceId, page } : { page: 'support' }),
         next_action: response.next_action || 'none',
       })
     } catch (e) {
-      if (contextRef.current === requestContext) setError(e.message || t('assistant.failed'))
+      if (contextRef.current === requestContext) {
+        if (sourceId) {
+          setError(customMcpError(t, e, 'chat'))
+          window.dispatchEvent(new CustomEvent(customMcpSourcesUpdatedEvent, { detail: { workspaceId } }))
+        } else {
+          setError(e.message || t('assistant.failed'))
+        }
+      }
     } finally {
       if (contextRef.current === requestContext) setLoading(false)
     }
@@ -255,6 +306,7 @@ export default function SupportAssistantWidget({ workspaceId }) {
       if (event.detail?.projectId && event.detail.projectId !== videoProjectId) return
       setSupportAssistantHidden(workspaceId, false)
       setHidden(false)
+      setMcpSelection(null)
       setQuestion(event.detail.question || '')
       setMode('generation')
       setQueuedQuestion(event.detail.question || t('assistant.defaultQuestion'))
@@ -304,7 +356,11 @@ export default function SupportAssistantWidget({ workspaceId }) {
 
   const submitQuestion = (event) => {
     event.preventDefault()
-    void askAssistant(question)
+    if (loading) return
+    const sourceId = mode === 'generation' ? selectedMcp?.id : undefined
+    if (sourceId && !question.trim()) return
+    setMcpSelection(null)
+    void askAssistant(question, sourceId)
   }
 
   const videoEditPreview = isVideoEditPreviewCard(answer?.video_action)
@@ -376,7 +432,12 @@ export default function SupportAssistantWidget({ workspaceId }) {
             {workspaceId && <button type="button" className={`btn btn-small${mode === 'generation' ? '' : ' btn-secondary'}`} aria-pressed={mode === 'generation'} disabled={loading} onClick={() => setMode('generation')}>{t('assistant.mode.generation')}</button>}
           </div>
           {answer?.message ? (
-            <p className="support-assistant-answer">{answer.message}</p>
+            <>
+              <p className="support-assistant-answer">{answer.message}</p>
+              {answer.source?.name && answer.source?.domain && <p className="muted assistant-custom-mcp-source">
+                {t('customMcp.source.used', { name: answer.source.name, domain: answer.source.domain })}
+              </p>}
+            </>
           ) : (
             <p className="section-copy">{t('assistant.empty')}</p>
           )}
@@ -452,9 +513,24 @@ export default function SupportAssistantWidget({ workspaceId }) {
           {answer?.content_result && <div className="assistant-content-result" aria-live="polite">
             <p>{answer.content_result.text}</p>
           </div>}
-          {error && <p className="error">{error}</p>}
+          {error && <p className="error" role="alert">{error}</p>}
         </div>
         <form className="support-assistant-form" onSubmit={submitQuestion}>
+          {mayChooseMcp && (sources.length > 0 || selectedMcp) && <label className="assistant-custom-mcp-source">
+            <span id={mcpSourceLabel}>{t('customMcp.source.label')}</span>
+            <select aria-labelledby={mcpSourceLabel} value={selectedMcp?.id || ''} disabled={loading} onChange={(event) => {
+              const item = sources.find(source => source.id === event.target.value)
+              setMcpSelection(item ? { context: contextKey, item } : null)
+            }}>
+              <option value="">{t('customMcp.source.default')}</option>
+              {selectedMcpMissing && <option value={selectedMcp.id}>
+                {t('customMcp.source.unavailable', { name: selectedMcp.name, domain: selectedMcp.domain })}
+              </option>}
+              {sources.map(source => <option key={source.id} value={source.id}>
+                {t('customMcp.source.option', { name: source.name, domain: source.domain })}
+              </option>)}
+            </select>
+          </label>}
           <input
             type="text"
             value={question}
@@ -468,12 +544,15 @@ export default function SupportAssistantWidget({ workspaceId }) {
             <button
               type="button"
               className="btn btn-secondary btn-small"
-              onClick={() => askAssistant(t('assistant.defaultQuestion'))}
+              onClick={() => {
+                setMcpSelection(null)
+                void askAssistant(t('assistant.defaultQuestion'))
+              }}
               disabled={loading}
             >
               {t('assistant.defaultAction')}
             </button>
-            <button type="submit" className="btn btn-small" disabled={loading}>
+            <button type="submit" className="btn btn-small" disabled={loading || Boolean(selectedMcp && !question.trim())}>
               {loading ? t('assistant.loading') : t('assistant.ask')}
             </button>
             {actionRoute && answer?.next_action !== 'no_action' && (
