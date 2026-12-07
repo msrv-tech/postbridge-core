@@ -63,6 +63,7 @@
   "bot.auth.connected": "Telegram connected. Return to the website to continue.",
   "bot.channel.register_failed": "Could not register the channel: {{error}}",
   "bot.channel.connected": "The bot was added to channel “{{title}}”. Open Postbridge to set up publishing.",
+  "bot.channel.choose_workspace": "The bot was added to channel “{{title}}”. Choose a Postbridge workspace to set up publishing.",
   "bot.channel.attached": "Channel \"{{title}}\" is attached.\n\nContinue in the web app or Core admin flow to finish setup.",
   "bot.command.moved_to_web": "This action has moved to the web app. Continue there to manage channels, migrations, and AI agents.",
   "bot.fallback.text": "Open the web app to continue. The bot handles sign-in and channel attach; the full product lives on the website.",

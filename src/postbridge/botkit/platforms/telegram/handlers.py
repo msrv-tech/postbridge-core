@@ -11,6 +11,7 @@ from aiogram.filters import Command, CommandStart, or_f
 from aiogram.types import CallbackQuery, ChatMemberUpdated, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from postbridge.botkit.interfaces import BotBackend
+from postbridge.botkit.models import PendingChannel
 from postbridge.config import get_settings
 from postbridge.i18n import get_i18n
 from postbridge.services.live_sync_queue import queue_live_sync_edit, queue_live_sync_publish
@@ -62,6 +63,13 @@ def _open_web_keyboard(label: str, url: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=label, url=url)]])
 
 
+def _workspace_choice_keyboard(backend: BotBackend, channel: PendingChannel) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=workspace.name or workspace.id, url=backend.migrate_url(workspace.id, channel.chat_id))]
+        for workspace in channel.workspace_choices
+    ])
+
+
 async def _send_web_handoff(
     message: Message,
     *,
@@ -86,6 +94,12 @@ async def _send_start_view(message: Message, *, backend: BotBackend, i18n) -> No
 
     workspace_id = await backend.resolve_workspace_id(user.id, user.username)
     pending = await backend.pending_channel(user.id, user.username)
+    if pending and pending.workspace_choices:
+        await message.answer(
+            i18n.translate("bot.channel.choose_workspace", locale=locale, params={"title": pending.title}),
+            reply_markup=_workspace_choice_keyboard(backend, pending),
+        )
+        return
     if pending:
         await _send_web_handoff(
             message,
@@ -217,25 +231,17 @@ async def _handle_my_chat_member(update: ChatMemberUpdated, *, backend: BotBacke
         if pending.workspace_id
         else backend.dashboard_url()
     )
-    msg = i18n.translate(
-        "bot.channel.connected",
-        locale=locale,
-        params={"title": title},
-    )
-    if backend.name == "core_db":
-        msg = i18n.translate(
-            "bot.channel.attached",
-            locale=locale,
-            params={"title": title},
-        )
+    if pending.workspace_choices:
+        key = "bot.channel.choose_workspace"
+        keyboard = _workspace_choice_keyboard(backend, pending)
+    else:
+        key = "bot.channel.attached" if backend.name == "core_db" else "bot.channel.connected"
+        keyboard = _open_web_keyboard(i18n.translate("bot.button.continue_web", locale=locale), target_url)
     try:
         await update.bot.send_message(
             from_user.id,
-            msg,
-            reply_markup=_open_web_keyboard(
-                i18n.translate("bot.button.continue_web", locale=locale),
-                target_url,
-            ),
+            i18n.translate(key, locale=locale, params={"title": title}),
+            reply_markup=keyboard,
         )
     except Exception:
         logger.warning("cannot send attach confirmation to user_id=%s", from_user.id)

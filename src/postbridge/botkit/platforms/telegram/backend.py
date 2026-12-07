@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from urllib.parse import quote
+
 from sqlalchemy.orm import Session
 
 from postbridge.botkit.interfaces import BotBackend
 from postbridge.botkit.local_storage import get_local_storage
 from postbridge.botkit.media_factory import get_media_storage_provider
-from postbridge.botkit.models import LiveSyncTarget, PendingChannel
+from postbridge.botkit.models import LiveSyncTarget, PendingChannel, WorkspaceChoice
 from postbridge.botkit.saas_http import (
+    TelegramWorkspaceChoiceRequired,
     complete_telegram_web_link as saas_complete_telegram_web_link,
     ensure_user as saas_ensure_user,
     has_telegram_channel as saas_has_telegram_channel,
@@ -28,7 +31,7 @@ class BaseBackend(BotBackend):
         base = self.site_base_url()
         if not base:
             return "https://example.com"
-        return f"{base}/workspaces/{workspace_id}/migrate?channel_id={chat_id}"
+        return f"{base}/workspaces/{quote(workspace_id, safe='')}/migrate?channel_id={chat_id}"
 
     def dashboard_url(self, workspace_id: str | None = None) -> str:
         base = self.site_base_url()
@@ -49,7 +52,9 @@ class SaasBackend(BaseBackend):
             telegram_username=telegram_username,
         )
 
-    async def _canonical_identity(self, telegram_user_id: int, telegram_username: str | None) -> tuple[str, str] | None:
+    async def _canonical_identity(
+        self, telegram_user_id: int, telegram_username: str | None, *, offer_workspace_choice: bool = False
+    ) -> tuple[str, str] | None:
         """Resolve one server-owned actor/workspace pair, without a derived fallback."""
         try:
             identity = await saas_ensure_user(telegram_user_id, telegram_username)
@@ -58,6 +63,10 @@ class SaasBackend(BaseBackend):
             if not all(isinstance(value, str) and value and value == value.strip() for value in identity):
                 return None
             return identity
+        except TelegramWorkspaceChoiceRequired:
+            if offer_workspace_choice:
+                raise
+            return None
         except Exception:
             return None
 
@@ -79,7 +88,11 @@ class SaasBackend(BaseBackend):
         return await saas_has_telegram_channel(identity[0])
 
     async def pending_channel(self, telegram_user_id: int, telegram_username: str | None) -> PendingChannel | None:
-        identity = await self._canonical_identity(telegram_user_id, telegram_username)
+        try:
+            identity = await self._canonical_identity(telegram_user_id, telegram_username, offer_workspace_choice=True)
+        except TelegramWorkspaceChoiceRequired:
+            row = await saas_pending_channel(telegram_user_id=telegram_user_id)
+            return self._pending_with_choices(row) if row else None
         if identity is None:
             return None
         row = await saas_pending_channel(identity[0])
@@ -100,22 +113,44 @@ class SaasBackend(BaseBackend):
         title: str,
         added_by_telegram_user_id: int,
     ) -> PendingChannel:
-        identity = await self._canonical_identity(telegram_user_id, telegram_username)
-        if identity is None:
-            raise RuntimeError("Canonical Telegram identity is unavailable")
+        try:
+            identity = await self._canonical_identity(telegram_user_id, telegram_username, offer_workspace_choice=True)
+            if identity is None:
+                raise RuntimeError("Canonical Telegram identity is unavailable")
+        except TelegramWorkspaceChoiceRequired:
+            identity = None
         row = await saas_register_telegram_channel(
             telegram_user_id=telegram_user_id,
             telegram_username=telegram_username,
             telegram_chat_id=telegram_chat_id,
             title=title,
             added_by_telegram_user_id=added_by_telegram_user_id,
+            **({"offer_workspace_choice": True} if identity is None else {}),
         )
+        if identity is None:
+            discovered = self._pending_with_choices(row)
+            if discovered.chat_id != telegram_chat_id:
+                raise RuntimeError("Telegram registration channel changed")
+            return discovered
         if not self._matches_identity(row, identity):
             raise RuntimeError("Telegram registration identity changed")
         return PendingChannel(
             title=str(row["title"]),
             chat_id=int(row["platform_channel_id"]),
             workspace_id=identity[1],
+        )
+
+    @staticmethod
+    def _pending_with_choices(row: dict) -> PendingChannel:
+        workspaces = row.get("workspace_choices")
+        if not isinstance(workspaces, list) or not workspaces:
+            raise RuntimeError("Telegram workspace choices are unavailable")
+        choices = tuple(WorkspaceChoice(id=item["id"], name=item["name"]) for item in workspaces)
+        return PendingChannel(
+            title=str(row["title"]),
+            chat_id=int(row["platform_channel_id"]),
+            workspace_id=None,
+            workspace_choices=choices,
         )
 
     def site_base_url(self) -> str:

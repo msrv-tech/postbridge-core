@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from postbridge.botkit.models import LiveSyncTarget, PendingChannel
+from postbridge.botkit.models import LiveSyncTarget, PendingChannel, WorkspaceChoice
 from postbridge.botkit.platforms.telegram import handlers as tg_handlers
 from postbridge.i18n import get_i18n
 
@@ -276,6 +276,31 @@ def test_my_chat_member_attached_message_branch(monkeypatch: pytest.MonkeyPatch)
     _run(tg_handlers._handle_my_chat_member(update, backend=backend, i18n=get_i18n()))
     assert len(bot.sent) == 1
     assert bot.sent[0]["reply_markup"] is not None
+
+
+def test_joined_bot_offers_workspaces_with_links_to_the_same_channel(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("POSTBRIDGE_DEFAULT_LOCALE", "en")
+    backend = _FakeBackend()
+    backend._registered_pending = PendingChannel("Test channel", -10099, None, (
+        WorkspaceChoice("studio", "Studio"),
+        WorkspaceChoice("test", "Test workspace"),
+    ))
+    bot = _FakeBot()
+    update = _FakeChatMemberUpdated(
+        chat=_FakeChat(-10099, "Test channel"),
+        from_user=_FakeUser(1, "u"),
+        old_status="left",
+        new_status="administrator",
+        bot=bot,
+    )
+    _run(tg_handlers._handle_my_chat_member(update, backend=backend, i18n=get_i18n()))
+    assert len(bot.sent) == 1
+    assert "Choose a Postbridge workspace" in bot.sent[0]["text"]
+    buttons = [row[0] for row in bot.sent[0]["reply_markup"].inline_keyboard]
+    assert [(button.text, button.url) for button in buttons] == [
+        ("Studio", "https://dash.example/migrate/studio/-10099"),
+        ("Test workspace", "https://dash.example/migrate/test/-10099"),
+    ]
 
 
 def test_channel_post_publishes_single_with_media_upload(monkeypatch: pytest.MonkeyPatch) -> None:

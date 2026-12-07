@@ -36,6 +36,10 @@ def bot_headers() -> dict[str, str]:
     return headers
 
 
+class TelegramWorkspaceChoiceRequired(Exception):
+    """The linked actor must choose a workspace before opening the web app."""
+
+
 async def ensure_user(telegram_user_id: int, username: str | None) -> tuple[str, str]:
     async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
         response = await client.post(
@@ -46,16 +50,23 @@ async def ensure_user(telegram_user_id: int, username: str | None) -> tuple[str,
             },
             headers=bot_headers(),
         )
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            if response.status_code == 409:
+                data = response.json()
+                if isinstance(data, dict) and data.get("code") == "TELEGRAM_WORKSPACE_CHOICE_REQUIRED":
+                    raise TelegramWorkspaceChoiceRequired from exc
+            raise
         data = response.json()
         return data["user_id"], data["workspace_id"]
 
 
-async def pending_channel(user_id: str) -> dict | None:
+async def pending_channel(user_id: str | None = None, *, telegram_user_id: int | None = None) -> dict | None:
     async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
         response = await client.get(
             f"{saas_base_url()}/internal/bot/pending-channel",
-            params={"user_id": user_id},
+            params={"telegram_user_id": telegram_user_id} if telegram_user_id is not None else {"user_id": user_id},
             headers=bot_headers(),
         )
         response.raise_for_status()
@@ -91,6 +102,7 @@ async def register_telegram_channel(
     telegram_chat_id: int,
     title: str,
     added_by_telegram_user_id: int,
+    offer_workspace_choice: bool = False,
 ) -> dict[str, Any]:
     async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
         response = await client.post(
@@ -102,6 +114,7 @@ async def register_telegram_channel(
                 "telegram_chat_id": telegram_chat_id,
                 "title": title,
                 "added_by_telegram_user_id": added_by_telegram_user_id,
+                **({"offer_workspace_choice": True} if offer_workspace_choice else {}),
             },
         )
         response.raise_for_status()

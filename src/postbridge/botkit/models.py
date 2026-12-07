@@ -6,10 +6,17 @@ from dataclasses import dataclass
 
 
 @dataclass(frozen=True, slots=True)
+class WorkspaceChoice:
+    id: str
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
 class PendingChannel:
     title: str
     chat_id: int
     workspace_id: str | None
+    workspace_choices: tuple[WorkspaceChoice, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

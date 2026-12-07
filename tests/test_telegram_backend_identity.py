@@ -23,7 +23,7 @@ def transport(monkeypatch):
             if 'error' in state:
                 if state['error'] == 'timeout':
                     raise httpx.ReadTimeout('synthetic timeout', request=request)
-                return httpx.Response(state['error'], json={'code': 'synthetic_identity_conflict'})
+                return httpx.Response(state['error'], json={'code': state.get('error_code', 'synthetic_identity_conflict')})
             identity = state['identity']
             if callable(identity):
                 identity = await identity(request)
@@ -35,7 +35,10 @@ def transport(monkeypatch):
             if callable(state.get('pending')):
                 row = state['pending'](request)
             else:
-                assert request.url.params['user_id'] == state['identity'][0]
+                if state.get('error_code') == 'TELEGRAM_WORKSPACE_CHOICE_REQUIRED':
+                    assert dict(request.url.params) == {'telegram_user_id': '42'}
+                else:
+                    assert request.url.params['user_id'] == state['identity'][0]
                 row = state['row']
             return httpx.Response(200, json={'channel': row})
         if path == '/internal/bot/register-telegram-channel':
@@ -160,6 +163,23 @@ def test_register_resolution_failure_has_no_write_or_derived_principal(transport
     with pytest.raises(RuntimeError, match='Canonical Telegram identity is unavailable'):
         asyncio.run(register())
     assert len(calls) == 1
+
+
+def test_workspace_choice_response_registers_and_recovers_exact_discovery(transport):
+    state, calls = transport
+    state["error"] = 409
+    state["error_code"] = "TELEGRAM_WORKSPACE_CHOICE_REQUIRED"
+    state["row"]["workspace_choices"] = [
+        {"id": "ws-1", "name": "Studio"},
+        {"id": "ws-2", "name": "Test workspace"},
+    ]
+    result = asyncio.run(register())
+    assert result.workspace_id is None and result.chat_id == -100123
+    assert [(choice.id, choice.name) for choice in result.workspace_choices] == [
+        ("ws-1", "Studio"), ("ws-2", "Test workspace"),
+    ]
+    assert json.loads(calls[1].content)["offer_workspace_choice"] is True
+    assert asyncio.run(SaasBackend().pending_channel(42, None)) == result
 
 
 @pytest.mark.parametrize('change', [{'user_id': 'other-owner'}, {'workspace_id': 'other-workspace'}])
