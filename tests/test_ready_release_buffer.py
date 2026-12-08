@@ -56,7 +56,9 @@ def slots(now):
     return buffer.ReleaseSlot(opens_at=now - timedelta(minutes=1), slot_at=target, deadline_at=target)
 
 
-def test_multilingual_video_uses_authorized_sources_and_claims_one_existing_output_set(ready_database, monkeypatch):
+@pytest.mark.parametrize("other_preparation", ["failed", "running"])
+def test_multilingual_video_uses_authorized_sources_and_claims_one_existing_output_set(
+        ready_database, monkeypatch, other_preparation):
     with SESSION_LOCAL() as db:
         tenant = str(uuid4())
         db.add(TenantOrm(id=tenant, name="Video workspace"))
@@ -111,6 +113,12 @@ def test_multilingual_video_uses_authorized_sources_and_claims_one_existing_outp
             {"source_id": "permitted-alternative", "query": "verified city archive"},
             {"source_id": "permitted-alternative", "query": "bounded out of this cycle"},
         ])
+        with pytest.raises(ValidationError) as unavailable:
+            buffer.configure_by_owner(db, tenant, task_id, "actor", options)
+        assert unavailable.value.code == "MATERIAL_SOURCE_INVALID"
+        assert not buffer.enabled(db, task)
+        # Seed the already-approved stock directly to exercise the claimant.
+        # Ordinary enrollment with a real material source is covered separately.
         buffer.configure(db, tenant, task_id, options)
         candidate = evidence("unique-a", material_ids[0])
         calls = []
@@ -176,6 +184,23 @@ def test_multilingual_video_uses_authorized_sources_and_claims_one_existing_outp
             prepare_post_draft(db, tenant, project["id"], PrepareVideoPost(expected_version=1, caption=policy["caption"]))
         assert buffer.register_ready(db, tenant, task_id, release_id)
         assert buffer.status(db, tenant, task_id)["issues_ready"] == 1
+        # The newer prepared issue is still missing an image. A failed
+        # production or provider readback can never become this slot's output.
+        blocked = db.scalar(select(ReadyReleaseOrm).where(
+            ReadyReleaseOrm.task_id == task_id, ReadyReleaseOrm.status == "materials_ready")
+            .order_by(ReadyReleaseOrm.created_at, ReadyReleaseOrm.id).limit(1))
+        blocked_run_id = str(uuid4())
+        db.add(AgentRunOrm(id=blocked_run_id, tenant_id=tenant, channel_id=source, agent_task_id=task_id,
+            graph_name="video_autopilot", status=other_preparation, error_code=(
+                "VIDEO_IMAGE_GENERATION_REJECTED" if other_preparation == "failed" else None)))
+        db.flush()
+        db.add(VideoAgentExecutionOrm(id=blocked_run_id, tenant_id=tenant, task_id=task_id,
+            occurrence_key="buffer-awaiting-image", input_snapshot={"created_by": "actor",
+                "auto_publication": policy, "ready_buffer_preparation": True}))
+        db.flush()
+        assert buffer.stage_production(db, tenant, task_id, blocked.id,
+                                       lambda *_: {"kind": "video", "run_id": blocked_run_id})
+        blocked_id = blocked.id
         db.commit()
 
     barrier = Barrier(2, timeout=10)
@@ -208,7 +233,20 @@ def test_multilingual_video_uses_authorized_sources_and_claims_one_existing_outp
         assert enqueue_video_agent_run(db, tenant_id=tenant, task_id=task_id, scheduled=True, now=now) is None
         plans = db.scalars(select(PublicationPlanOrm)).all()
         assert len(plans) == 2 and {plan.publish_at for plan in plans} == {occurrence.slot_at}
-        assert db.scalar(select(func.count()).select_from(AgentRunOrm)) == 1
+        assert db.scalar(select(func.count()).select_from(AgentRunOrm)) == 2
+        ready_claim = db.get(ReadyReleaseOrm, release_id)
+        assert ready_claim.status == "claimed"
+        blocked = db.get(ReadyReleaseOrm, blocked_id)
+        assert blocked.status == "preparing" and blocked.slot_at is None
+        assert db.get(AgentRunOrm, blocked_run_id).status == other_preparation
+
+        # A subsequent due slot has no remaining ready set. It advances and
+        # records a shortage without enqueuing a fresh producer or delivery.
+        next_due = db.get(AgentTaskOrm, task_id).next_run_at
+        assert enqueue_video_agent_run(db, tenant_id=tenant, task_id=task_id, scheduled=True, now=next_due) is None
+        db.commit()
+        assert db.scalar(select(func.count()).select_from(AgentRunOrm)) == 2
+        assert db.scalar(select(func.count()).select_from(PublicationPlanOrm)) == 2
         assert db.scalar(select(func.count()).select_from(PublicationTargetOrm)) == 2
         assert buffer.status(db, tenant, task_id)["issues_ready"] == 0
 

@@ -143,7 +143,7 @@ class EditorialAdapter:
                 raise ValidationError(code="AGENT_CANDIDATE_LIMIT", message=f"Submit at most {self.max_candidates} candidates")
             state.update(operations["accept"](state, [item.model_dump() for item in arguments.candidates]))
             accepted = True
-            if len(state["candidate_pool"]) <= 1:
+            if state.get("editorial_photo") or len(state["candidate_pool"]) <= 1:
                 state.update(operations["rank"](state, []))
                 ranked = True
             keys = ("headline", "topic", "summary", "dedup_summary", "style_fit_summary", "risk_flags",

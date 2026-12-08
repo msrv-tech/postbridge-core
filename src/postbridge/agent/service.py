@@ -123,9 +123,11 @@ class EditorialExecutionService:
             fallback_image_request=image_request,
         )
         if editorial_photo_policy:
+            from postbridge.services.editorial_photo import PHOTO_TOPIC_CANDIDATES
+
             normalized_search_image_mode = "none"
             image_request = False
-            max_candidates = 1
+            max_candidates = PHOTO_TOPIC_CANDIDATES
         effective_image_request = (
             normalized_search_image_mode in {"web_search", "generate"}
             if mode == "topic_scout" and search_image_mode is not None
@@ -470,7 +472,21 @@ class EditorialExecutionService:
                 self._session.flush()
                 materialization_scope.commit()
                 return result
-            for candidate in state.get("selected_candidates") or []:
+            selected_candidates = state.get("selected_candidates") or []
+            photo_embedding = photo_diagnostic = None
+            photo_novelty = []
+            if editorial_photo_policy and selected_candidates:
+                from postbridge.services.editorial_photo import choose_photo_topic
+
+                chosen, photo_embedding, photo_novelty, embedding_usage, photo_diagnostic = choose_photo_topic(
+                    self._session, tenant_id, channel_id, selected_candidates, provider)
+                if embedding_usage is not None:
+                    state.setdefault("tool_trace", []).append({"tool": "candidate_embedding", "usage": embedding_usage})
+                append_run_step(self._session, agent_run_id=run.id, tenant_id=tenant_id,
+                    step_name="editorial_photo_topic", status="warning" if photo_diagnostic else "ok",
+                    output_payload={"attempts": photo_novelty, "diagnostic": photo_diagnostic})
+                selected_candidates = [chosen]
+            for candidate in selected_candidates:
                 candidate_started_at = datetime.now(UTC)
                 row = save_candidate(
                     self._session,
@@ -497,7 +513,12 @@ class EditorialExecutionService:
                 embedding_text = "\n".join(
                     x for x in [row.headline or "", row.body_markdown or "", row.summary or ""] if x
                 ).strip()
-                if embedding_text:
+                if photo_embedding:
+                    model, vector = photo_embedding
+                    upsert_content_embedding(self._session, tenant_id=tenant_id, channel_id=channel_id,
+                        entity_type="candidate", entity_id=row.id, model_name=model,
+                        vector=vector, text_hash=fingerprint_text(embedding_text))
+                if embedding_text and not editorial_photo_policy:
                     vector, embedding_usage = provider.invoke_embedding(text=embedding_text)
                     state.setdefault("tool_trace", []).append({"tool": "candidate_embedding", "usage": embedding_usage})
                     upsert_content_embedding(
@@ -597,12 +618,11 @@ class EditorialExecutionService:
                     )
                 if editorial_photo_policy:
                     from postbridge.services.editorial_photo import materialize_photo
-                    duplicate = "possible_duplicate" in risk_flags_payload or (
-                        row.dedup_summary or ""
-                    ).startswith("embedding near-duplicate")
                     content_id, error = materialize_photo(self._session, agent_task, run, row, candidate.get("layout"),
-                        editorial_photo_policy, guardrail_blocked=duplicate, publish=editorial_photo_publish)
-                    step = {"candidate_id": row.id, "content_item_id": content_id, "diagnostic": error}
+                        editorial_photo_policy, guardrail_blocked=bool(photo_diagnostic), publish=editorial_photo_publish)
+                    error = photo_diagnostic or error
+                    step = {"candidate_id": row.id, "content_item_id": content_id, "diagnostic": error,
+                            "topic_novelty": photo_novelty}
                     append_run_step(self._session, agent_run_id=run.id, tenant_id=tenant_id,
                                     step_name="editorial_photo_album", status="warning" if error else "ok",
                                     output_payload=step)

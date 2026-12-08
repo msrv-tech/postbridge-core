@@ -135,3 +135,134 @@ def test_lost_telegram_album_acknowledgement_is_held_without_a_second_send(state
     db.refresh(target)
     assert target.status == "unknown" and target.error_code == "PUBLICATION_DELIVERY_UNKNOWN"
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("backup_indexed", [True, False])
+def test_scheduled_album_checks_semantic_replacement_before_any_album_work(state, monkeypatch, backup_indexed):
+    from postbridge.agent.tools import fingerprint_text, upsert_content_embedding
+    from postbridge.models.domain import AgentRunStepOrm, ContentCandidateOrm
+    from postbridge.services import editorial_photo, topic_novelty
+    from postbridge.services.postbridge_workspace_content import _dump_extra
+
+    db, tenant, *_ = state
+    task, due, destination = setup(state, monkeypatch)
+    calls, renders = [], []
+    original = {"headline": "Rearrange a compact writing station",
+                "body_markdown": "Clear a continuous route beside the occupied chair."}
+    backup = {"headline": "Light shelves illuminate reading areas",
+              "body_markdown": ("Place storage by the opposite wall and reduce visual clutter. "
+                                "Choose frosted lighting, shelving behind the sofa and separate surfaces for books. "
+                                "Organize notebooks, pens and lamps in dedicated drawers.")}
+    prior = ContentItemOrm(id=str(uuid4()), tenant_id=tenant, source_type="postbridge",
+        status="published", title="Desk and working seat in an alcove", body_markdown="An unbroken entrance path.",
+        body_structured_json=_dump_extra({"live_sync_source_core_channel_id": task.channel_id}))
+    db.add(prior)
+    db.flush()
+    upsert_content_embedding(db, tenant_id=tenant, channel_id=task.channel_id, entity_type="content_item",
+        entity_id=prior.id, model_name="fixture-index", vector=[1.0, 0.0],
+        text_hash=fingerprint_text(f"{prior.title}\n{prior.body_markdown}"))
+    if backup_indexed:
+        discovery = AgentRunOrm(id=str(uuid4()), tenant_id=tenant, channel_id=task.channel_id,
+            graph_name="topic_scout", status="awaiting_review")
+        db.add(discovery)
+        db.flush()
+        alternative = ContentCandidateOrm(id=str(uuid4()), agent_run_id=discovery.id, tenant_id=tenant,
+            channel_id=task.channel_id, status="proposed", headline=backup["headline"],
+            body_markdown=backup["body_markdown"])
+        db.add(alternative)
+        db.flush()
+        upsert_content_embedding(db, tenant_id=tenant, channel_id=task.channel_id, entity_type="candidate",
+            entity_id=alternative.id, model_name="fixture-index", vector=[0.0, 1.0],
+            text_hash=fingerprint_text(f"{alternative.headline}\n{alternative.body_markdown}"))
+    db.commit()
+
+    def embed(*, text):
+        calls.append(("embedding", text))
+        assert not renders
+        return [0.96, 0.28], {"total_tokens": 4}
+
+    monkeypatch.setattr(service, "ensure_openai_compatible_provider", lambda _: SimpleNamespace(
+        model_name="fixture", provider_type="test", embedding_model_name="fixture-index", invoke_embedding=embed))
+    monkeypatch.setattr(topic_novelty, "_resolve_embedding_provider", lambda *_, **__: (None, "fixture-index"))
+
+    fixture_adapter = service.build_topic_researcher
+
+    def build(**kwargs):
+        assert kwargs["max_candidates"] == 2
+
+        def invoke(context, **callbacks):
+            calls.append(("one_submission", kwargs["max_candidates"]))
+            template, = fixture_adapter(**kwargs).invoke(context, **callbacks)["selected_candidates"]
+            layout = template["layout"]
+            return {**context, "selected_candidates": [{**original, "layout": layout}, {**backup, "layout": layout}]}
+
+        return SimpleNamespace(invoke=invoke)
+
+    monkeypatch.setattr(service, "build_topic_researcher", build)
+    renderer = editorial_photo.render_layout
+
+    def render(*args):
+        renders.append(True)
+        return renderer(*args)
+
+    monkeypatch.setattr(editorial_photo, "render_layout", render)
+    result = tasks.run_agent_task_task.run(task.id, tenant, due.isoformat())
+    assert tasks.run_agent_task_task.run(task.id, tenant, due.isoformat()) == {}
+    db.expire_all()
+    audit = db.scalar(select(AgentRunStepOrm).where(AgentRunStepOrm.agent_run_id == result["agent_run_id"],
+        AgentRunStepOrm.step_name == "editorial_photo_topic"))
+    attempts = json.loads(audit.output_json)["attempts"]
+    assert attempts[0]["reason"] == "semantic_embedding" and attempts[0]["matched_id"] == prior.id
+    assert [kind for kind, _ in calls] == ["one_submission", "embedding"]
+    run = db.get(AgentRunOrm, result["agent_run_id"])
+    assert json.loads(run.token_usage_json)["total_tokens"] == 4
+    if backup_indexed:
+        assert attempts[1]["decision"] == "fresh" and len(renders) == 1
+        assert result["status"] == "completed"
+        assert db.get(ContentItemOrm, run.content_item_id).title == backup["headline"]
+        assert [target.channel_id for target in db.scalars(select(PublicationTargetOrm))] == [destination]
+    else:
+        assert attempts[1]["decision"] == "pending" and renders == []
+        assert result["status"] == "awaiting_review"
+        assert db.scalar(select(PublicationTargetOrm)) is None
+        review = db.scalar(select(ReviewQueueItemOrm))
+        card = json.loads(review.review_payload_json)
+        assert "could not be verified" in card["diagnostic"]
+        assert card["topic_novelty"][-1]["reason"] == "candidate_embedding_missing_or_stale"
+
+
+def test_album_sdk_accepts_preferred_and_alternative_in_one_model_turn(state, monkeypatch):
+    import httpx2
+    from postbridge.agent import editorial
+    from tests.test_agent_sdk_runtime import reply
+
+    db, *_ = state
+    calls = []
+    proposals = [{"headline": name, "body_markdown": "Room layout."} for name in ("Window desk", "Wall shelving")]
+
+    def model(request):
+        calls.append(json.loads(request.content))
+        assert len(calls) == 1
+        return reply(None, tool=("submit_topics", {"candidates": proposals}))
+
+    def operations(**_):
+        def accept(_, values):
+            return {"candidate_pool": values, "selected_candidates": values}
+
+        def rank(context, ranking):
+            assert ranking == []
+            return {"selected_candidates": context["candidate_pool"]}
+
+        return {"load_context": lambda _: {}, "sources": lambda _: {}, "angles": lambda _: {},
+                "messages": lambda _: [{"role": "system", "content": "Submit candidates."},
+                                       {"role": "user", "content": "Find a fresh topic."}],
+                "accept": accept, "rank": rank}
+
+    monkeypatch.setattr(editorial, "make_topic_operations", operations)
+    provider = SimpleNamespace(base_url="https://gateway.fixture.invalid", api_key="fixture",
+        model_name="fixture", timeout_seconds=5)
+    receipts = []
+    result = editorial.build_topic_researcher(session=db, provider=provider, max_candidates=2,
+        transport=httpx2.MockTransport(model)).invoke({"editorial_photo": True}, on_provider_receipt=receipts.append)
+    assert [item["headline"] for item in result["selected_candidates"]] == [item["headline"] for item in proposals]
+    assert len(calls) == len(receipts) == 1

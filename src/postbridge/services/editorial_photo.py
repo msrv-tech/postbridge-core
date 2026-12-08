@@ -16,7 +16,8 @@ from postbridge.services.video_publication import fingerprint
 
 PHOTO_STRATEGY = "editorial_photo"
 PHOTO_LIMIT = 10_000_000
-LAYOUT_INSTRUCTIONS = """Choose one fresh furniture layout topic. Return publishable prose without any numeric
+PHOTO_TOPIC_CANDIDATES = 2
+LAYOUT_INSTRUCTIONS = """Submit a preferred furniture layout topic and one distinct alternative in the same submission. Return publishable prose without any numeric
 measurements, editorial notes, image prompts or media URLs. Also return layout in centimetres:
 room_width, room_depth, door_x (left hinge on the y=0 wall, opens inwards), door_width, passage_end_y
 (a straight approach from the door to the desk or working chair), furniture (2 to 12 objects with
@@ -185,6 +186,46 @@ def render_layout(layout, passage, language, directory):
         output = directory / f"{name}.png"
         _ffmpeg(["-protocol_whitelist", "file,pipe", "-i", str(svg), "-frames:v", "1", "-threads", "1", str(output)])
         yield output.read_bytes()
+
+
+def choose_photo_topic(session, tenant_id, channel_id, candidates, provider):
+    """Reuse the album's single embedding call and reserve only a vetted topic."""
+    from postbridge.services.topic_novelty import Topic, TopicHistory, lock_channel
+
+    proposals = [(candidate, Topic(candidate.get("headline") or "", candidate.get("body_markdown") or "",
+                                  summary=candidate.get("summary") or ""))
+                 for candidate in candidates[:PHOTO_TOPIC_CANDIDATES]]
+    history = TopicHistory(session, tenant_id, channel_id)
+    measured = {}
+    usage = None
+
+    def compare(history, index, candidate, topic):
+        if "possible_duplicate" in (candidate.get("risk_flags") or []):
+            return {"decision": "repeat", "reason": "editorial_duplicate_guard"}
+        return history.compare(topic, measured_embedding=measured.get(index))
+
+    for index, (candidate, topic) in enumerate(proposals):
+        if compare(history, index, candidate, topic)["decision"] == "repeat" or not topic.embedding_text:
+            continue
+        vector, usage = provider.invoke_embedding(text=topic.embedding_text)
+        if vector:
+            measured[index] = (provider.embedding_model_name or provider.model_name, vector)
+        break
+
+    # Compare again under the same channel lock used to reserve prepared topics.
+    # No provider call takes place while holding this lock.
+    lock_channel(session, tenant_id, channel_id)
+    history = TopicHistory(session, tenant_id, channel_id)
+    decisions = []
+    for index, (candidate, topic) in enumerate(proposals):
+        decision = compare(history, index, candidate, topic)
+        decisions.append({"position": index, **decision})
+        if decision["decision"] == "fresh":
+            return candidate, measured.get(index), decisions, usage, None
+    blocked = next((decision for decision in decisions if decision["decision"] == "pending"), decisions[0])
+    diagnostic = ("Topic novelty could not be verified before producing the album"
+                  if blocked["decision"] == "pending" else "Every proposed topic repeats existing channel work")
+    return proposals[0][0], measured.get(0), decisions, usage, diagnostic
 
 
 def materialize_photo(session, task, run, candidate, layout_data, policy, *, guardrail_blocked, publish):

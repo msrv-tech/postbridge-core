@@ -33,6 +33,11 @@ class Topic:
     place: str = ""
     year: int | None = None
     urls: tuple[str, ...] = ()
+    summary: str = ""
+
+    @property
+    def embedding_text(self):
+        return _embedding_text(self.headline, self.body, self.summary)
 
 
 def selection_topic(snapshot):
@@ -127,6 +132,10 @@ def _stored_vector(row):
         data = json.loads(row.vector_json)
     except (ValueError, TypeError):
         return []
+    return _usable_vector(data)
+
+
+def _usable_vector(data):
     if not isinstance(data, list):
         return []
     try:
@@ -166,7 +175,7 @@ class TopicHistory:
                 self.entries.append(("material_selection", selection.id, topic))
                 self.material_fingerprints[selection.id] = fingerprint_text(topic.headline)
 
-    def compare(self, topic):
+    def compare(self, topic, *, measured_embedding=None):
         # Check actual source anchors and topic wording before consulting local embeddings.
         anchors = self._anchors(topic.urls)
         compatible = set()
@@ -182,18 +191,18 @@ class TopicHistory:
             if repeats:
                 return {"decision": "repeat", "reason": "headline_or_topic_fingerprint",
                         "matched_kind": kind, "matched_id": entity_id}
-        return self._semantic(topic, compatible)
+        return self._semantic(topic, compatible, measured_embedding=measured_embedding)
 
     @staticmethod
     def _anchors(urls):
         return {key for url in urls if isinstance(url, str)
                 and (key := canonical_source_hash(source_url=url, title=None, body_markdown=None))}
 
-    def _semantic(self, topic, compatible):
+    def _semantic(self, topic, compatible, *, measured_embedding=None):
         if not compatible:
             return {"decision": "fresh", "reason": "no_comparable_history", "semantic_checked": False}
-        query = fingerprint_text(_embedding_text(topic.headline, topic.body))
-        if not query or len(query) > 128:
+        query = fingerprint_text(topic.embedding_text)
+        if not query:
             return self._pending("topic_fingerprint_unavailable", len(compatible))
         try:
             # Resolve the current index model without calling its provider.
@@ -201,12 +210,17 @@ class TopicHistory:
         except ConfigurationError:
             return self._pending("embedding_model_unavailable", len(compatible))
         scope = (*self.scope, ContentEmbeddingOrm.model_name == model)
-        cached = self.db.scalars(select(ContentEmbeddingOrm).where(
-            *scope, ContentEmbeddingOrm.text_hash == query).order_by(ContentEmbeddingOrm.entity_id))
         vectors = {}
-        for row in cached:
-            if self._current_fingerprint(row) == query and (vector := _stored_vector(row)):
-                vectors.setdefault(len(vector), vector)
+        if measured_embedding and measured_embedding[0] == model:
+            vector = _usable_vector(measured_embedding[1])
+            if vector:
+                vectors[len(vector)] = vector
+        if not vectors:
+            cached = self.db.scalars(select(ContentEmbeddingOrm).where(
+                *scope, ContentEmbeddingOrm.text_hash == query[:128]).order_by(ContentEmbeddingOrm.entity_id))
+            for row in cached:
+                if self._current_fingerprint(row) == query and (vector := _stored_vector(row)):
+                    vectors.setdefault(len(vector), vector)
         if not vectors:
             return self._pending("candidate_embedding_missing_or_stale", len(compatible))
 
