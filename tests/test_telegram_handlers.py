@@ -223,6 +223,7 @@ def test_cmd_start_web_empty_token_shows_invalid_link(monkeypatch: pytest.Monkey
         {"ok": False, "message": "oops"},
         {"ok": False},
         {"ok": True},
+        {"ok": True, "return_to_embedded_app": True},
     ],
 )
 def test_cmd_start_web_link_outcomes(monkeypatch: pytest.MonkeyPatch, result: dict[str, Any]) -> None:
@@ -237,7 +238,10 @@ def test_cmd_start_web_link_outcomes(monkeypatch: pytest.MonkeyPatch, result: di
     _run(tg_handlers._handle_cmd_start(message, backend=backend, i18n=get_i18n()))
     assert backend.complete_web_link_calls == [{"token": "tok123", "user_id": 10, "username": "u"}]
     assert len(message.answered) == 1
-    if result.get("ok"):
+    if result.get("return_to_embedded_app"):
+        assert message.answered[0]["reply_markup"] is None
+        assert "Return to the app" in message.answered[0]["text"]
+    elif result.get("ok"):
         assert message.answered[0]["reply_markup"] is not None
 
 

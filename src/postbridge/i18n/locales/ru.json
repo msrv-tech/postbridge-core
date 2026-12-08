@@ -61,6 +61,7 @@
   "bot.auth.failed_with_message": "Не удалось завершить вход: {{message}}",
   "bot.auth.failed_generic": "Не удалось завершить вход. Вернитесь на сайт и попробуйте снова.",
   "bot.auth.connected": "Telegram подключён. Вернитесь на сайт, чтобы продолжить.",
+  "bot.auth.embedded_channel_verified": "Аккаунт Telegram подтверждён. Вернитесь в приложение, из которого открыли бота, и выберите канал для публикации.",
   "bot.channel.register_failed": "Не удалось зарегистрировать канал: {{error}}",
   "bot.channel.connected": "Бот добавлен в канал «{{title}}». Откройте Postbridge, чтобы настроить публикацию.",
   "bot.channel.choose_workspace": "Бот добавлен в канал «{{title}}». Выберите рабочее пространство Postbridge, чтобы настроить публикацию.",

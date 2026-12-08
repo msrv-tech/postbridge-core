@@ -61,6 +61,7 @@
   "bot.auth.failed_with_message": "Could not complete sign-in: {{message}}",
   "bot.auth.failed_generic": "Could not complete sign-in. Return to the website and try again.",
   "bot.auth.connected": "Telegram connected. Return to the website to continue.",
+  "bot.auth.embedded_channel_verified": "Telegram account verified. Return to the app that opened this bot and select a channel to publish to.",
   "bot.channel.register_failed": "Could not register the channel: {{error}}",
   "bot.channel.connected": "The bot was added to channel “{{title}}”. Open Postbridge to set up publishing.",
   "bot.channel.choose_workspace": "The bot was added to channel “{{title}}”. Choose a Postbridge workspace to set up publishing.",

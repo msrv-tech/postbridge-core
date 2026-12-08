@@ -181,6 +181,9 @@ async def _handle_cmd_start(message: Message, *, backend: BotBackend, i18n) -> N
                     else:
                         await message.answer(i18n.translate("bot.auth.failed_generic", locale=locale))
                     return
+                if data.get("return_to_embedded_app") is True:
+                    await message.answer(i18n.translate("bot.auth.embedded_channel_verified", locale=locale))
+                    return
                 await _send_web_handoff(
                     message,
                     backend=backend,
