@@ -314,6 +314,13 @@ class VideoAutopilot:
         from postbridge.infrastructure.media_storage import copy_media_object_to_file
         context = []
         selection = self.progress.get("material_selection")
+        if selection and selection.get("subject"):
+            from postbridge.services.material_object_copy import object_storyboard
+
+            on_stage("storyboard")
+            scenes, publication = object_storyboard(selection, options["language"], options["duration_seconds"], allowed)
+            self.progress["publication"] = publication
+            return self.materialize(scenes, options=options, directory=directory, on_stage=on_stage)
         for asset_id in sorted(allowed - {None}) if not selection else ():
             on_stage("analyzing_materials")
             source = directory / f"source-{asset_id}"

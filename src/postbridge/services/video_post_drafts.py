@@ -55,7 +55,9 @@ def prepare_post_draft(session: Session, tenant_id: str, project_id: str, payloa
     origin = {"project_id": project.id, "version": revision.version, "output_asset_id": asset.id, "output_url": url}
     caption = payload.caption
     progress = job.progress_json or {}
-    if selection := progress.get("material_selection"):
+    selection = progress.get("material_selection") or {}
+    subject = selection.get("subject")
+    if selection:
         origin["material_selection_version"] = selection["version"]
     if not automatic_title and (frames := completed_frame_sources(revision, progress)):
         from postbridge.services.material_selections import publication_caption
@@ -71,7 +73,11 @@ def prepare_post_draft(session: Session, tenant_id: str, project_id: str, payloa
     content.language = (revision.production_options or {}).get("language")
     if automatic_title:
         origin["episode_copy"] = True
-    content.body_structured_json = _dump_extra({**_load_extra(content.body_structured_json), "video_origin": origin})
+    extra = {**_load_extra(content.body_structured_json), "video_origin": origin}
+    if subject:
+        extra["material_object_id"] = subject["id"]
+        extra["material_record_url"] = subject["record_url"]
+    content.body_structured_json = _dump_extra(extra)
     receipt = VideoPostDraftOrm(id=str(uuid4()), tenant_id=tenant_id, revision_id=revision.id,
                                content_item_id=content.id, caption=payload.caption)
     session.add(receipt)

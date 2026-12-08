@@ -1,0 +1,501 @@
+{
+  "synthetic-objects": {
+    "probe_id": "f5ebba67-6b02-5d91-a46a-6713a37fbbfd",
+    "search": {
+      "version": "material_mcp_probe.v2",
+      "op": "search",
+      "tenant_id": "1a258d30-9d79-4fe9-97a3-713ba7daa8ae",
+      "source_task_id": "57438dd0-f2c5-596b-9063-aac1506b0668",
+      "source_revision": "96e52f4d1e9779f166d27fe6777ddddcbb1f5216a856387b9e4c61ddf18c3470",
+      "occurrence": {
+        "kind": "material_run",
+        "run_id": "4b9792be-c656-413f-a4c7-f37c2462283c"
+      },
+      "source_id": "mcp:67540b66-c237-40f3-aa3d-2f6dcbc24f0f",
+      "query_slot": {
+        "phase": "first",
+        "index": 0
+      },
+      "deadline_at_ms": 1796725510000
+    },
+    "asset": {
+      "version": "material_mcp_probe.v2",
+      "op": "asset",
+      "tenant_id": "1a258d30-9d79-4fe9-97a3-713ba7daa8ae",
+      "source_task_id": "57438dd0-f2c5-596b-9063-aac1506b0668",
+      "source_revision": "96e52f4d1e9779f166d27fe6777ddddcbb1f5216a856387b9e4c61ddf18c3470",
+      "occurrence": {
+        "kind": "material_run",
+        "run_id": "4b9792be-c656-413f-a4c7-f37c2462283c"
+      },
+      "source_id": "mcp:67540b66-c237-40f3-aa3d-2f6dcbc24f0f",
+      "query_slot": {
+        "phase": "first",
+        "index": 0
+      },
+      "deadline_at_ms": 1796725510000,
+      "asset_ref": "8f6a83da1ea234d1301e50c1c2bbfc8757db2b8c1452849430bdb003d758b774"
+    },
+    "readback": {
+      "version": "material_mcp_probe.v2",
+      "tenant_id": "1a258d30-9d79-4fe9-97a3-713ba7daa8ae",
+      "source_task_id": "57438dd0-f2c5-596b-9063-aac1506b0668",
+      "source_revision": "96e52f4d1e9779f166d27fe6777ddddcbb1f5216a856387b9e4c61ddf18c3470",
+      "occurrence": {
+        "kind": "material_run",
+        "run_id": "4b9792be-c656-413f-a4c7-f37c2462283c"
+      },
+      "source_id": "mcp:67540b66-c237-40f3-aa3d-2f6dcbc24f0f",
+      "query_slot": {
+        "phase": "first",
+        "index": 0
+      }
+    },
+    "search_result": {
+      "version": "material_mcp_probe.v2",
+      "probe_id": "f5ebba67-6b02-5d91-a46a-6713a37fbbfd",
+      "status": "ok",
+      "candidates": [
+        {
+          "version": "material_candidate.v2",
+          "record_id": "vase-41",
+          "record_url": "https://craft-catalogue.example/records/vase-41",
+          "title": "Blue-glazed vessel",
+          "creator": "M. Example",
+          "object_type": "vessel",
+          "date": {
+            "text": "ca. 1880–1895",
+            "start_year": 1880,
+            "end_year": 1895,
+            "precision": "range",
+            "evidence": {
+              "url": "https://craft-catalogue.example/public-data/vase-41.json",
+              "pointer": "/date/display",
+              "value": "ca. 1880–1895"
+            }
+          },
+          "place": null,
+          "facts": [
+            {
+              "kind": "title",
+              "value": "Blue-glazed vessel",
+              "evidence": {
+                "url": "https://craft-catalogue.example/public-data/vase-41.json",
+                "pointer": "/title",
+                "value": "Blue-glazed vessel"
+              }
+            },
+            {
+              "kind": "creator",
+              "value": "M. Example",
+              "evidence": {
+                "url": "https://craft-catalogue.example/public-data/vase-41.json",
+                "pointer": "/creator/name",
+                "value": "M. Example"
+              }
+            }
+          ],
+          "files": [
+            {
+              "file_id": "image-0",
+              "image_url": "https://craft-catalogue.example/open-media/vase-41-0.jpg",
+              "asset_ref": "8f6a83da1ea234d1301e50c1c2bbfc8757db2b8c1452849430bdb003d758b774",
+              "media_type": "image/jpeg",
+              "credit": "M. Example, fixture catalogue",
+              "license_url": "https://creativecommons.org/licenses/by/4.0",
+              "rights_evidence": {
+                "url": "https://craft-catalogue.example/public-data/vase-41.json",
+                "pointer": "/images/0/license",
+                "value": "https://creativecommons.org/licenses/by/4.0"
+              },
+              "file_ref": "95c82ee035a641ed75b01e93c9e343969a21d1f0b9bf1dc0d4d13164ae8a7550"
+            },
+            {
+              "file_id": "image-secondary",
+              "image_url": "https://craft-catalogue.example/open-media/vase-41-secondary.jpg",
+              "asset_ref": "9d22065f72148caa25f1188d85ae9fe65c844d9267305048e3e6c58fa8d81315",
+              "media_type": "image/jpeg",
+              "credit": "M. Example, fixture catalogue",
+              "license_url": "https://creativecommons.org/licenses/by/4.0",
+              "rights_evidence": {
+                "url": "https://craft-catalogue.example/public-data/vase-41.json",
+                "pointer": "/images/1/license",
+                "value": "https://creativecommons.org/licenses/by/4.0"
+              },
+              "file_ref": "17d44d015e7fee412773e6b8c937f138f9c4729bb86209f31b390261d400dd7b"
+            }
+          ],
+          "record_ref": "191f618ef005c91d51297f995b6668b14eda0796a07cb58179b0d9c6e52838c5"
+        }
+      ]
+    },
+    "context_response": {
+      "tenant_id": "1a258d30-9d79-4fe9-97a3-713ba7daa8ae",
+      "source_task_id": "57438dd0-f2c5-596b-9063-aac1506b0668",
+      "current_source_revision": "96e52f4d1e9779f166d27fe6777ddddcbb1f5216a856387b9e4c61ddf18c3470",
+      "source_descriptor": {
+        "version": "material_mcp_probe.v2",
+        "installation_revision": 5,
+        "evidence_profile_id": "synthetic-objects.fixture.v1",
+        "search": {
+          "tool": "find_object",
+          "constants": {},
+          "bindings": {
+            "query": "query",
+            "limit": "limit"
+          },
+          "result_items_pointer": "/collection/results",
+          "projection": {
+            "record_id": "/accession"
+          },
+          "fingerprint": "61693157731453f4d1587e38e2053b4c229958d334234fece8fc3f0203ab0f22"
+        },
+        "record": {
+          "tool": "catalogue_object",
+          "constants": {},
+          "id_argument": "accession",
+          "projection": {
+            "record_id": "/accession",
+            "title": "/header/title",
+            "creator": "/artist",
+            "date": "/work/date",
+            "files": "/open_images"
+          },
+          "fingerprint": "c3fe934f1f56864d24c7a426facf206a687812c7ac7fe564251e62f5a177b48b"
+        }
+      },
+      "approved_query_values": {
+        "query": "glazed vessels",
+        "limit": 4
+      },
+      "occurrence_expires_at_ms": 1796725590000,
+      "channel_id": "synthetic-editorial-channel",
+      "source_actor_id": "example-owner",
+      "occurrence": {
+        "kind": "material_run",
+        "run_id": "4b9792be-c656-413f-a4c7-f37c2462283c"
+      },
+      "active_probe": {
+        "probe_id": "f5ebba67-6b02-5d91-a46a-6713a37fbbfd",
+        "ordinal": 0,
+        "deadline_at_ms": 1796725510000
+      }
+    },
+    "receipt_digests": {
+      "search": "09339303a26e632a6e9e142844ab9277553990e44716d6d9c1c56cc33014b3aa",
+      "asset": "5e9584c636ef2923e097b996219295fe0583643aa6c9721a5d7d0bb8e3b637de"
+    },
+    "occurrence_error": {
+      "version": "material_mcp_probe.v2",
+      "probe_id": "f5ebba67-6b02-5d91-a46a-6713a37fbbfd",
+      "scope": "occurrence",
+      "code": "MATERIAL_PROBE_STALE"
+    },
+    "source_error": {
+      "version": "material_mcp_probe.v2",
+      "probe_id": "f5ebba67-6b02-5d91-a46a-6713a37fbbfd",
+      "scope": "source",
+      "code": "MATERIAL_PROBE_SOURCE_BACKOFF"
+    },
+    "asset_headers": {
+      "content-type": "image/jpeg",
+      "content-length": 2048,
+      "x-material-sha256": "d58c5dc0ae125d1146017a0aca7f9b1fbfcdeaa9d55817ca83f43c4a0eda8456"
+    },
+    "planning_vector": {
+      "providers": [
+        "mcp:67540b66-c237-40f3-aa3d-2f6dcbc24f0f",
+        "the_met"
+      ],
+      "first_topic": "Glazed vessels from the craft collection",
+      "first_queries": [
+        "glazed vessels"
+      ],
+      "queries": [
+        "stoneware",
+        "ceramic bowls"
+      ]
+    }
+  },
+  "synthetic-archive": {
+    "probe_id": "737b1167-9e0f-50f6-92d9-1c938e7fa3c9",
+    "search": {
+      "version": "material_mcp_probe.v2",
+      "op": "search",
+      "tenant_id": "1a258d30-9d79-4fe9-97a3-713ba7daa8ae",
+      "source_task_id": "07ef73a7-3f17-59c3-bafa-a24a120c5b93",
+      "source_revision": "6cd89bffa0578b23f8bfb46140bd34cb35168dec9594846d980c71e1e7667a46",
+      "occurrence": {
+        "kind": "ready_buffer",
+        "consumer_task_id": "155517b4-8246-4565-86aa-89afb37c2015",
+        "lease_until_ms": 1796725540000,
+        "policy_hash": "7777777777777777777777777777777777777777777777777777777777777777",
+        "refill_ticket_id": "4badbb72-516a-41f2-bec0-6c8c0dcc3330",
+        "policy_epoch": "23843f4c-9a47-4f16-8411-e244c31e035e"
+      },
+      "source_id": "mcp:003ba62a-46fb-4b79-97f1-a9cd8320054c",
+      "query_slot": {
+        "phase": "regular",
+        "index": 0
+      },
+      "deadline_at_ms": 1796725510000
+    },
+    "asset": {
+      "version": "material_mcp_probe.v2",
+      "op": "asset",
+      "tenant_id": "1a258d30-9d79-4fe9-97a3-713ba7daa8ae",
+      "source_task_id": "07ef73a7-3f17-59c3-bafa-a24a120c5b93",
+      "source_revision": "6cd89bffa0578b23f8bfb46140bd34cb35168dec9594846d980c71e1e7667a46",
+      "occurrence": {
+        "kind": "ready_buffer",
+        "consumer_task_id": "155517b4-8246-4565-86aa-89afb37c2015",
+        "lease_until_ms": 1796725540000,
+        "policy_hash": "7777777777777777777777777777777777777777777777777777777777777777",
+        "refill_ticket_id": "4badbb72-516a-41f2-bec0-6c8c0dcc3330",
+        "policy_epoch": "23843f4c-9a47-4f16-8411-e244c31e035e"
+      },
+      "source_id": "mcp:003ba62a-46fb-4b79-97f1-a9cd8320054c",
+      "query_slot": {
+        "phase": "regular",
+        "index": 0
+      },
+      "deadline_at_ms": 1796725510000,
+      "asset_ref": "b40e2db5bbf5244aad74e9fcd5e57a2b5a9cdfc852174e65263deb30944d84e6"
+    },
+    "readback": {
+      "version": "material_mcp_probe.v2",
+      "tenant_id": "1a258d30-9d79-4fe9-97a3-713ba7daa8ae",
+      "source_task_id": "07ef73a7-3f17-59c3-bafa-a24a120c5b93",
+      "source_revision": "6cd89bffa0578b23f8bfb46140bd34cb35168dec9594846d980c71e1e7667a46",
+      "occurrence": {
+        "kind": "ready_buffer",
+        "consumer_task_id": "155517b4-8246-4565-86aa-89afb37c2015",
+        "lease_until_ms": 1796725540000,
+        "policy_hash": "7777777777777777777777777777777777777777777777777777777777777777",
+        "refill_ticket_id": "4badbb72-516a-41f2-bec0-6c8c0dcc3330",
+        "policy_epoch": "23843f4c-9a47-4f16-8411-e244c31e035e"
+      },
+      "source_id": "mcp:003ba62a-46fb-4b79-97f1-a9cd8320054c",
+      "query_slot": {
+        "phase": "regular",
+        "index": 0
+      }
+    },
+    "search_result": {
+      "version": "material_mcp_probe.v2",
+      "probe_id": "737b1167-9e0f-50f6-92d9-1c938e7fa3c9",
+      "status": "ok",
+      "candidates": [
+        {
+          "version": "material_candidate.v2",
+          "record_id": "archive-1936-11",
+          "record_url": "https://historical-photographs.example/records/archive-1936-11",
+          "title": "City Market, 1936",
+          "creator": "M. Example",
+          "object_type": "historical photograph",
+          "date": {
+            "text": "1936",
+            "start_year": 1936,
+            "end_year": 1936,
+            "precision": "exact",
+            "evidence": {
+              "url": "https://historical-photographs.example/public-data/archive-1936-11.json",
+              "pointer": "/date/display",
+              "value": "1936"
+            }
+          },
+          "place": {
+            "label": "Example City",
+            "evidence": {
+              "url": "https://historical-photographs.example/public-data/archive-1936-11.json",
+              "pointer": "/place/name",
+              "value": "Example City"
+            }
+          },
+          "facts": [
+            {
+              "kind": "title",
+              "value": "City Market, 1936",
+              "evidence": {
+                "url": "https://historical-photographs.example/public-data/archive-1936-11.json",
+                "pointer": "/title",
+                "value": "City Market, 1936"
+              }
+            },
+            {
+              "kind": "creator",
+              "value": "M. Example",
+              "evidence": {
+                "url": "https://historical-photographs.example/public-data/archive-1936-11.json",
+                "pointer": "/creator/name",
+                "value": "M. Example"
+              }
+            }
+          ],
+          "files": [
+            {
+              "file_id": "image-0",
+              "image_url": "https://historical-photographs.example/open-media/archive-1936-11-0.jpg",
+              "asset_ref": "b40e2db5bbf5244aad74e9fcd5e57a2b5a9cdfc852174e65263deb30944d84e6",
+              "media_type": "image/jpeg",
+              "credit": "M. Example, fixture catalogue",
+              "license_url": "https://creativecommons.org/licenses/by/4.0",
+              "rights_evidence": {
+                "url": "https://historical-photographs.example/public-data/archive-1936-11.json",
+                "pointer": "/images/0/license",
+                "value": "https://creativecommons.org/licenses/by/4.0"
+              },
+              "file_ref": "fb5e866bcaaa52898029afe403706684418c73329cd01d88cd12bab99ba122f8"
+            },
+            {
+              "file_id": "image-1",
+              "image_url": "https://historical-photographs.example/open-media/archive-1936-11-1.jpg",
+              "asset_ref": "aeb3292ca49817ae3c57f928127eed4e38d3523da1236e5a1b07b56162741c42",
+              "media_type": "image/jpeg",
+              "credit": "M. Example, fixture catalogue",
+              "license_url": "https://creativecommons.org/licenses/by/4.0",
+              "rights_evidence": {
+                "url": "https://historical-photographs.example/public-data/archive-1936-11.json",
+                "pointer": "/images/1/license",
+                "value": "https://creativecommons.org/licenses/by/4.0"
+              },
+              "file_ref": "f5b7d8f9ddce80d1e3e3424b2a6473e0fd8a1fd992e530d138ade4385e0903a4"
+            },
+            {
+              "file_id": "image-2",
+              "image_url": "https://historical-photographs.example/open-media/archive-1936-11-2.jpg",
+              "asset_ref": "1ca2e9d3e331fa8d24c3a404c8e229d8f2a96435d25844cb6f5fe4aba6889b33",
+              "media_type": "image/jpeg",
+              "credit": "M. Example, fixture catalogue",
+              "license_url": "https://creativecommons.org/licenses/by/4.0",
+              "rights_evidence": {
+                "url": "https://historical-photographs.example/public-data/archive-1936-11.json",
+                "pointer": "/images/2/license",
+                "value": "https://creativecommons.org/licenses/by/4.0"
+              },
+              "file_ref": "f30259a2ae85af933e0f7929c8809ab5b5da714bdbd8e55d6b7af095fda3d876"
+            }
+          ],
+          "record_ref": "30c3887834d3ef8bf2b315f8792c46a392f8501d82825dd22f7cc0062dea9cc4"
+        }
+      ]
+    },
+    "context_response": {
+      "tenant_id": "1a258d30-9d79-4fe9-97a3-713ba7daa8ae",
+      "source_task_id": "07ef73a7-3f17-59c3-bafa-a24a120c5b93",
+      "current_source_revision": "6cd89bffa0578b23f8bfb46140bd34cb35168dec9594846d980c71e1e7667a46",
+      "source_descriptor": {
+        "version": "material_mcp_probe.v2",
+        "installation_revision": 5,
+        "evidence_profile_id": "synthetic-archive.fixture.v1",
+        "search": {
+          "tool": "list_photographs",
+          "constants": {
+            "town": "Example City"
+          },
+          "bindings": {
+            "term": "query",
+            "exact_year": "year_from",
+            "count": "limit"
+          },
+          "result_items_pointer": "/photos",
+          "projection": {
+            "record_id": "/identifier",
+            "title": "/caption/title",
+            "place": "/origin/place",
+            "date": "/origin/date",
+            "files": "/files"
+          },
+          "fingerprint": "b7554b0b098d9f45f23459b3d96844270c7b1ba59b1ad2bcaed28ab72867fb2b"
+        }
+      },
+      "approved_query_values": {
+        "query": "city market",
+        "places": [
+          "Example City"
+        ],
+        "year_from": 1936,
+        "year_to": 1936,
+        "limit": 6
+      },
+      "occurrence_expires_at_ms": 1796725540000,
+      "channel_id": "synthetic-editorial-channel",
+      "source_actor_id": "example-owner",
+      "consumer_actor_id": "example-editor",
+      "occurrence": {
+        "kind": "ready_buffer",
+        "consumer_task_id": "155517b4-8246-4565-86aa-89afb37c2015",
+        "lease_until_ms": 1796725540000,
+        "policy_hash": "7777777777777777777777777777777777777777777777777777777777777777",
+        "refill_ticket_id": "4badbb72-516a-41f2-bec0-6c8c0dcc3330",
+        "policy_epoch": "23843f4c-9a47-4f16-8411-e244c31e035e"
+      },
+      "active_probe": {
+        "probe_id": "737b1167-9e0f-50f6-92d9-1c938e7fa3c9",
+        "ordinal": 0,
+        "deadline_at_ms": 1796725510000
+      }
+    },
+    "broker_delivery": {
+      "task_id": "155517b4-8246-4565-86aa-89afb37c2015",
+      "tenant_id": "1a258d30-9d79-4fe9-97a3-713ba7daa8ae",
+      "refill_ticket_id": "4badbb72-516a-41f2-bec0-6c8c0dcc3330"
+    },
+    "receipt_digests": {
+      "search": "5d98f7a8bebe463df23d7054cb83a87d4aa52b3b1981e52b154e7ed12b50960a",
+      "asset": "6a48813dcc6eaa8d8b4db9719bc7f2ce9ac1d10f345a21e5196952d2efd09b37"
+    },
+    "occurrence_error": {
+      "version": "material_mcp_probe.v2",
+      "probe_id": "737b1167-9e0f-50f6-92d9-1c938e7fa3c9",
+      "scope": "occurrence",
+      "code": "MATERIAL_PROBE_STALE"
+    },
+    "source_error": {
+      "version": "material_mcp_probe.v2",
+      "probe_id": "737b1167-9e0f-50f6-92d9-1c938e7fa3c9",
+      "scope": "source",
+      "code": "MATERIAL_PROBE_SOURCE_BACKOFF"
+    },
+    "asset_headers": {
+      "content-type": "image/jpeg",
+      "content-length": 2048,
+      "x-material-sha256": "bd676b8b9a7ac1455302de39e834bde6966a638506e85a1e82c2dcfe066db545"
+    },
+    "planning_vector": {
+      "queries": [
+        "city market",
+        "main square"
+      ],
+      "ready_sources": [
+        {
+          "source_id": "mcp:003ba62a-46fb-4b79-97f1-a9cd8320054c",
+          "query": "city market"
+        },
+        {
+          "source_id": "mcp:003ba62a-46fb-4b79-97f1-a9cd8320054c",
+          "query": "city market"
+        },
+        {
+          "source_id": "wikimedia_commons",
+          "query": "city market"
+        },
+        {
+          "source_id": "wikimedia_commons",
+          "query": "main square"
+        }
+      ],
+      "max_attempts": 2,
+      "effective_prefix": [
+        {
+          "source_id": "mcp:003ba62a-46fb-4b79-97f1-a9cd8320054c",
+          "query": "city market"
+        },
+        {
+          "source_id": "wikimedia_commons",
+          "query": "city market"
+        }
+      ]
+    }
+  }
+}

@@ -4,7 +4,8 @@ import json
 import re
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Body, Depends, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
@@ -44,6 +45,7 @@ from postbridge.agent.storage import (
 )
 from postbridge.api.service_auth import require_service_tenant
 from postbridge.db import get_db_session
+from postbridge.domain.errors import PostbridgeError
 from postbridge.models.domain import ReviewQueueItemOrm
 from postbridge.observability.logging import log_review_item_resolved
 from postbridge.observability.metrics import inc_agent_review_item_resolved
@@ -392,6 +394,34 @@ def _agent_policy_public_dict(row) -> dict[str, Any]:
 def list_material_catalogues(_tenant_id: str = Depends(require_service_tenant)):
     from postbridge.integrations.material_catalogues import catalogue_options
     return {"items": catalogue_options()}
+
+
+@router.post("/internal/service/agent/tasks/{task_id}/material-probe-context/{probe_id}", include_in_schema=False)
+def read_material_probe_context(
+    task_id: str,
+    probe_id: str,
+    request: Request,
+    body: Any = Body(),
+    session: Session = Depends(get_db_session),
+):
+    from postbridge.integrations.material_mcp import OCCURRENCE_ERRORS, VERSION, OccurrenceStopped
+    from postbridge.services.material_mcp_context import probe_context
+
+    settings = get_settings()
+    headers = {"Cache-Control": "no-store"}
+    try:
+        if settings.postbridge_app_mode != "saas" or not settings.core_service_token:
+            raise OccurrenceStopped("MATERIAL_PROBE_UNAUTHORIZED")
+        try:
+            tenant_id = require_service_tenant(request)
+        except PostbridgeError as exc:
+            code = ("MATERIAL_PROBE_UNAUTHORIZED" if exc.code == "AUTH_UNAUTHORIZED"
+                    else "MATERIAL_PROBE_INVALID_CONTEXT")
+            raise OccurrenceStopped(code) from None
+        return JSONResponse(probe_context(session, tenant_id, task_id, probe_id, body), headers=headers)
+    except OccurrenceStopped as exc:
+        return JSONResponse({"version": VERSION, "probe_id": probe_id, "scope": "occurrence", "code": exc.code},
+                            status_code=OCCURRENCE_ERRORS[exc.code], headers=headers)
 
 
 @router.post("/internal/service/agent/tasks", include_in_schema=False)

@@ -34,6 +34,7 @@ class Topic:
     year: int | None = None
     urls: tuple[str, ...] = ()
     summary: str = ""
+    object_id: str | None = None
 
     @property
     def embedding_text(self):
@@ -41,8 +42,10 @@ class Topic:
 
 
 def selection_topic(snapshot):
-    return Topic(snapshot["topic"], place=snapshot.get("place", ""), year=snapshot.get("year"),
-                 urls=tuple(frame["record_url"] for frame in snapshot["frames"] if frame.get("record_url")))
+    subject = snapshot.get("subject") or {}
+    return Topic(snapshot["topic"], place=snapshot.get("place") or "", year=snapshot.get("year"),
+                 urls=tuple(frame["record_url"] for frame in snapshot["frames"] if frame.get("record_url")),
+                 object_id=subject.get("id"))
 
 
 def lock_channel(db, tenant_id, channel_id):
@@ -119,8 +122,15 @@ def _channel_material(db, tenant_id, channel_id):
     reservation = and_(current_buffer, ~release.exists())
     active_release = release.where(or_(ReadyReleaseOrm.status.in_(("preparing", "ready", "claimed")),
         and_(ReadyReleaseOrm.status == "materials_ready", ReadyReleaseBufferOrm.active.is_(True)))).exists()
+    ordinary_probe = select(AgentRunOrm.id).join(AgentTaskOrm, AgentTaskOrm.id == AgentRunOrm.agent_task_id).where(
+        AgentRunOrm.id == MaterialSelectionOrm.id, AgentRunOrm.tenant_id == tenant_id,
+        AgentRunOrm.channel_id == channel_id, AgentRunOrm.graph_name == "material_selection",
+        AgentRunOrm.status == "completed", AgentTaskOrm.tenant_id == tenant_id,
+        AgentTaskOrm.channel_id == channel_id, AgentTaskOrm.status == "active",
+        MaterialSelectionOrm.snapshot["topic_novelty"]["channel_id"].as_string() == channel_id,
+        MaterialSelectionOrm.snapshot["buffer_search"]["task_id"].as_string().is_(None)).exists()
     return db.scalars(select(MaterialSelectionOrm).where(MaterialSelectionOrm.tenant_id == tenant_id,
-        or_(active_release, reservation, consumed)))
+        or_(active_release, reservation, consumed, ordinary_probe)))
 
 
 def _embedding_text(headline, body, summary=None):
@@ -159,8 +169,9 @@ class TopicHistory:
         self.material_fingerprints = {}
         for content in _channel_content(db, tenant_id, channel_id):
             extra = _load_extra(content.body_structured_json)
-            url = extra.get("link_url")
-            topic = Topic(content.title or "", content.body_markdown or "", urls=(url,) if url else ())
+            url = extra.get("material_record_url") or extra.get("link_url")
+            topic = Topic(content.title or "", content.body_markdown or "", urls=(url,) if url else (),
+                          object_id=extra.get("material_object_id"))
             self.entries.append(("content_item", content.id, topic))
             self.embedding_fingerprints[("content_item", content.id)] = fingerprint_text(_embedding_text(topic.headline, topic.body))
         for row in db.scalars(select(ContentCandidateOrm).where(ContentCandidateOrm.tenant_id == tenant_id,
@@ -180,8 +191,12 @@ class TopicHistory:
         anchors = self._anchors(topic.urls)
         compatible = set()
         for kind, entity_id, prior in self.entries:
+            if topic.object_id and topic.object_id == prior.object_id:
+                return {"decision": "repeat", "reason": "catalogue_object", "matched_kind": kind, "matched_id": entity_id}
             if anchors.intersection(self._anchors(prior.urls)):
                 return {"decision": "repeat", "reason": "source_fingerprint", "matched_kind": kind, "matched_id": entity_id}
+            if topic.object_id:
+                continue
             if ((topic.year and prior.year and topic.year != prior.year) or
                 (topic.place and prior.place and normalize_text(topic.place) != normalize_text(prior.place))):
                 continue
@@ -191,6 +206,8 @@ class TopicHistory:
             if repeats:
                 return {"decision": "repeat", "reason": "headline_or_topic_fingerprint",
                         "matched_kind": kind, "matched_id": entity_id}
+        if topic.object_id:
+            return {"decision": "fresh", "reason": "new_catalogue_object", "semantic_checked": False}
         return self._semantic(topic, compatible, measured_embedding=measured_embedding)
 
     @staticmethod

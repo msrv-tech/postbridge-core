@@ -17,8 +17,10 @@ export const updateCustomMcpConnector = (workspaceId, id, data) =>
   write(connectorPath(workspaceId, id), 'PATCH', data)
 export const discoverCustomMcpTools = (workspaceId, { id, revision }) =>
   write(`${connectorPath(workspaceId, id)}/discover`, 'POST', { revision })
-export const approveCustomMcpTools = (workspaceId, { id, revision }, audience, tools) =>
-  write(`${connectorPath(workspaceId, id)}/approval`, 'PUT', { revision, enabled: true, audience, tools })
+export const approveCustomMcpTools = (workspaceId, { id, revision }, audience, tools, materialProfile) =>
+  write(`${connectorPath(workspaceId, id)}/approval`, 'PUT', {
+    revision, enabled: true, audience, tools, material_profile: materialProfile,
+  })
 export const disableCustomMcpConnector = (workspaceId, { id, revision }) =>
   write(`${connectorPath(workspaceId, id)}/disable`, 'POST', { revision })
 export const removeCustomMcpConnector = (workspaceId, { id, revision }) =>

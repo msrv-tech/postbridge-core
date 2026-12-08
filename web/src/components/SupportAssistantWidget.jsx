@@ -1,4 +1,6 @@
 import PlatformLogo from './PlatformLogo'
+import MaterialSelectionRules from './MaterialSelectionRules'
+import MaterialScheduleSources, { hasScheduledMcp, unavailableMaterialSourceCount } from './MaterialScheduleSources'
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { askSupportAssistant, askGeneralSupport, applyAssistantVideoAction, readAssistantAction } from '../adapters/supportAssistant'
@@ -162,7 +164,12 @@ export default function SupportAssistantWidget({ workspaceId }) {
       if (!active) return
       setAnswer(response)
       setConversationId(response.conversation_id || '')
-    }).catch((e) => { if (active) setError(e.message) })
+    }).catch((e) => {
+      if (active) {
+        setAnswer(null)
+        setError(e.message)
+      }
+    })
       .finally(() => { if (active) { setLoading(false); setPendingCard('') } })
     return () => { active = false }
   }, [pendingCard, contextKey])
@@ -332,7 +339,22 @@ export default function SupportAssistantWidget({ workspaceId }) {
       setAnswer((old) => ({ ...old, content_result: result.content_result, video_action: { ...old.video_action, status: 'applied' } }))
       window.dispatchEvent(new CustomEvent('postbridge-video-schedules-updated', { detail: { workspaceId } }))
       if (result.video_update) window.dispatchEvent(new CustomEvent('postbridge-video-updated', { detail: { workspaceId, ...result.video_update } }))
-      if (isSafeWorkspaceRoute(workspaceId, result.route)) navigate(result.route)
+      const { id, summary } = answer.video_action
+      if (summary.material_schedule) {
+        window.dispatchEvent(new CustomEvent('postbridge-agent-tasks-updated', { detail: { workspaceId } }))
+      }
+      if (!isSafeWorkspaceRoute(workspaceId, result.route)) return
+      if (summary.material_schedule && summary.material_settings) {
+        const route = new URL(result.route, window.location.origin)
+        route.searchParams.set('assistant_card', id)
+        if (route.pathname === location.pathname && route.search === location.search && route.hash === location.hash) {
+          setPendingCard(String(id))
+        } else {
+          navigate(route.pathname + route.search + route.hash)
+        }
+      } else {
+        navigate(result.route)
+      }
     } catch (e) { if (contextRef.current === requestContext) setError(e.message) }
     finally { if (contextRef.current === requestContext) setLoading(false) }
   }
@@ -364,6 +386,25 @@ export default function SupportAssistantWidget({ workspaceId }) {
   }
 
   const videoEditPreview = isVideoEditPreviewCard(answer?.video_action)
+  const materialSummary = answer?.video_action?.summary
+  const materialSettings = materialSummary?.material_settings
+  const materialRules = materialSummary?.effective_material_rules
+  const scheduledMcp = materialSummary?.material_schedule && hasScheduledMcp(materialSettings)
+  const materialCardId = scheduledMcp ? answer.video_action.id : null
+
+  useEffect(() => {
+    if (!materialCardId || loading || hidden || collapsed) return undefined
+    const refresh = () => setPendingCard(String(materialCardId))
+    const afterUpdate = (event) => {
+      if (event.detail?.workspaceId === workspaceId) refresh()
+    }
+    window.addEventListener('focus', refresh)
+    window.addEventListener(customMcpSourcesUpdatedEvent, afterUpdate)
+    return () => {
+      window.removeEventListener('focus', refresh)
+      window.removeEventListener(customMcpSourcesUpdatedEvent, afterUpdate)
+    }
+  }, [materialCardId, workspaceId, contextKey, loading, hidden, collapsed])
   const actionRoute = videoEditPreview ? '' : assistantActionRoute(workspaceId, answer)
   const widgetStyle = position ? { left: `${position.x}px`, top: `${position.y}px`, right: 'auto', bottom: 'auto' } : undefined
   const startDrag = (event) => {
@@ -431,7 +472,7 @@ export default function SupportAssistantWidget({ workspaceId }) {
             <button type="button" className={`btn btn-small${mode === 'support' ? '' : ' btn-secondary'}`} aria-pressed={mode === 'support'} disabled={loading} onClick={() => setMode('support')}>{t('assistant.mode.support')}</button>
             {workspaceId && <button type="button" className={`btn btn-small${mode === 'generation' ? '' : ' btn-secondary'}`} aria-pressed={mode === 'generation'} disabled={loading} onClick={() => setMode('generation')}>{t('assistant.mode.generation')}</button>}
           </div>
-          {answer?.message ? (
+          {scheduledMcp ? null : answer?.message ? (
             <>
               <p className="support-assistant-answer">{answer.message}</p>
               {answer.source?.name && answer.source?.domain && <p className="muted assistant-custom-mcp-source">
@@ -454,11 +495,15 @@ export default function SupportAssistantWidget({ workspaceId }) {
             {answer.video_action.summary.version && <p>{t('video.version', { version: answer.video_action.summary.version })}</p>}
             {answer.video_action.summary.material_schedule ? <>
               <p>{answer.video_action.summary.schedule_cron ? `${answer.video_action.summary.schedule_cron} · ${answer.video_action.summary.timezone}` : t('materialSelection.once')}</p>
-              {answer.video_action.summary.material_settings && <>
-                <p>{t('materialSelection.catalogue', { provider: (answer.video_action.summary.material_providers || []).join(" → ") })}</p>
-                <p>{[...answer.video_action.summary.material_settings.queries, ...answer.video_action.summary.material_settings.places].join(' · ')}</p>
-                {(answer.video_action.summary.material_settings.year_from > 1 || answer.video_action.summary.material_settings.year_to < 9999) && <p>{answer.video_action.summary.material_settings.year_from}–{answer.video_action.summary.material_settings.year_to}</p>}
-                {answer.video_action.summary.material_settings.first_topic && <p>{answer.video_action.summary.material_settings.first_topic}</p>}
+              {materialSettings && <>
+                <MaterialScheduleSources source={materialSettings} labels={materialSummary.material_providers}
+                  workspaceId={workspaceId} actorId={actorId} />
+                <p>{[...(materialSettings.queries || []), ...(materialSettings.places || [])].join(' · ')}</p>
+                {materialRules?.material_type !== 'catalogued_object' &&
+                  (materialSettings.year_from > 1 || materialSettings.year_to < 9999) &&
+                  <p>{materialSettings.year_from}–{materialSettings.year_to}</p>}
+                {materialSettings.first_topic && <p>{materialSettings.first_topic}</p>}
+                <MaterialSelectionRules rules={materialRules} source={materialSettings} />
               </>}
               {answer.video_action.summary.material_source && <p>{t('materialSelection.source', { source: answer.video_action.summary.material_source })} · {t(`videoVoice.language.${answer.video_action.summary.language}`)}</p>}
               {answer.video_action.summary.material_source && <p>{t('videoSchedule.draftOnly')}</p>}
@@ -508,7 +553,8 @@ export default function SupportAssistantWidget({ workspaceId }) {
                   <figcaption>{item.name}</figcaption>
                 </figure>)}
               </> : <><p>{answer.video_action.summary.caption}</p><p>{t('videoAssistant.draftHint')}</p></>}
-            <button type="button" className="btn" disabled={loading || answer.video_action.status === 'applied'} onClick={applyVideoCard}>{t(answer.video_action.status === 'applied' ? 'videoAssistant.applied' : `videoAssistant.apply.${answer.video_action.kind}`)}</button>
+            <button type="button" className="btn" disabled={loading || answer.video_action.status === 'applied' || unavailableMaterialSourceCount(materialSettings) > 0}
+              onClick={applyVideoCard}>{t(answer.video_action.status === 'applied' ? 'videoAssistant.applied' : `videoAssistant.apply.${answer.video_action.kind}`)}</button>
           </div>}
           {answer?.content_result && <div className="assistant-content-result" aria-live="polite">
             <p>{answer.content_result.text}</p>

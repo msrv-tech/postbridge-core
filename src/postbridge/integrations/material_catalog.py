@@ -2,10 +2,61 @@
 from dataclasses import dataclass
 from html import unescape
 import re
-from typing import Protocol
+from typing import Literal, Protocol
 from unicodedata import normalize
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
+
+
+class CatalogueDate(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    text: str = Field(min_length=1, max_length=120)
+    start_year: int | None = Field(default=None, ge=-12000, le=9999)
+    end_year: int | None = Field(default=None, ge=-12000, le=9999)
+    precision: Literal["exact", "range", "approximate", "stated"]
+
+    @model_validator(mode="after")
+    def ordered(self):
+        if self.start_year is not None and self.end_year is not None and self.start_year > self.end_year:
+            raise ValueError("Catalogue date bounds are inverted")
+        return self
+
+
+class CatalogueSubject(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: str = Field(min_length=1, max_length=120)
+    record_url: str
+    title: str = Field(min_length=1, max_length=220)
+    object_type: str = Field(min_length=1, max_length=100)
+    creator: str | None = Field(default=None, max_length=150)
+    date: CatalogueDate
+    fact_source_url: str
+    medium: str | None = Field(default=None, max_length=150)
+
+
+def stated_date(text, start, end):
+    """Retain the institution's language and order, including signed years."""
+    if re.fullmatch(r"(?:unknown|undated|date unknown|n\.?\s*d\.?)[.!]?", text, re.I):
+        raise ValueError("The catalogue does not state a date")
+    start = start if type(start) is int and start else None
+    end = end if type(end) is int and end else None
+    if re.search(r"\b(?:ca|circa|around|about|approx|approximately|probably|possibly|before|after)\b", text, re.I):
+        precision = "approximate"
+    elif start is not None and end is not None and start != end:
+        precision = "range"
+    elif start is not None and start == end and re.fullmatch(r"\s*[0-9]{1,4}(?:\s*(?:BCE|BC|CE|AD))?\s*", text, re.I):
+        precision = "exact"
+    else:
+        precision = "stated"
+    return CatalogueDate(text=text, start_year=start, end_year=end, precision=precision)
+
+
+class CatalogItemRejected(ValueError):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
 
 
 class MaterialRecord(BaseModel):
@@ -15,15 +66,17 @@ class MaterialRecord(BaseModel):
     record_url: str
     image_url: str
     title: str = Field(min_length=1, max_length=240)
-    year: int = Field(ge=1, le=9999)
+    year: int | None = Field(default=None, ge=1, le=9999)
     catalog_date: str = Field(min_length=1, max_length=120)
-    place: str = Field(min_length=1, max_length=100)
+    place: str | None = Field(default=None, min_length=1, max_length=100)
     creator: str = Field(min_length=1, max_length=150)
     credit: str = Field(min_length=1, max_length=180)
     license: str
     origin_url: str | None = None
+    subject: CatalogueSubject | None = None
     location_evidence: str | None = Field(default=None, max_length=300)
     rights_evidence: str | None = Field(default=None, max_length=240)
+    verified_evidence: dict | None = None
 
     @field_validator("record_url", "image_url", "license", "origin_url")
     @classmethod
@@ -49,6 +102,7 @@ class CatalogueScope:
     places: tuple[str, ...] = ()
     year_from: int = 1
     year_to: int = 9999
+    material_type: str = "archival_photo"
 
 
 def plain(value, limit):

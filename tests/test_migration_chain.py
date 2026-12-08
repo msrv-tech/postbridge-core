@@ -176,3 +176,14 @@ def test_incompatible_analytics_schema_blocks_revision(migration_database, ddl, 
 
     with engine.connect() as connection:
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == previous
+
+
+def test_material_mcp_refill_adds_nullable_json_to_existing_buffers(migration_database):
+    config, engine = migration_database
+    command.upgrade(config, "20261205_ready_release_outcomes")
+    # The metadata baseline may already have the new column when installing a fresh database.
+    with engine.begin() as connection:
+        connection.exec_driver_sql("ALTER TABLE ready_release_buffers DROP COLUMN IF EXISTS material_refill")
+    command.upgrade(config, "head")
+    column = next(item for item in inspect(engine).get_columns("ready_release_buffers") if item["name"] == "material_refill")
+    assert column["nullable"] and str(column["type"]) == "JSON"

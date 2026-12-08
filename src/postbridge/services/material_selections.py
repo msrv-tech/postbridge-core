@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 from time import monotonic
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -21,8 +21,9 @@ from postbridge.agent.scheduling import next_run_at_from_cron
 from postbridge.config import get_settings
 from postbridge.domain.errors import PostbridgeError, ValidationError
 from postbridge.infrastructure.media_storage import managed_media_url
-from postbridge.integrations.material_catalog import CatalogError, CatalogueScope, mentions, normalize_text
+from postbridge.integrations.material_catalog import CatalogError, CatalogItemRejected, CatalogueScope, mentions, normalize_text
 from postbridge.integrations.material_catalogues import CATALOGUES, open_catalogue
+from postbridge.integrations.material_mcp import compact, is_mcp, schema_validator, valid_source_id
 from postbridge.models.domain import (
     AgentRunOrm, AgentTaskOrm, ChannelOrm, MaterialSelectionOrm, MaterialSelectionUseOrm, MediaAssetOrm,
 )
@@ -45,10 +46,39 @@ REUSABLE_LICENSES = frozenset({
 Query = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 
 
+class MaterialRules(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    material_type: Literal["archival_photo", "catalogued_object"]
+    group_by: Literal["place_year", "object"]
+    date_policy: Literal["exact_year", "catalogue_text"]
+    place_policy: Literal["required", "optional"]
+    repeat_policy: Literal["edition", "object"]
+
+    @model_validator(mode="after")
+    def compatible(self):
+        expected = ("object", "catalogue_text", "optional", "object") if self.material_type == "catalogued_object" else (
+            "place_year", "exact_year", "required", "edition")
+        if (self.group_by, self.date_policy, self.place_policy, self.repeat_policy) != expected:
+            raise ValueError("Material rules must describe one compatible verification profile")
+        return self
+
+
+LEGACY_RULES = MaterialRules(material_type="archival_photo", group_by="place_year",
+                             date_policy="exact_year", place_policy="required", repeat_policy="edition")
+
+
+def supports_material_type(provider, material_type):
+    catalogue = CATALOGUES.get(provider)
+    return catalogue is not None and material_type in getattr(catalogue, "material_types", ("archival_photo",))
+
+
 class SelectionPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     providers: list[str] = Field(min_length=1, max_length=4)
+    mcp_sources: dict[str, dict] | None = None
+    rules: MaterialRules = LEGACY_RULES
     queries: list[Query] = Field(min_length=1, max_length=8)
     places: list[Query] = Field(default_factory=list, max_length=12)
     year_from: int = Field(default=1, ge=1, le=9999)
@@ -64,10 +94,38 @@ class SelectionPolicy(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def previous_single_source(cls, values):
-        if isinstance(values, dict) and "provider" in values and "providers" not in values:
-            return {**{key: value for key, value in values.items() if key != "provider"},
-                    "providers": [values["provider"]]}
+        if not isinstance(values, dict):
+            return values
+        values = values.copy()
+        if "provider" in values and "providers" not in values:
+            values["providers"] = [values.pop("provider")]
+        rules = values.get("rules")
+        if isinstance(rules, dict) and rules.get("material_type") == "catalogued_object":
+            values.setdefault("min_frames", 1)
+            values.setdefault("max_frames", 1)
         return values
+
+
+    @model_validator(mode="after")
+    def approved_mcp_descriptors(self):
+        providers = {source for source in self.providers if is_mcp(source)}
+        descriptors = self.mcp_sources or {}
+        if providers != set(descriptors) or providers and self.first_topic and not self.first_queries:
+            raise ValueError("Configure one approved MCP descriptor per source and explicit first queries")
+        for source, descriptor in descriptors.items():
+            if not valid_source_id(source) or not schema_validator("SourceDescriptor").is_valid(descriptor):
+                raise ValueError("Invalid MCP source descriptor")
+            compact(descriptor)
+            search, record = descriptor["search"], descriptor.get("record")
+            if search["constants"].keys() & search["bindings"].keys() or (
+                    record and record["id_argument"] in record["constants"]):
+                raise ValueError("An approved binding cannot override a stored constant")
+        return self
+
+    def supports_source(self, provider):
+        if is_mcp(provider):
+            return bool(self.mcp_sources and provider in self.mcp_sources and get_settings().postbridge_app_mode == "saas")
+        return supports_material_type(provider, self.rules.material_type)
 
 
 class DraftPolicy(BaseModel):
@@ -109,6 +167,12 @@ def save_task(db, *, tenant_id, channel_id, goal_text, editorial_instructions, s
               timezone, config, created_by, mode, autonomy_mode, content_item_id):
     try:
         settings = MaterialTaskConfig.model_validate(config)
+        if settings.replace_task_id and settings.source and "rules" not in settings.source.model_fields_set:
+            prior = db.scalar(select(AgentTaskOrm).where(
+                AgentTaskOrm.id == str(settings.replace_task_id), AgentTaskOrm.tenant_id == tenant_id,
+                AgentTaskOrm.created_by == created_by).with_for_update().execution_options(populate_existing=True))
+            if prior and (rules := json.loads(prior.task_config_json).get("materials", {}).get("source", {}).get("rules")):
+                settings = MaterialTaskConfig.model_validate({**config, "source": {**config["source"], "rules": rules}})
         if (mode != "topic_scout" or not created_by or content_item_id or autonomy_mode != "draft_approval"
                 or bool(settings.source) == bool(settings.draft)):
             raise ValueError
@@ -117,10 +181,12 @@ def save_task(db, *, tenant_id, channel_id, goal_text, editorial_instructions, s
             raise ValueError
         if settings.source:
             source = settings.source
-            if (any(provider not in CATALOGUES for provider in source.providers)
+            if (any(not source.supports_source(provider) for provider in source.providers)
                     or len(source.providers) != len(set(source.providers)) or source.year_from > source.year_to or source.min_frames > source.max_frames
                     or (source.first_queries or source.first_place or source.first_year) and not source.first_topic
-                    or source.first_year is not None and not source.year_from <= source.first_year <= source.year_to):
+                    or source.first_year is not None and not source.year_from <= source.first_year <= source.year_to
+                    or source.rules.date_policy == "catalogue_text" and (
+                        source.first_year is not None or (source.year_from, source.year_to) != (1, 9999))):
                 raise ValueError
         if bool(settings.replace_task_id) != bool(settings.expected_hash) or settings.replace_task_id and not settings.source:
             raise ValueError
@@ -137,6 +203,11 @@ def save_task(db, *, tenant_id, channel_id, goal_text, editorial_instructions, s
         db.scalar(select(ChannelOrm.id).where(ChannelOrm.id == channel_id).with_for_update())
     task = db.scalar(select(AgentTaskOrm).where(AgentTaskOrm.id == task_id).with_for_update())
     canonical = {"materials": settings.model_dump(mode="json", exclude={"replace_task_id", "expected_hash"})}
+    if settings.source:
+        if settings.source.rules == LEGACY_RULES:
+            canonical["materials"]["source"].pop("rules")
+        if not settings.source.mcp_sources:
+            canonical["materials"]["source"].pop("mcp_sources")
     wanted = (channel_id, goal_text, editorial_instructions, schedule_cron, timezone, canonical)
     if task:
         if task.tenant_id != tenant_id or task.created_by != created_by or task.status == "archived":
@@ -204,6 +275,8 @@ def enqueue(db, task_id, tenant_id, *, scheduled=False, occurrence_key=None, now
 
 
 def _policy_revision(config):
+    if config.get("rules") == LEGACY_RULES.model_dump():
+        config = {key: value for key, value in config.items() if key != "rules"}
     return sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
 
 
@@ -239,14 +312,25 @@ def claim(db, tenant_id, source_task_id, task_id, run_id):
     raise material_error("MATERIAL_NOT_READY", "No unused verified selection with available files is ready for this schedule")
 
 
-def _eligible(record, policy, used, *, first=False):
-    return (record.reference not in used and record.license.rstrip("/") in REUSABLE_LICENSES
-            and policy.year_from <= record.year <= min(policy.year_to, datetime.now(UTC).year)
-            and (not policy.places or any(mentions(record.place, place) for place in policy.places))
-            and (not first or not policy.first_place or mentions(record.place, policy.first_place)))
+def _rejection(record, policy, *, first=False):
+    if record.license.rstrip("/") not in REUSABLE_LICENSES or record.subject and not record.rights_evidence:
+        return "MATERIAL_IMAGE_RIGHTS_UNVERIFIED"
+    rules = policy.rules
+    if rules.material_type == "catalogued_object":
+        if not record.subject or record.record_url != record.subject.record_url or (
+                record.record_url != record.subject.fact_source_url):
+            return "MATERIAL_FACTS_UNVERIFIED"
+    elif record.subject or not record.year or not record.place or not (
+            policy.year_from <= record.year <= min(policy.year_to, datetime.now(UTC).year)):
+        return "MATERIAL_FACTS_UNVERIFIED"
+    if (policy.places and not any(mentions(record.place or "", place) for place in policy.places)
+            or first and policy.first_place and not mentions(record.place or "", policy.first_place)):
+        return "MATERIAL_PLACE_UNVERIFIED"
 
 
 def _first_year(policy):
+    if policy.rules.date_policy != "exact_year":
+        return None
     if policy.first_year:
         return policy.first_year
     dates = set(re.findall(r"\b[1-9]\d{3}\b", policy.first_topic or ""))
@@ -268,13 +352,19 @@ def _verified_image(data, mime):
             return False
 
 
-def _choose(catalog, policy, ready, *, first, deadline, check_topic=None):
+def _choose(catalog, policy, ready, *, first, deadline, check_topic=None, rejected=None):
     used_references = {frame["reference"] for row in ready for frame in row.snapshot["frames"]}
     used_digests = {frame["sha256"] for row in ready for frame in row.snapshot["frames"]}
     used_topics = {row.snapshot["edition_key"] for row in ready}
     searches = [tuple(policy.first_queries or [policy.first_topic])] if first else [(query,) for query in policy.queries]
     first_year = _first_year(policy) if first else None
     lookup_cache = {}
+    object_mode = policy.rules.group_by == "object"
+    rejected = {} if rejected is None else rejected
+
+    def reject(code):
+        rejected[code] = rejected.get(code, 0) + 1
+
     for phrases in dict.fromkeys(searches):
         if monotonic() >= deadline:
             break
@@ -285,19 +375,32 @@ def _choose(catalog, policy, ready, *, first, deadline, check_topic=None):
             if monotonic() >= deadline:
                 break
             if item not in lookup_cache:
-                lookup_cache[item] = catalog.photo(item)
+                try:
+                    lookup_cache[item] = catalog.photo(item)
+                except CatalogItemRejected as exc:
+                    reject(exc.code)
+                    lookup_cache[item] = None
             record = lookup_cache[item]
-            if (record and _eligible(record, policy, frozenset(), first=first)
-                    and (not first_year or record.year == first_year)):
-                if record.reference in used_references:
-                    if check_topic:
-                        check_topic(record.title, [record], match_sources=True)
-                    continue
-                groups[normalize_text(record.place), record.year][record.reference] = record
-        for (place, year), records in sorted(groups.items(), key=lambda pair: (-len(pair[1]), pair[0])):
+            if not record:
+                continue
+            code = _rejection(record, policy, first=first)
+            if code or (first_year and record.year != first_year):
+                reject(code or "MATERIAL_FACTS_UNVERIFIED")
+                continue
+            if record.reference in used_references:
+                if check_topic:
+                    check_topic(record.title, [record], match_sources=True)
+                continue
+            group = (record.subject.id,) if object_mode else (normalize_text(record.place), record.year)
+            groups[group][record.reference] = record
+        for group, records in sorted(groups.items(), key=lambda pair: (-len(pair[1]), pair[0])):
             if len(records) < policy.min_frames or monotonic() >= deadline:
                 continue
-            topic_key = sha256(f"{normalize_text(policy.first_topic if first else phrases[0])}:{place}:{year}".encode()).hexdigest()
+            if object_mode:
+                topic_key = sha256(f"object:{group[0]}".encode()).hexdigest()
+            else:
+                place, year = group
+                topic_key = sha256(f"{normalize_text(policy.first_topic if first else phrases[0])}:{place}:{year}".encode()).hexdigest()
             if topic_key in used_topics:
                 continue
             ordered = sorted(records.values(), key=lambda item: item.reference)
@@ -310,6 +413,7 @@ def _choose(catalog, policy, ready, *, first, deadline, check_topic=None):
                     break
                 data, mime = catalog.download(record)
                 if not _verified_image(data, mime):
+                    reject("MATERIAL_IMAGE_UNAVAILABLE")
                     continue
                 digest = sha256(data).hexdigest()
                 if digest not in digests:
@@ -328,22 +432,26 @@ def find_selection(policy, ready):
     for first in phases:
         first_year = _first_year(policy) if first else None
         places = (policy.first_place,) if first and policy.first_place else tuple(policy.places)
-        scope = CatalogueScope(places, first_year or policy.year_from, first_year or policy.year_to)
+        scope = CatalogueScope(places, first_year or policy.year_from, first_year or policy.year_to, policy.rules.material_type)
         for catalogue_id in policy.providers:
             if catalogue_id in unavailable:
                 continue
             result = None
+            rejected = {}
             try:
-                if catalogue_id not in CATALOGUES:
+                if not supports_material_type(catalogue_id, policy.rules.material_type):
                     raise CatalogError("MATERIAL_CATALOG_UNAVAILABLE", "Catalogue is unavailable")
                 local_deadline = min(deadline, monotonic() + 30)
                 with open_catalogue(catalogue_id, scope, local_deadline) as catalogue:
-                    result = _choose(catalogue, policy, ready, first=first, deadline=local_deadline)
+                    result = _choose(catalogue, policy, ready, first=first, deadline=local_deadline, rejected=rejected)
                 status = "ready" if result else "insufficient"
             except CatalogError as exc:
                 unavailable.add(catalogue_id)
                 status = exc.code
-            attempts.append({"provider": catalogue_id, "status": status, "first_topic": first})
+            attempt = {"provider": catalogue_id, "status": status, "first_topic": first}
+            if rejected:
+                attempt["rejections"] = rejected
+            attempts.append(attempt)
             if result:
                 return catalogue_id, *result, attempts
     detail = ", ".join(f"{item['provider']} ({item['status']})" for item in attempts)
@@ -368,15 +476,22 @@ def _prepare(db, task, run, config):
 
 
 def _save_selection(db, task, run, config, provider, edition_key, topic, photos):
+    policy = SelectionPolicy.model_validate(config)
+    subject = photos[0][0].subject
     frames = []
     for record, data, mime, digest in photos:
         stored = store_media_asset(db, tenant_id=task.tenant_id, data=data, content_type=mime,
                                    deduplicate=True, library_name=record.title, commit=False)
-        frames.append({**record.model_dump(exclude={"image_url"}, exclude_none=True), "provider": provider,
+        frames.append({**record.model_dump(exclude={"image_url", "subject"}, exclude_none=True), "provider": provider,
                        "sha256": digest, "asset_id": stored["media_asset_id"]})
+        if record.subject:
+            frames[-1]["subject_id"] = record.subject.id
     snapshot = {"version": run.id, "source_task_id": task.id, "provider": provider, "edition_key": edition_key,
                 "source_revision": _policy_revision(config),
-                "topic": topic, "place": frames[0]["place"], "year": frames[0]["year"], "frames": frames}
+                "topic": subject.title if subject else topic, "place": frames[0].get("place"), "year": frames[0].get("year"),
+                "frames": frames}
+    if subject:
+        snapshot.update(rules=policy.rules.model_dump(), subject=subject.model_dump())
     db.add(MaterialSelectionOrm(id=run.id, tenant_id=task.tenant_id, source_task_id=task.id,
                                 edition_key=edition_key, snapshot=snapshot))
     run.status = "completed"
@@ -385,7 +500,7 @@ def _save_selection(db, task, run, config, provider, edition_key, topic, photos)
 
 def validate_buffer_probes(config, probes):
     policy = SelectionPolicy.model_validate(config)
-    if any(probe.source_id not in policy.providers or probe.source_id not in CATALOGUES
+    if any(probe.source_id not in policy.providers or not policy.supports_source(probe.source_id)
            or probe.query not in policy.queries for probe in probes):
         raise material_error("MATERIAL_SOURCE_INVALID", "Select source and query pairs from the material schedule")
     return policy
@@ -458,25 +573,30 @@ def verify_for_buffer(db, tenant_id, source_task_id, probes, *, consumer_id, use
     for probe in probes:
         if monotonic() >= deadline:
             break
-        scope = CatalogueScope(tuple(policy.places), policy.year_from, policy.year_to)
+        scope = CatalogueScope(tuple(policy.places), policy.year_from, policy.year_to, policy.rules.material_type)
         candidate = policy.model_copy(update={"queries": [probe.query], **({"max_frames": 1} if image_only else {})})
         local_deadline = min(deadline, monotonic() + 30)
         rejections = []
+        rejected = {}
 
         def check_topic(headline, records, *, match_sources=False):
-            decision = comparison.compare(Topic(headline, place=records[0].place, year=records[0].year,
-                urls=tuple(record.record_url for record in records) if match_sources else ()))
+            subject = records[0].subject
+            decision = comparison.compare(Topic(subject.title if subject else headline, place=records[0].place or "",
+                year=records[0].year, object_id=subject.id if subject else None,
+                urls=tuple(record.record_url for record in records) if match_sources or subject else ()))
             if decision["decision"] == "repeat" or (decision["decision"] == "pending" and not match_sources):
                 rejections.append(decision)
             return decision["decision"] == "fresh"
 
         try:
             with open_catalogue(probe.source_id, scope, local_deadline) as catalogue:
-                result = _choose(catalogue, candidate, history, first=False, deadline=local_deadline, check_topic=check_topic)
+                result = _choose(catalogue, candidate, history, first=False, deadline=local_deadline, check_topic=check_topic, rejected=rejected)
             code = "ready" if result else "insufficient"
         except CatalogError as exc:
             result, code = None, exc.code
         attempt = {"provider": probe.source_id, "query": probe.query, "status": code}
+        if rejected:
+            attempt["rejections"] = rejected
         attempts.append(attempt)
         if rejections:
             blocked.extend(rejections)
@@ -487,7 +607,9 @@ def verify_for_buffer(db, tenant_id, source_task_id, probes, *, consumer_id, use
         if result:
             _, headline, photos = result
             record = photos[0][0]
-            topic = Topic(headline, place=record.place, year=record.year, urls=tuple(photo[0].record_url for photo in photos))
+            subject = record.subject
+            topic = Topic(subject.title if subject else headline, place=record.place or "", year=record.year,
+                          urls=tuple(photo[0].record_url for photo in photos), object_id=subject.id if subject else None)
             try:
                 # The last comparison and durable reservation share a channel lock, but
                 # search and image downloads run outside that lock.
@@ -523,6 +645,12 @@ def verify_for_buffer(db, tenant_id, source_task_id, probes, *, consumer_id, use
                                                "topic_novelty": decision}})
         if search_audit is not None:
             search_audit["reason"] = code
+    elif any(attempt.get("rejections") for attempt in attempts):
+        code = "MATERIAL_NO_VERIFIED_SELECTION"
+        _finish(_record_buffer_search(db, task, consumer_id, attempts, code=code),
+                material_error(code, "Catalogue evidence or file rights could not be verified"))
+        if search_audit is not None:
+            search_audit["reason"] = code
     return None, len(attempts)
 
 
@@ -556,14 +684,27 @@ def create_verified_draft(db, task, bundle, language):
         if not asset or asset.tenant_id != task.tenant_id:
             raise material_error("MATERIAL_NOT_READY", "A verified attachment is no longer available")
         urls.append(managed_media_url(asset.id, asset.object_key))
-    text = [f"{bundle['place']}, {bundle['year']}.", *(f"• {frame['title']}" for frame in bundle["frames"]),
-            source_lines(bundle, language)]
+    subject = bundle.get("subject")
+    if subject:
+        from postbridge.services.material_object_copy import object_publication
+
+        publication = object_publication(subject, language)
+        title = publication["title"]
+        body = publication_caption(bundle, language, publication["description"])
+    else:
+        title = bundle["topic"][:500]
+        text = [f"{bundle['place']}, {bundle['year']}.", *(f"• {frame['title']}" for frame in bundle["frames"]),
+                source_lines(bundle, language)]
+        body = "\n\n".join(text)
     content = create_postbridge_content_item(db, tenant_id=task.tenant_id, author_user_id=task.created_by,
-        title=bundle["topic"][:500], content_md="\n\n".join(text), content_plain=None, media_url=urls[0], media_urls=urls,
-        summary=None, link_url=None, cta=None, tags=None, author=None, cover_image_url=None, status="draft")
+        title=title, content_md=body, content_plain=None, media_url=urls[0], media_urls=urls,
+        summary=None, link_url=subject["record_url"] if subject else None, cta=None, tags=None, author=None,
+        cover_image_url=None, status="draft")
     content.language = language
-    extra = _load_extra(content.body_structured_json)
-    content.body_structured_json = _dump_extra({**extra, "material_selection_version": bundle["version"]})
+    extra = {**_load_extra(content.body_structured_json), "material_selection_version": bundle["version"]}
+    if subject:
+        extra["material_object_id"] = subject["id"]
+    content.body_structured_json = _dump_extra(extra)
     return content
 
 
@@ -592,6 +733,13 @@ def process(db, run_id):
     run = db.get(AgentRunOrm, run_id)
     if not run or run.graph_name not in MATERIAL_GRAPHS or run.status != "queued":
         return
+    if run.graph_name == SOURCE_GRAPH:
+        from postbridge.services.material_mcp_context import has_mcp_source
+        from postbridge.services.material_mcp_runs import process_source_run
+
+        if has_mcp_source(json.loads(run.trace_json)["material_request"]["source"]):
+            process_source_run(db, run)
+            return
     task = db.scalar(select(AgentTaskOrm).where(AgentTaskOrm.id == run.agent_task_id,
         AgentTaskOrm.tenant_id == run.tenant_id).with_for_update(skip_locked=True))
     if not task:

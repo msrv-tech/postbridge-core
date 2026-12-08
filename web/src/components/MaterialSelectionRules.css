@@ -1,0 +1,48 @@
+.material-selection-rules h4 {
+  margin: 0 0 .4rem;
+}
+
+.material-selection-rules dl {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr);
+  gap: .25rem .75rem;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.material-selection-rules dt {
+  color: var(--text-muted);
+}
+
+.material-selection-rules dd {
+  margin: 0;
+}
+
+.material-schedule-sources {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.material-schedule-sources h4 {
+  margin: 0 0 .4rem;
+}
+
+.material-schedule-sources ol {
+  margin: .4rem 0;
+  padding-inline-start: 1.4rem;
+}
+
+.material-schedule-sources li + li {
+  margin-top: .5rem;
+}
+
+.material-schedule-sources dl {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: .2rem .65rem;
+  margin: .25rem 0 0;
+}
+
+.material-schedule-sources dd {
+  margin: 0;
+}

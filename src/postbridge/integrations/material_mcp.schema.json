@@ -1,0 +1,1060 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Postbridge hosted material MCP probe v2",
+  "$defs": {
+    "Occurrence": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "material_run"
+            },
+            "run_id": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$"
+            }
+          },
+          "required": [
+            "kind",
+            "run_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "ready_buffer"
+            },
+            "consumer_task_id": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$"
+            },
+            "lease_until_ms": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "policy_hash": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "refill_ticket_id": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$"
+            },
+            "policy_epoch": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$"
+            }
+          },
+          "required": [
+            "kind",
+            "consumer_task_id",
+            "lease_until_ms",
+            "policy_hash",
+            "refill_ticket_id",
+            "policy_epoch"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "QuerySlot": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "phase": {
+              "const": "regular"
+            },
+            "index": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 7
+            }
+          },
+          "required": [
+            "phase",
+            "index"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "phase": {
+              "const": "first"
+            },
+            "index": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3
+            }
+          },
+          "required": [
+            "phase",
+            "index"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Probe": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": "material_mcp_probe.v2"
+        },
+        "tenant_id": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$"
+        },
+        "source_task_id": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$"
+        },
+        "source_revision": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "occurrence": {
+          "$ref": "#/$defs/Occurrence"
+        },
+        "source_id": {
+          "type": "string",
+          "pattern": "^mcp:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$"
+        },
+        "query_slot": {
+          "$ref": "#/$defs/QuerySlot"
+        },
+        "op": {
+          "enum": [
+            "search",
+            "asset"
+          ]
+        },
+        "deadline_at_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "asset_ref": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{32,120}$"
+        }
+      },
+      "required": [
+        "version",
+        "tenant_id",
+        "source_task_id",
+        "source_revision",
+        "occurrence",
+        "source_id",
+        "query_slot",
+        "op",
+        "deadline_at_ms"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "asset"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "asset_ref"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "asset_ref"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "ProbeContextRequest": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": "material_mcp_probe.v2"
+        },
+        "tenant_id": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$"
+        },
+        "source_task_id": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$"
+        },
+        "source_revision": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "occurrence": {
+          "$ref": "#/$defs/Occurrence"
+        },
+        "source_id": {
+          "type": "string",
+          "pattern": "^mcp:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$"
+        },
+        "query_slot": {
+          "$ref": "#/$defs/QuerySlot"
+        }
+      },
+      "required": [
+        "version",
+        "tenant_id",
+        "source_task_id",
+        "source_revision",
+        "occurrence",
+        "source_id",
+        "query_slot"
+      ],
+      "additionalProperties": false
+    },
+    "Evidence": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 360,
+          "pattern": "^https://"
+        },
+        "pointer": {
+          "type": "string",
+          "pattern": "^(?:/.*)?$",
+          "maxLength": 180
+        },
+        "value": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 300
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "url",
+        "pointer",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "Fact": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48
+        },
+        "value": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 300
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        }
+      },
+      "required": [
+        "kind",
+        "value",
+        "evidence"
+      ],
+      "additionalProperties": false
+    },
+    "Date": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "start_year": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": -9999,
+          "maximum": 9999
+        },
+        "end_year": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": -9999,
+          "maximum": 9999
+        },
+        "precision": {
+          "enum": [
+            "exact",
+            "range",
+            "approximate",
+            "stated"
+          ]
+        },
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        }
+      },
+      "required": [
+        "text",
+        "start_year",
+        "end_year",
+        "precision",
+        "evidence"
+      ],
+      "additionalProperties": false
+    },
+    "Place": {
+      "type": "object",
+      "properties": {
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        }
+      },
+      "required": [
+        "label",
+        "evidence"
+      ],
+      "additionalProperties": false
+    },
+    "File": {
+      "type": "object",
+      "properties": {
+        "file_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "image_url": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 360,
+          "pattern": "^https://"
+        },
+        "asset_ref": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{32,120}$"
+        },
+        "media_type": {
+          "enum": [
+            "image/jpeg",
+            "image/png",
+            "image/webp"
+          ]
+        },
+        "credit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "license_url": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 360,
+          "pattern": "^https://"
+        },
+        "rights_evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "file_ref": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "file_id",
+        "image_url",
+        "asset_ref",
+        "media_type",
+        "credit",
+        "license_url",
+        "rights_evidence",
+        "file_ref"
+      ],
+      "additionalProperties": false
+    },
+    "Candidate": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": "material_candidate.v2"
+        },
+        "record_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "record_url": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 360,
+          "pattern": "^https://"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 220
+        },
+        "creator": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 150
+        },
+        "object_type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "date": {
+          "$ref": "#/$defs/Date"
+        },
+        "place": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Place"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "facts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Fact"
+          },
+          "minItems": 2,
+          "maxItems": 12
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/File"
+          },
+          "minItems": 1,
+          "maxItems": 6
+        },
+        "record_ref": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "version",
+        "record_id",
+        "record_url",
+        "title",
+        "creator",
+        "object_type",
+        "date",
+        "place",
+        "facts",
+        "files",
+        "record_ref"
+      ],
+      "additionalProperties": false
+    },
+    "SearchResult": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": "material_mcp_probe.v2"
+        },
+        "probe_id": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$"
+        },
+        "status": {
+          "enum": [
+            "ok",
+            "insufficient"
+          ]
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Candidate"
+          },
+          "minItems": 0,
+          "maxItems": 6
+        }
+      },
+      "required": [
+        "version",
+        "probe_id",
+        "status",
+        "candidates"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "ok"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "candidates": {
+                "minItems": 1
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "candidates": {
+                "maxItems": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Projection": {
+      "type": "object",
+      "properties": {
+        "record_id": {
+          "type": "string",
+          "pattern": "^(?:/.*)?$",
+          "maxLength": 180
+        },
+        "record_url": {
+          "type": "string",
+          "pattern": "^(?:/.*)?$",
+          "maxLength": 180
+        },
+        "title": {
+          "type": "string",
+          "pattern": "^(?:/.*)?$",
+          "maxLength": 180
+        },
+        "creator": {
+          "type": "string",
+          "pattern": "^(?:/.*)?$",
+          "maxLength": 180
+        },
+        "object_type": {
+          "type": "string",
+          "pattern": "^(?:/.*)?$",
+          "maxLength": 180
+        },
+        "date": {
+          "type": "string",
+          "pattern": "^(?:/.*)?$",
+          "maxLength": 180
+        },
+        "place": {
+          "type": "string",
+          "pattern": "^(?:/.*)?$",
+          "maxLength": 180
+        },
+        "facts": {
+          "type": "string",
+          "pattern": "^(?:/.*)?$",
+          "maxLength": 180
+        },
+        "files": {
+          "type": "string",
+          "pattern": "^(?:/.*)?$",
+          "maxLength": 180
+        }
+      },
+      "required": [
+        "record_id"
+      ],
+      "additionalProperties": false
+    },
+    "SearchTool": {
+      "type": "object",
+      "properties": {
+        "tool": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,64}$"
+        },
+        "fingerprint": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "constants": {
+          "type": "object",
+          "maxProperties": 16,
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 300
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "bindings": {
+          "type": "object",
+          "maxProperties": 16,
+          "additionalProperties": {
+            "enum": [
+              "query",
+              "places",
+              "year_from",
+              "year_to",
+              "first_place",
+              "first_year",
+              "limit"
+            ]
+          }
+        },
+        "result_items_pointer": {
+          "type": "string",
+          "pattern": "^(?:/.*)?$",
+          "maxLength": 180
+        },
+        "projection": {
+          "$ref": "#/$defs/Projection"
+        }
+      },
+      "required": [
+        "tool",
+        "fingerprint",
+        "constants",
+        "bindings",
+        "result_items_pointer",
+        "projection"
+      ],
+      "additionalProperties": false
+    },
+    "RecordTool": {
+      "type": "object",
+      "properties": {
+        "tool": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,64}$"
+        },
+        "fingerprint": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "constants": {
+          "type": "object",
+          "maxProperties": 16,
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 300
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "id_argument": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "projection": {
+          "$ref": "#/$defs/Projection"
+        }
+      },
+      "required": [
+        "tool",
+        "fingerprint",
+        "constants",
+        "id_argument",
+        "projection"
+      ],
+      "additionalProperties": false
+    },
+    "SourceDescriptor": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": "material_mcp_probe.v2"
+        },
+        "installation_revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "search": {
+          "$ref": "#/$defs/SearchTool"
+        },
+        "record": {
+          "$ref": "#/$defs/RecordTool"
+        },
+        "evidence_profile_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "version",
+        "installation_revision",
+        "search",
+        "evidence_profile_id"
+      ],
+      "additionalProperties": false
+    },
+    "ApprovedQueryValues": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "places": {
+          "type": "array",
+          "maxItems": 12,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          }
+        },
+        "year_from": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9999
+        },
+        "year_to": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9999
+        },
+        "first_place": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "first_year": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9999
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 6
+        }
+      },
+      "required": [
+        "query",
+        "limit"
+      ],
+      "additionalProperties": false
+    },
+    "ProbeContextResponse": {
+      "type": "object",
+      "properties": {
+        "tenant_id": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$"
+        },
+        "source_task_id": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$"
+        },
+        "current_source_revision": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "source_descriptor": {
+          "$ref": "#/$defs/SourceDescriptor"
+        },
+        "approved_query_values": {
+          "$ref": "#/$defs/ApprovedQueryValues"
+        },
+        "occurrence_expires_at_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "channel_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "occurrence": {
+          "$ref": "#/$defs/Occurrence"
+        },
+        "source_actor_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "consumer_actor_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "active_probe": {
+          "type": "object",
+          "properties": {
+            "probe_id": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$"
+            },
+            "ordinal": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 47
+            },
+            "deadline_at_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "probe_id",
+            "ordinal",
+            "deadline_at_ms"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "tenant_id",
+        "source_task_id",
+        "current_source_revision",
+        "source_descriptor",
+        "approved_query_values",
+        "occurrence_expires_at_ms",
+        "channel_id",
+        "occurrence",
+        "source_actor_id",
+        "active_probe"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "occurrence": {
+                "properties": {
+                  "kind": {
+                    "const": "ready_buffer"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "consumer_actor_id"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "consumer_actor_id"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "ProbeError": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "version": {
+              "const": "material_mcp_probe.v2"
+            },
+            "probe_id": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$"
+            },
+            "scope": {
+              "const": "occurrence"
+            },
+            "code": {
+              "enum": [
+                "MATERIAL_PROBE_UNAUTHORIZED",
+                "MATERIAL_PROBE_INVALID_CONTEXT",
+                "MATERIAL_PROBE_STALE",
+                "MATERIAL_PROBE_EXPIRED",
+                "MATERIAL_ACTOR_REVOKED",
+                "MATERIAL_AUTH_SERVICE_UNAVAILABLE"
+              ]
+            }
+          },
+          "required": [
+            "version",
+            "probe_id",
+            "scope",
+            "code"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "version": {
+              "const": "material_mcp_probe.v2"
+            },
+            "probe_id": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$"
+            },
+            "scope": {
+              "const": "source"
+            },
+            "code": {
+              "enum": [
+                "CUSTOM_MCP_PAID_REQUIRED",
+                "CUSTOM_MCP_ACCESS_DENIED",
+                "CUSTOM_MCP_NOT_FOUND",
+                "CUSTOM_MCP_REVIEW_REQUIRED",
+                "CUSTOM_MCP_REVISION_CONFLICT",
+                "CUSTOM_MCP_ARGUMENTS_INVALID",
+                "CUSTOM_MCP_UNSAFE_ADDRESS",
+                "CUSTOM_MCP_BUSY",
+                "CUSTOM_MCP_SOURCE_FAILED",
+                "MATERIAL_PROBE_SOURCE_BACKOFF",
+                "MATERIAL_PROBE_SOURCE_TIMEOUT",
+                "MATERIAL_PROBE_SOURCE_UNRESOLVED",
+                "MATERIAL_PROBE_EVIDENCE_INVALID"
+              ]
+            }
+          },
+          "required": [
+            "version",
+            "probe_id",
+            "scope",
+            "code"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "AssetHeaders": {
+      "type": "object",
+      "properties": {
+        "content-type": {
+          "enum": [
+            "image/jpeg",
+            "image/png",
+            "image/webp"
+          ]
+        },
+        "content-length": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8000000
+        },
+        "x-material-sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "content-type",
+        "content-length",
+        "x-material-sha256"
+      ],
+      "additionalProperties": false
+    },
+    "ReadyRefillDelivery": {
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$"
+        },
+        "tenant_id": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$"
+        },
+        "refill_ticket_id": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$"
+        }
+      },
+      "required": [
+        "task_id",
+        "tenant_id",
+        "refill_ticket_id"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

@@ -23,6 +23,7 @@ dependencies = [
   "PySocks>=1.7.1",
   "feedparser>=6.0.14",
   "pydantic>=2.13.5",
+  "jsonschema>=4.26.0",
   "cryptography>=50.0.2",
   "croniter>=6.2.4",
   "sentry-sdk[celery,fastapi]>=2.71.0",
@@ -50,6 +51,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 "postbridge" = ["web/*.html"]
 "postbridge.i18n" = ["locales/*.json"]
+"postbridge.integrations" = ["material_mcp.schema.json"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

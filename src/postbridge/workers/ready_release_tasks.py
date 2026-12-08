@@ -12,6 +12,7 @@ from postbridge.domain.errors import PostbridgeError
 from postbridge.models.domain import AgentTaskOrm
 from postbridge.models.ready_release import ReadyReleaseBufferOrm, ReadyReleaseOrm, ReadyReleaseOutcomeOrm
 from postbridge.services import ready_release_buffer as buffer
+from postbridge.services.material_mcp_context import dispatch_ticket, has_mcp_refill
 from postbridge.services.ready_release_handoff import read_video_claim
 from postbridge.services.ready_release_outcomes import notice_payload, observe, record_admission_failure
 from postbridge.services.ready_release_refill import prepare_finished_drafts, run_cycle
@@ -20,11 +21,18 @@ from postbridge.workers.celery_app import celery_app
 
 
 @celery_app.task(name="postbridge.ready_buffer.refill", soft_time_limit=120, time_limit=150)
-def refill_ready_buffer(task_id, tenant_id):
+def refill_ready_buffer(task_id, tenant_id, refill_ticket_id=None):
+    if refill_ticket_id is None:
+        with SESSION_LOCAL() as db:
+            row = db.get(ReadyReleaseBufferOrm, task_id)
+            if has_mcp_refill(row):
+                return
+            prepare_finished_drafts(db, task_id, tenant_id)
     with SESSION_LOCAL() as db:
-        prepare_finished_drafts(db, task_id, tenant_id)
-    with SESSION_LOCAL() as db:
-        run_cycle(db, task_id, tenant_id)
+        if refill_ticket_id is None:
+            run_cycle(db, task_id, tenant_id)
+        else:
+            run_cycle(db, task_id, tenant_id, refill_ticket_id=refill_ticket_id)
 
 
 @celery_app.task(name="postbridge.ready_buffer.request_admission", soft_time_limit=40, time_limit=50)
@@ -106,6 +114,12 @@ def dispatch_ready_buffers():
                    or_(ReadyReleaseBufferOrm.next_refill_at.is_(None), ReadyReleaseBufferOrm.next_refill_at <= now))
             .order_by(ReadyReleaseBufferOrm.next_refill_at.asc().nulls_first(), ReadyReleaseBufferOrm.task_id)
             .limit(25)).all()
+        scheduled = []
+        for task_id, tenant_id in schedules:
+            delivery = dispatch_ticket(db, tenant_id, task_id, now)
+            if delivery:
+                scheduled.append(delivery)
+        db.commit()
         claims = []
         if get_settings().postbridge_app_mode == "saas":
             claims = db.execute(select(ReadyReleaseOrm.task_id, ReadyReleaseBufferOrm.tenant_id, ReadyReleaseOrm.id)
@@ -118,9 +132,9 @@ def dispatch_ready_buffers():
         process_ready_outcome.delay(outcome_id)
     for task_id, tenant_id, release_id in claims:
         request_ready_admission.delay(task_id, tenant_id, release_id)
-    for task_id, tenant_id in schedules:
-        refill_ready_buffer.delay(task_id, tenant_id)
-    return len(schedules) + len(claims) + len(outcomes)
+    for delivery in scheduled:
+        refill_ready_buffer.delay(*delivery)
+    return len(scheduled) + len(claims) + len(outcomes)
 
 
 @celery_app.task(name="postbridge.ready_buffer.process_outcome", soft_time_limit=40, time_limit=50)

@@ -183,6 +183,7 @@ def serve_selfhost_rss_feed(feed_id: str, request: Request) -> Response:
 
 
 _ERROR_STATUS_BY_CODE = {
+    "MATERIAL_SCHEDULE_CHANGED": 409,
     "PLATFORM_DISABLED": 422,
     "VALIDATION_MIGRATION_RUN_NOT_FOUND": 404,
     "VALIDATION_CONTENT_ITEM_NOT_FOUND": 404,

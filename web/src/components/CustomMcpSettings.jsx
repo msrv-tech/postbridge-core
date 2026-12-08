@@ -63,6 +63,10 @@ function ToolReview({ connector, disabled, onApprove }) {
   const tools = connector.tools || []
   const [selected, setSelected] = useState(() => new Set(tools.filter(tool => tool.approved).map(tool => tool.name)))
   const audienceLabel = useId()
+  const profileLabel = useId()
+  const [profileDraft, setProfileDraft] = useState(null)
+  const [profileError, setProfileError] = useState(false)
+  const savedProfile = connector.material_profile ? JSON.stringify(connector.material_profile, null, 2) : ''
   const [audience, setAudience] = useState(connector.audience === 'workspace' ? 'workspace' : 'managers')
   const [confirmed, setConfirmed] = useState(false)
   const isEligible = tool => tool.eligible === true && Boolean(tool.fingerprint)
@@ -70,7 +74,18 @@ function ToolReview({ connector, disabled, onApprove }) {
 
   return <form className="custom-mcp-form" onSubmit={event => {
     event.preventDefault()
-    if (!disabled && confirmed && allowed.length) onApprove(audience, allowed.map(({ name, fingerprint }) => ({ name, fingerprint })))
+    if (disabled || !confirmed || !allowed.length) return
+    let materialProfile
+    if (profileDraft !== null && profileDraft !== savedProfile) {
+      try {
+        materialProfile = profileDraft.trim() ? JSON.parse(profileDraft) : null
+        if (materialProfile !== null && (Array.isArray(materialProfile) || typeof materialProfile !== 'object')) throw new Error()
+      } catch {
+        setProfileError(true)
+        return
+      }
+    }
+    onApprove(audience, allowed.map(({ name, fingerprint }) => ({ name, fingerprint })), materialProfile)
   }}>
     <fieldset disabled={disabled}>
       <legend>{t('customMcp.tools')}</legend>
@@ -101,6 +116,19 @@ function ToolReview({ connector, disabled, onApprove }) {
           <option value="workspace">{t('customMcp.audience.workspace')}</option>
         </select>
       </label>
+      <details>
+        <summary>{t('materialSelection.mcp.profile')}</summary>
+        <p className="muted">{t('materialSelection.mcp.profileHint')}</p>
+        <label><span id={profileLabel}>{t('materialSelection.mcp.profileJson')}</span>
+          <textarea aria-labelledby={profileLabel} rows={7} spellCheck={false} value={profileDraft ?? savedProfile}
+            onChange={event => {
+              setProfileDraft(event.target.value)
+              setProfileError(false)
+              setConfirmed(false)
+            }} />
+        </label>
+        {profileError && <p role="alert">{t('materialSelection.mcp.profileInvalid')}</p>}
+      </details>
       <label className="custom-mcp-confirm">
         <input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} />
         <span>{t('customMcp.confirmReadOnly')}</span>
@@ -216,8 +244,8 @@ export default function CustomMcpSettings({ workspaceId }) {
           'customMcp.saved', () => { setEditor(null); setReview(null) },
         )} />}
       {canConnect && review === connector.id && (connector.tools?.length
-        ? <ToolReview key={connector.revision} connector={connector} disabled={busy} onApprove={(audience, tools) =>
-          void change(() => approveCustomMcpTools(workspaceId, connector, audience, tools), 'customMcp.approved',
+        ? <ToolReview key={connector.revision} connector={connector} disabled={busy} onApprove={(audience, tools, profile) =>
+          void change(() => approveCustomMcpTools(workspaceId, connector, audience, tools, profile), 'customMcp.approved',
             () => setReview(null))} />
         : <p role="status">{t('customMcp.noTools')}</p>)}
       {removal === connector.id && <div className="custom-mcp-remove">

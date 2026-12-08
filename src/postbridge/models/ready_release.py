@@ -20,6 +20,7 @@ class ReadyReleaseBufferOrm(Base):
     policy_epoch: Mapped[str] = mapped_column(String(36), default=lambda: str(uuid4()), nullable=False)
     next_refill_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     last_shortage: Mapped[dict | None] = mapped_column(JSON)
+    material_refill: Mapped[dict | None] = mapped_column(JSON)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
 
 

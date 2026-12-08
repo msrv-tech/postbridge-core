@@ -201,11 +201,23 @@ def prepare_finished_drafts(db, task_id, tenant_id):
                     db.rollback()
 
 
-def run_cycle(db, task_id, tenant_id, *, now=None):
+def run_cycle(db, task_id, tenant_id, *, now=None, refill_ticket_id=None):
+    from postbridge.services.material_mcp_context import has_mcp_refill
+
+    current_task = db.get(AgentTaskOrm, task_id)
+    current_row = buffer._buffer(db, current_task) if current_task and current_task.tenant_id == tenant_id else None
+    if has_mcp_refill(current_row):
+        if refill_ticket_id:
+            from postbridge.services.material_mcp_runs import process_ready_refill
+
+            process_ready_refill(db, current_task, current_row, refill_ticket_id)
+        return
+    if refill_ticket_id:
+        return
     now = now or datetime.now(UTC)
     task = _lock(db, task_id, tenant_id)
     row = buffer._buffer(db, task) if task else None
-    if not row or (row.next_refill_at and utc(row.next_refill_at) > now):
+    if not row or has_mcp_refill(row) or (row.next_refill_at and utc(row.next_refill_at) > now):
         return
     settings = buffer.ReadyBufferSettings.model_validate(row.settings)
     try:

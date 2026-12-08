@@ -107,7 +107,13 @@ def produce_speech(engine, *, scenes: list[dict], options: dict, directory: Path
     scenes = json.loads(json.dumps(scenes))
     publication = options.get("source_publication")
     selection = engine.progress.get("material_selection")
-    if options.get("translate_from"):
+    subject = selection.get("subject") if selection else None
+    if subject and options.get("translate_from"):
+        from postbridge.services.material_object_copy import localized_object_scenes, object_publication
+
+        scenes = localized_object_scenes(subject, options["language"], scenes)
+        publication = object_publication(subject, options["language"])
+    elif options.get("translate_from"):
         on_stage("translating")
         script_model = LocalizedEpisode if publication else LocalizedScript
         def parse(body):
@@ -214,7 +220,7 @@ def produce_speech(engine, *, scenes: list[dict], options: dict, directory: Path
         duration = result["sample_count"] / 24000
         available = min(15, MAX_DURATION - sum(s["duration_seconds"] for i,s in enumerate(scenes) if i != index))
         if result.get("too_long") or math.ceil(duration * FPS) / FPS > available:
-            if options.get("translate_from") and not shortened:
+            if options.get("translate_from") and not shortened and not subject:
                 def parse_short(body):
                     value = LocalizedScene.model_validate_json(body["choices"][0]["message"]["content"])
                     if len(value.narration_text) >= len(text):

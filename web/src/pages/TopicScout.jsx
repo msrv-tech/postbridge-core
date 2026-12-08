@@ -17,6 +17,9 @@ import { useAuth } from '../useAuth'
 import AppShell from '../components/AppShell'
 import { useWorkspaceSwitchGuard } from '../components/WorkspaceNavigation'
 import AgentSectionLayout from '../components/AgentSectionLayout'
+import MaterialSelectionRules from '../components/MaterialSelectionRules'
+import MaterialScheduleSources from '../components/MaterialScheduleSources'
+import { customMcpSourcesUpdatedEvent } from '../adapters/customMcp'
 import ReadyReleaseBuffer, { supportsReadyReleaseBuffer } from '../components/ReadyReleaseBuffer'
 import { isBillingEnabled } from '../adapters/billing'
 import { getVideoScheduleBridges } from '../adapters/video'
@@ -158,6 +161,7 @@ export default function TopicScout() {
   const { user } = useAuth()
   const resultsRef = useRef(null)
   const createPanelInitializedRef = useRef(false)
+  const loadVersion = useRef(0)
   const [channels, setChannels] = useState([])
   const [tasks, setTasks] = useState([])
   const [runs, setRuns] = useState([])
@@ -215,6 +219,7 @@ export default function TopicScout() {
 
   const loadData = () => {
     if (!workspaceId) return Promise.resolve()
+    const version = ++loadVersion.current
     setLoading(true)
     setError('')
     return Promise.all([
@@ -225,6 +230,7 @@ export default function TopicScout() {
       getDashboardSummary(workspaceId),
     ])
       .then(([channelsResponse, tasksResponse, runsResponse, reviewResponse, summaryResponse]) => {
+        if (version !== loadVersion.current) return
         setBillingSummary(summaryResponse)
         const editorialChannels = (channelsResponse.items || []).filter(isAgentEditorialChannel)
         setChannels(editorialChannels)
@@ -243,12 +249,25 @@ export default function TopicScout() {
           )
         )
       })
-      .catch((err) => setError(err.message))
-      .finally(() => setLoading(false))
+      .catch((err) => { if (version === loadVersion.current) setError(err.message) })
+      .finally(() => { if (version === loadVersion.current) setLoading(false) })
   }
 
   useEffect(() => {
     loadData()
+    const afterApply = (event) => {
+      if (event.detail?.workspaceId === workspaceId) loadData()
+    }
+    const afterFocus = () => { void loadData() }
+    window.addEventListener('postbridge-agent-tasks-updated', afterApply)
+    window.addEventListener(customMcpSourcesUpdatedEvent, afterApply)
+    window.addEventListener('focus', afterFocus)
+    return () => {
+      loadVersion.current += 1
+      window.removeEventListener('postbridge-agent-tasks-updated', afterApply)
+      window.removeEventListener(customMcpSourcesUpdatedEvent, afterApply)
+      window.removeEventListener('focus', afterFocus)
+    }
   }, [workspaceId])
 
   useEffect(() => {
@@ -808,9 +827,10 @@ export default function TopicScout() {
                   <div className="muted">{t('common.topic')}</div>
                   <strong>{selectedTask.goal_text}</strong>
                 </div>
-                {selectedTask.task_config?.materials?.source && <p>{t('materialSelection.catalogue', {
-                  provider: (selectedTask.task_config.materials.source.providers || [selectedTask.task_config.materials.source.provider]).filter(Boolean).join(' → '),
-                })}</p>}
+                <MaterialScheduleSources source={selectedTask.task_config?.materials?.source}
+                  workspaceId={workspaceId} actorId={user?.user_id || user?.id} />
+                <MaterialSelectionRules rules={selectedTask.effective_material_rules}
+                  source={selectedTask.task_config?.materials?.source} />
                 {selectedTask.task_config?.materials?.draft && <p>{t('videoSchedule.draftOnly')}</p>}
                 {selectedTask.editorial_instructions ? (
                   <div>
