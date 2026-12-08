@@ -2,6 +2,7 @@ import { Component, Fragment, lazy, Suspense, useEffect, useRef } from 'react'
 import { Routes, Route, Navigate, useNavigate, useLocation, useParams } from 'react-router-dom'
 import { isSelfhostMode } from './adapters/runtime'
 import { rememberWorkspace, workspaceEntryPath } from './adapters/workspace'
+import { getWorkspaceSession } from './adapters/workspaceSession'
 
 function LegacyDeliveryStatusRedirect() {
   const { workspaceId } = useParams()
@@ -137,12 +138,15 @@ function HomeRoute() {
 
 function ProtectedRoute({ children, guestPath = '/' }) {
   const { user, loading } = useAuth();
+  const { t } = useI18n();
   const { workspaceId } = useParams();
   const hasWorkspace = user?.workspaces?.some((workspace) => workspace.id === workspaceId);
+  const scoped = Boolean(getWorkspaceSession());
   useEffect(() => {
-    if (hasWorkspace) rememberWorkspace(user, workspaceId);
-  }, [user, workspaceId, hasWorkspace]);
+    if (!scoped && hasWorkspace) rememberWorkspace(user, workspaceId);
+  }, [user, workspaceId, hasWorkspace, scoped]);
   if (loading) return <LoadingSkeleton />;
+  if (!user && scoped) return <main className="container"><p role="alert">{t('workspaceSession.expired')}</p></main>;
   if (!user) return <Navigate to={guestPath} replace />;
   if (workspaceId && !hasWorkspace && !user.is_platform_admin) return <Navigate to={workspaceEntryPath(user)} replace />;
   return <Fragment key={workspaceId || ''}>{children}</Fragment>;

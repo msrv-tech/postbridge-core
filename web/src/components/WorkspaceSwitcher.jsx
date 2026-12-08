@@ -4,6 +4,7 @@ import { useAuth } from '../useAuth'
 import { useI18n } from '../i18n'
 import { workspaceSwitchPath } from '../adapters/workspace'
 import { isSelfhostMode } from '../adapters/runtime'
+import { getWorkspaceSession } from '../adapters/workspaceSession'
 import { useWorkspaceNavigation } from './WorkspaceNavigation'
 import CreateWorkspaceButton from './CreateWorkspaceButton'
 
@@ -56,7 +57,7 @@ export default function WorkspaceSwitcher({ workspaceId }) {
           </button>
         ))}
         {current && <button type="button" className="workspace-settings-link" onClick={() => select(current, `/workspaces/${encodeURIComponent(current.id)}/settings`)}>{t('workspace.settings')}</button>}
-        {!isSelfhostMode() && (
+        {!isSelfhostMode() && !getWorkspaceSession() && (
           <CreateWorkspaceButton className="workspace-settings-link" onOpen={() => {
             setOpen(false)
             triggerRef.current?.focus()

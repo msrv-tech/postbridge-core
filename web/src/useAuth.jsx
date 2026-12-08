@@ -1,5 +1,6 @@
 import { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react'
 import { getToken, isAuthenticated } from './adapters/sessionToken'
+import { getWorkspaceSession } from './adapters/workspaceSession'
 import { captureVideoAttribution, claimVideoAttribution } from './videoAttribution'
 import { createWorkspace as postWorkspace, loadCurrentUser } from './adapters/auth'
 
@@ -45,7 +46,7 @@ export function AuthProvider({ children }) {
 
   useEffect(() => {
     const onAuthChange = () => { setUser(null); setLoading(true); refreshUser() }
-    const onStorage = (event) => { if (event.key === 'postbridge_token' || event.key === null) onAuthChange() }
+    const onStorage = (event) => { if (!getWorkspaceSession() && (event.key === 'postbridge_token' || event.key === null)) onAuthChange() }
     window.addEventListener('postbridge-auth-changed', onAuthChange)
     window.addEventListener('storage', onStorage)
     refreshUser()

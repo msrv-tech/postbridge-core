@@ -3,7 +3,9 @@ import { useState, useEffect, useMemo } from 'react'
 import { Link, Navigate, useParams, useNavigate, useLocation } from 'react-router-dom'
 import { createChannelRegistryItem, createConnection, listChannelRegistry } from '../adapters/channels'
 import { isSelfhostMode } from '../adapters/runtime'
+import { telegramBridgePath } from '../adapters/workspaceSession'
 import VideoBridgeSettings, { defaultVideoBridgeSettings } from '../components/VideoBridgeSettings'
+import TelegramWorkspaceBridge from '../components/TelegramWorkspaceBridge'
 import AppShell from '../components/AppShell'
 import { useWorkspaceSwitchGuard } from '../components/WorkspaceNavigation'
 import { useI18n } from '../i18n'
@@ -16,6 +18,7 @@ function platformLabel(platform, t) {
 export default function Wizard() {
   const { t } = useI18n()
   const { workspaceId } = useParams()
+  const telegramSetup = telegramBridgePath(workspaceId)
   const navigate = useNavigate()
   const location = useLocation()
   const search = new URLSearchParams(location.search)
@@ -303,13 +306,14 @@ export default function Wizard() {
           </div>
         </div>
 
-        <div className="card">
+        {telegramSetup ? <TelegramWorkspaceBridge endpoint={telegramSetup}
+          onConnected={() => navigate(`/workspaces/${workspaceId}/channels?success=channel_connected`)} /> : <div className="card">
           <h3>{t('wizard.before.title')}</h3>
           <ul className="check-list">
             <li>{t('wizard.before.item1')}</li>
             <li>{t('wizard.before.item2')}</li>
           </ul>
-        </div>
+        </div>}
       </div>
     </AppShell>
   )

@@ -24,6 +24,7 @@ import { useWorkspaceSwitchGuard } from '../components/WorkspaceNavigation'
 import TelegramDeepLinkField from '../components/TelegramDeepLinkField'
 import { listInstallationSecrets, upsertInstallationSecret } from '../adapters/installationSecrets'
 import { isSelfhostMode } from '../adapters/runtime'
+import { telegramBridgePath } from '../adapters/workspaceSession'
 import { fetchTelegramWebLinkStatus, startTelegramWebLinkSession } from '../telegramWebLinkFlow'
 import { useI18n } from '../i18n'
 
@@ -79,12 +80,13 @@ const GLOBAL_PLATFORM_COPY = {
 export default function AddChannel() {
   const { t } = useI18n()
   const { workspaceId } = useParams()
+  const availablePlatforms = telegramBridgePath(workspaceId) ? PLATFORMS.filter(({ id }) => id !== 'telegram') : PLATFORMS
   const [params] = useSearchParams()
   const navigate = useNavigate()
   const [platform, setPlatform] = useState(() => {
     const requested = params.get('platform')
     return !isSelfhostMode() && isMetaChannelPlatform(requested) && isChannelPlatformEnabled(requested)
-      ? requested : PLATFORMS[0]?.id || 'telegram'
+      ? requested : availablePlatforms[0]?.id || 'postbridge'
   })
   const [channelId, setChannelId] = useState('')
   const [title, setTitle] = useState('')
@@ -541,7 +543,7 @@ export default function AddChannel() {
               onChange={(e) => handlePlatformChange(e.target.value)}
               className="form-control"
             >
-              {PLATFORMS.map((p) => (
+              {availablePlatforms.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.id === 'zen' ? t('platform.zen') : p.label}
                 </option>

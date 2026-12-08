@@ -1,6 +1,7 @@
 import { catalogs, DEFAULT_LOCALE } from '../i18n/catalogs'
 import { CORE_APP_BASE, isSelfhostMode } from './runtime'
 import { SELFHOST_WORKSPACE_ID, buildSelfhostWorkspace } from './workspace'
+import { endWorkspaceSession, getWorkspaceSession } from './workspaceSession'
 
 const API_BASE = '';
 export { isSelfhostMode } from './runtime'
@@ -230,6 +231,8 @@ function normalizeApiErrorMessage(message, status, details = {}) {
 }
 
 export function getToken() {
+  const session = getWorkspaceSession();
+  if (session) return typeof session.token === 'string' ? session.token : null;
   return localStorage.getItem('postbridge_token');
 }
 
@@ -250,6 +253,7 @@ export async function api(path, options = {}) {
   const res = await fetch(`${API_BASE}${mappedPath}`, { ...mappedOptions, headers });
   const data = res.ok ? await res.json().catch(() => null) : await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (data?.code === 'AUTH_WORKSPACE_SESSION_EXPIRED' && getWorkspaceSession()) clearToken();
     let msg =
       data?.details?.required ||
       errorMessageFromResponseBody(data, res.status);
@@ -266,13 +270,14 @@ export async function api(path, options = {}) {
 }
 
 export function setToken(token) {
+  if (getWorkspaceSession()) return;
   const changed = getToken() !== token;
   localStorage.setItem('postbridge_token', token);
   if (changed) queueMicrotask(() => window.dispatchEvent(new Event('postbridge-auth-changed')));
 }
 
 export function clearToken() {
-  localStorage.removeItem('postbridge_token');
+  if (!endWorkspaceSession()) localStorage.removeItem('postbridge_token');
   window.dispatchEvent(new Event('postbridge-auth-changed'));
 }
 
