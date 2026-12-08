@@ -158,7 +158,7 @@ def _usable_vector(data):
 
 
 class TopicHistory:
-    def __init__(self, db, tenant_id, channel_id, *, exclude_selection=None):
+    def __init__(self, db, tenant_id, channel_id, *, exclude_selection=None, exclude_content_ids=()):
         self.db = db
         self.tenant_id = tenant_id
         self.channel_id = channel_id
@@ -168,6 +168,8 @@ class TopicHistory:
         self.proposal_fingerprints = {}
         self.material_fingerprints = {}
         for content in _channel_content(db, tenant_id, channel_id):
+            if content.id in exclude_content_ids:
+                continue
             extra = _load_extra(content.body_structured_json)
             url = extra.get("material_record_url") or extra.get("link_url")
             topic = Topic(content.title or "", content.body_markdown or "", urls=(url,) if url else (),

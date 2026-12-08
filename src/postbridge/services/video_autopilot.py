@@ -188,6 +188,15 @@ class VideoAutopilot:
         return sum(step.get("units", 0) for step in self.progress.get("steps", {}).values())
 
     def authorize(self):
+        from postbridge.services.video_provenance import schedule_execution
+        from postbridge.services.ready_release_refill import require_current_preparation
+
+        with self.factory() as session:
+            job = session.get(VideoProductionJobOrm, self.job_id)
+            execution = schedule_execution(session, job.tenant_id, job.revision_id)
+            if execution and execution.input_snapshot.get("ready_buffer_source_mode") == "prepared_video":
+                require_current_preparation(session, execution.input_snapshot["ready_buffer_release_id"],
+                                            job.tenant_id, execution_id=execution.id)
         settings = get_settings()
         limit = self.progress["billing"]["limit_units"]
         if not settings.video_ai_enabled or self.spent() >= limit:

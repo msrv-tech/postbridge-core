@@ -4,20 +4,23 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from sqlalchemy.orm import Session
 
 from postbridge.api.service_auth import require_service_tenant
 from postbridge.config import get_settings
 from postbridge.db import get_db_session
 from postbridge.domain.errors import PostbridgeError, ValidationError
-from postbridge.services.ready_release_buffer import ReadyBufferSettings, SourceProbe, configure_by_owner, status
+from postbridge.services.ready_release_buffer import PreparedVideoSettings, ReadyBufferSettings, SourceProbe, configure_by_owner, status
 from postbridge.services.ready_release_handoff import approve_video_claim, read_video_claim
+from postbridge.services.prepared_video_stock import StockReview, read_review, resolve_review
 
 router = APIRouter()
 PATH = "/internal/service/agent/tasks/{task_id}/ready-buffer"
 CLAIM_PATH = PATH + "/claims/{release_id}"
+REVIEW_PATH = PATH + "/preparations/{run_id}/review"
 
 
 class BufferUpdate(BaseModel):
@@ -32,6 +35,11 @@ class BufferUpdate(BaseModel):
     editorial_language: Literal["ru", "en"] = "en"
 
 
+class PreparedBufferUpdate(PreparedVideoSettings):
+    enabled: StrictBool
+    actor_user_id: str = Field(min_length=1, max_length=128)
+
+
 class FinalizeClaim(BaseModel):
     model_config = ConfigDict(extra="forbid")
     claim_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
@@ -40,9 +48,12 @@ class FinalizeClaim(BaseModel):
 def _failure(request, exc, *, claim=False):
     code = exc.code
     status_code = 404 if code == "READY_BUFFER_NOT_FOUND" else 409 if claim else 422
-    if code == "READY_BUFFER_CONSENT_REQUIRED":
+    if code in {"READY_BUFFER_CONSENT_REQUIRED", "MATERIAL_ACTOR_REVOKED"}:
         status_code = 403
-    return JSONResponse(status_code=status_code, content=exc.to_dict(correlation_id=request.state.correlation_id))
+    if code == "MATERIAL_AUTH_SERVICE_UNAVAILABLE":
+        status_code = 503
+    return JSONResponse(status_code=status_code, content=exc.to_dict(correlation_id=request.state.correlation_id),
+                        headers={"Cache-Control": "no-store"})
 
 
 def _authenticated_service_tenant(request: Request):
@@ -55,26 +66,57 @@ def _authenticated_service_tenant(request: Request):
 def ready_buffer_status(task_id: UUID, request: Request, tenant_id: str = Depends(_authenticated_service_tenant),
                         session: Session = Depends(get_db_session)):
     try:
-        return status(session, tenant_id, str(task_id))
+        return JSONResponse(jsonable_encoder(status(session, tenant_id, str(task_id))),
+                            headers={"Cache-Control": "no-store"})
     except PostbridgeError as exc:
         return _failure(request, exc)
 
 
 @router.put(PATH, include_in_schema=False)
-def update_ready_buffer(task_id: UUID, body: BufferUpdate, request: Request,
+def update_ready_buffer(task_id: UUID, body: PreparedBufferUpdate | BufferUpdate, request: Request,
                         tenant_id: str = Depends(_authenticated_service_tenant), session: Session = Depends(get_db_session)):
+    from postbridge.services.ready_release_buffer import _error
+
     settings = None
-    if body.enabled:
-        if body.horizon is None or body.max_attempts is None or not body.sources:
-            from postbridge.services.ready_release_buffer import _error
-            return _failure(request, _error("SETTINGS_REQUIRED", "Choose a horizon and permitted source probes"))
-        settings = ReadyBufferSettings.model_validate(body.model_dump(exclude={"enabled", "actor_user_id"}))
+    prepared = isinstance(body, PreparedBufferUpdate)
     try:
+        if prepared:
+            if not body.enabled:
+                raise _error("SETTINGS_REQUIRED", "Use the regular disabled form to turn off a buffer")
+            settings = PreparedVideoSettings(source_mode=body.source_mode, horizon=body.horizon)
+        elif body.enabled:
+            if body.horizon is None or body.max_attempts is None or not body.sources:
+                raise _error("SETTINGS_REQUIRED", "Choose a horizon and permitted source probes")
+            settings = ReadyBufferSettings.model_validate(body.model_dump(
+                exclude={"enabled", "actor_user_id"}))
         result = configure_by_owner(session, tenant_id, str(task_id), body.actor_user_id, settings)
         session.commit()
-        return result
+        return JSONResponse(jsonable_encoder(result), headers={"Cache-Control": "no-store"})
     except PostbridgeError as exc:
         return _failure(request, exc)
+
+
+@router.get(REVIEW_PATH, include_in_schema=False)
+def read_ready_review(task_id: UUID, run_id: UUID, request: Request,
+                      tenant_id: str = Depends(_authenticated_service_tenant),
+                      session: Session = Depends(get_db_session)):
+    try:
+        result = read_review(session, tenant_id, str(task_id), str(run_id))
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    except PostbridgeError as exc:
+        return _failure(request, exc, claim=True)
+
+
+@router.put(REVIEW_PATH, include_in_schema=False)
+def update_ready_review(task_id: UUID, run_id: UUID, body: StockReview, request: Request,
+                        tenant_id: str = Depends(_authenticated_service_tenant),
+                        session: Session = Depends(get_db_session)):
+    try:
+        result = resolve_review(session, tenant_id, str(task_id), str(run_id), body)
+        session.commit()
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    except PostbridgeError as exc:
+        return _failure(request, exc, claim=True)
 
 
 @router.get(CLAIM_PATH, include_in_schema=False)

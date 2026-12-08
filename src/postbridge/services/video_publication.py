@@ -101,6 +101,14 @@ def _post(session, tenant_id, content_id, *, lock=False):
     return post, receipt
 
 
+def publication_provenance(session, tenant_id, content_id):
+    from postbridge.services.video_provenance import release_origin, schedule_execution
+
+    _, receipt = _post(session, tenant_id, content_id)
+    return {"ready_buffer_release_id": release_origin(
+        session, schedule_execution(session, tenant_id, receipt.revision_id))}
+
+
 def _snapshot(session, post, receipt):
     extra = _load_extra(post.body_structured_json)
     revision = session.get(VideoRevisionOrm, receipt.revision_id)
@@ -222,12 +230,10 @@ def publication_view(session: Session, tenant_id: str, content_id: str):
 
 def approve_publication(session: Session, tenant_id: str, content_id: str, payload: ApproveVideoPublication, *,
                         schedule_run_id=None, commit: bool = True, buffer_release_id=None):
-    if schedule_run_id:
-        from postbridge.models.domain import VideoAgentExecutionOrm
-        execution = session.get(VideoAgentExecutionOrm, schedule_run_id)
-        if execution and (required := execution.input_snapshot.get("ready_buffer_release_id")):
-            if required != buffer_release_id:
-                raise video_error("VIDEO_APPROVAL_CONFLICT", "Use the all-language approval for the assigned ready release")
+    from postbridge.services.video_provenance import require_approval_origin
+
+    _, receipt = _post(session, tenant_id, content_id)
+    require_approval_origin(session, tenant_id, receipt, run_id=schedule_run_id, release_id=buffer_release_id)
     requested_tiktok = {str(key): value.model_dump(mode="json") for key, value in payload.tiktok_options.items()}
     # Refresh tokens before taking the post lock: rotation commits independently
     # of the immutable approval. Replays do not need a working provider API.
@@ -235,6 +241,7 @@ def approve_publication(session: Session, tenant_id: str, content_id: str, paylo
     creators = {} if approval_for_content(session, content_id) else {
         key: get_creator_info(session, tenant_id, key) for key in requested_tiktok}
     post, receipt = _post(session, tenant_id, content_id, lock=True)
+    require_approval_origin(session, tenant_id, receipt, run_id=schedule_run_id, release_id=buffer_release_id)
     previous = approval_for_content(session, content_id)
     ids = sorted(str(cid) for cid in payload.channel_ids)
     options = _options(payload)

@@ -212,7 +212,7 @@ def folder_scenes(session, tenant_id, config):
 
 
 def enqueue_video_agent_run(session, *, tenant_id, task_id, occurrence_key=None, scheduled=False, now=None,
-                            buffer_material=None):
+                            buffer_material=None, prepared_actor=None):
     if not get_settings().video_studio_enabled and scheduled:
         return None
     require_enabled()
@@ -223,6 +223,12 @@ def enqueue_video_agent_run(session, *, tenant_id, task_id, occurrence_key=None,
         raise video_error("VIDEO_SCHEDULE_NOT_FOUND", "Video task not found")
     if scheduled and (task.status != "active" or task.next_run_at is None or utc(task.next_run_at) > now):
         return None
+    if prepared_actor is not None:
+        from postbridge.services.prepared_video_stock import prepare_authorized
+
+        if scheduled or buffer_material is not None:
+            raise video_error("VIDEO_REQUEST_CONFLICT", "Prepared video requires its own manual request")
+        prepare_authorized(task, prepared_actor, occurrence_key)
     if buffer_material is not None:
         if scheduled or task.status != "active":
             return None
@@ -234,6 +240,12 @@ def enqueue_video_agent_run(session, *, tenant_id, task_id, occurrence_key=None,
     run_id = str(uuid5(NAMESPACE_URL, f"postbridge-video-run:{task.id}:{key}"))
     previous = session.get(AgentRunOrm, run_id)
     if previous:
+        execution = session.get(VideoAgentExecutionOrm, run_id)
+        was_prepared = bool(execution and execution.input_snapshot.get("ready_buffer_source_mode") == "prepared_video")
+        if was_prepared != (prepared_actor is not None):
+            raise video_error("VIDEO_REQUEST_CONFLICT", "This run request has a different purpose")
+        if was_prepared and execution.input_snapshot.get("created_by") != prepared_actor:
+            raise video_error("VIDEO_REQUEST_CONFLICT", "This preparation belongs to the original schedule owner")
         return previous
     config = validate_template(json.loads(task.task_config_json), task.goal_text)
     if scheduled:
@@ -243,6 +255,14 @@ def enqueue_video_agent_run(session, *, tenant_id, task_id, occurrence_key=None,
             return use_due_video_buffer(session, task, config, now=now)
     active = session.scalar(select(AgentRunOrm.id).where(AgentRunOrm.agent_task_id == task.id,
         AgentRunOrm.status.in_(["queued", "running"])).limit(1))
+    if prepared_actor is not None:
+        from postbridge.services.prepared_video_stock import reserve_stock
+
+        if active:
+            raise video_error("VIDEO_SCHEDULE_OVERLAP", "Wait for the current video run to finish")
+        prepared = reserve_stock(session, task, run_id)
+    else:
+        prepared = {}
     if active and buffer_material is not None:
         return None
     run = AgentRunOrm(id=run_id, tenant_id=tenant_id, channel_id=task.channel_id, agent_task_id=task.id,
@@ -272,7 +292,7 @@ def enqueue_video_agent_run(session, *, tenant_id, task_id, occurrence_key=None,
             run.status, run.error_code, run.error_message, run.completed_at = "failed", exc.code, exc.message, now
     production["request_key"] = f"agent-video:{run_id}"
     publish_at = None
-    if config.production_lead_minutes and buffer_material is None:
+    if config.production_lead_minutes and buffer_material is None and not prepared:
         slot = utc(task.next_run_at) if scheduled else now.replace(second=0, microsecond=0) + timedelta(minutes=1)
         publish_at = slot + timedelta(minutes=config.production_lead_minutes)
         if publish_at <= now and not active:
@@ -282,13 +302,14 @@ def enqueue_video_agent_run(session, *, tenant_id, task_id, occurrence_key=None,
         input_snapshot={"video": production, "created_by": task.created_by,
             "count": config.count, "variants": [v.model_dump() for v in config.variants],
             "max_units_per_run": config.max_units_per_run, "max_units_per_month": config.max_units_per_month,
-            "notify": config.notify if buffer_material is None else False, "timezone": task.timezone,
+            "notify": config.notify if buffer_material is None and not prepared else False, "timezone": task.timezone,
             "publish_at": publish_at.isoformat() if publish_at else None,
             "production_lead_minutes": config.production_lead_minutes,
             "material_folder": config.material_folder,
             **({"material_selection": selection} if selection else {}),
             **({"ready_buffer_preparation": True, "ready_buffer_release_id": occurrence_key}
                if buffer_material is not None else {}),
+            **prepared,
             "auto_publication": config.auto_publication.model_dump() if config.auto_publication else None}, notification_acknowledged=1 if active else 0))
     if buffer_material is None:
         task.last_run_at = now

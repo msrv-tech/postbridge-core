@@ -188,16 +188,40 @@ export function cleanupAgentRuntime(workspaceId, payload) {
   })
 }
 
+const readyBufferPath = (workspaceId, taskId) =>
+  `/workspaces/${encodeURIComponent(workspaceId)}/agent/tasks/${encodeURIComponent(taskId)}/ready-buffer`
+const preparationsPath = (workspaceId, taskId) => `${readyBufferPath(workspaceId, taskId)}/preparations`
+const preparationReviewPath = (workspaceId, taskId, runId) =>
+  `${preparationsPath(workspaceId, taskId)}/${encodeURIComponent(runId)}/review`
+
 export function getReadyReleaseBuffer(workspaceId, taskId, signal) {
-  return api(`/workspaces/${encodeURIComponent(workspaceId)}/agent/tasks/${encodeURIComponent(taskId)}/ready-buffer`, {
+  return api(readyBufferPath(workspaceId, taskId), {
     cache: 'no-store',
     signal,
   })
 }
 
 export function saveReadyReleaseBuffer(workspaceId, taskId, settings) {
-  return api(`/workspaces/${encodeURIComponent(workspaceId)}/agent/tasks/${encodeURIComponent(taskId)}/ready-buffer`, {
+  return api(readyBufferPath(workspaceId, taskId), {
     method: 'PUT',
     body: JSON.stringify(settings),
+  })
+}
+
+export function prepareReadyRelease(workspaceId, taskId, requestKey) {
+  return api(preparationsPath(workspaceId, taskId), {
+    method: 'POST',
+    headers: { 'Idempotency-Key': requestKey },
+  })
+}
+
+export function getReadyPreparationReview(workspaceId, taskId, runId, signal) {
+  return api(preparationReviewPath(workspaceId, taskId, runId), { cache: 'no-store', signal })
+}
+
+export function saveReadyPreparationReview(workspaceId, taskId, runId, decision) {
+  return api(preparationReviewPath(workspaceId, taskId, runId), {
+    method: 'PUT',
+    body: JSON.stringify(decision),
   })
 }

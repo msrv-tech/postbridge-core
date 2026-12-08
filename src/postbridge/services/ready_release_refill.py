@@ -45,12 +45,17 @@ def configured_source(db, task, settings):
     return source, material_selections._policy_revision(config)
 
 
-def require_current_preparation(db, release_id, tenant_id):
+def require_current_preparation(db, release_id, tenant_id, *, execution_id=None):
     item = db.get(ReadyReleaseOrm, release_id)
     task = db.get(AgentTaskOrm, item.task_id, populate_existing=True) if item else None
     row = buffer._buffer(db, task) if task and task.tenant_id == tenant_id and task.status == "active" else None
     if not row or item.status != "preparing" or item.policy_hash != buffer._policy(task, row):
-        raise buffer._error("READY_BUFFER_POLICY_CHANGED", "This production no longer has current schedule approval")
+        raise buffer._error("POLICY_CHANGED", "This production no longer has current schedule approval")
+    if item.material.get("source_mode") == "prepared_video":
+        from postbridge.services.prepared_video_stock import require_current_preparation as require_prepared_video
+
+        require_prepared_video(db, task, item, execution_id=execution_id)
+        return
     assert_production_route(db, task)
     if not material_snapshot(db, task, row, item.material):
         raise buffer._error("READY_BUFFER_MATERIALS_CHANGED", "The approved source evidence no longer matches")
@@ -206,6 +211,16 @@ def run_cycle(db, task_id, tenant_id, *, now=None, refill_ticket_id=None):
 
     current_task = db.get(AgentTaskOrm, task_id)
     current_row = buffer._buffer(db, current_task) if current_task and current_task.tenant_id == tenant_id else None
+    from postbridge.services.prepared_video_stock import is_prepared, observe
+
+    if is_prepared(current_row):
+        if refill_ticket_id is None:
+            now = now or datetime.now(UTC)
+            task = _lock(db, task_id, tenant_id)
+            row = buffer._buffer(db, task) if task else None
+            if is_prepared(row) and (not row.next_refill_at or utc(row.next_refill_at) <= now):
+                observe(db, task, row, now)
+        return
     if has_mcp_refill(current_row):
         if refill_ticket_id:
             from postbridge.services.material_mcp_runs import process_ready_refill
@@ -217,7 +232,7 @@ def run_cycle(db, task_id, tenant_id, *, now=None, refill_ticket_id=None):
     now = now or datetime.now(UTC)
     task = _lock(db, task_id, tenant_id)
     row = buffer._buffer(db, task) if task else None
-    if not row or has_mcp_refill(row) or (row.next_refill_at and utc(row.next_refill_at) > now):
+    if not row or is_prepared(row) or has_mcp_refill(row) or (row.next_refill_at and utc(row.next_refill_at) > now):
         return
     settings = buffer.ReadyBufferSettings.model_validate(row.settings)
     try:

@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { getReadyReleaseBuffer, listAgentTasks, saveReadyReleaseBuffer } from '../adapters/agent'
 import { useI18n } from '../i18n'
 import { useWorkspaceSwitchGuard } from './WorkspaceNavigation'
+import PreparedVideoStock, { preparedVideoMode } from './PreparedVideoStock'
 import './ReadyReleaseBuffer.css'
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
@@ -33,10 +34,21 @@ function sourceProbes(task) {
   return new Map(pairs.map(probe => [probeKey(probe), probe]))
 }
 
+function supportsPreparedVideo(task, kind) {
+  const config = task.task_config
+  return kind === 'video' && task.mode === 'video_autopilot' && task.status === 'active' && Boolean(task.next_run_at)
+    && config?.auto_publication?.confirmed === true
+    && config.production_lead_minutes > 0 && !config.material_source_task_id && config.material_folder == null
+    && config.video?.mode === 'autopilot' && !config.video.scenes?.some(scene => scene.asset_id || scene.speech_asset_id)
+}
+
 function readStatus(value) {
   if (value?.enabled === false) return value
-  if (value?.enabled !== true || !Array.isArray(value.settings?.sources)
-    || ![value.horizon, value.materials_ready, value.preparing, value.issues_ready].every(
+  if (value?.enabled !== true) throw new Error('Invalid ready buffer response')
+  const prepared = value.settings?.source_mode === preparedVideoMode
+  const sourceCount = prepared ? value.awaiting_review : value.materials_ready
+  if ((!prepared && !Array.isArray(value.settings?.sources))
+    || ![value.horizon, sourceCount, value.preparing, value.issues_ready].every(
       count => Number.isSafeInteger(count) && count >= 0)) throw new Error('Invalid ready buffer response')
   return value
 }
@@ -100,14 +112,15 @@ function ReleaseOutcomes({ recovery, outcome }) {
   </div>
 }
 
-function BufferStatus({ state }) {
+function BufferStatus({ state, prepared }) {
   const { t } = useI18n()
   const shortage = state.last_shortage
   return <>
     <dl className="ready-release-buffer-counts">
       <div><dt>{t('readyBuffer.horizon')}</dt><dd>{state.horizon}</dd></div>
-      <div><dt>{t('readyBuffer.materials')}</dt><dd>{state.materials_ready}</dd></div>
-      <div><dt>{t('readyBuffer.preparing')}</dt><dd>{state.preparing}</dd></div>
+      {prepared ? <div><dt>{t('readyBuffer.stock.awaiting_review')}</dt><dd>{state.awaiting_review}</dd></div>
+        : <div><dt>{t('readyBuffer.materials')}</dt><dd>{state.materials_ready}</dd></div>}
+      <div><dt>{t('readyBuffer.preparing')}</dt><dd>{prepared ? Math.max(0, state.preparing - state.awaiting_review) : state.preparing}</dd></div>
       <div><dt>{t('readyBuffer.ready')}</dt><dd>{state.issues_ready}</dd></div>
     </dl>
     {shortage?.code && <div className="ready-release-buffer-shortage" role="status">
@@ -120,7 +133,7 @@ function BufferStatus({ state }) {
   </>
 }
 
-export default function ReadyReleaseBuffer({ workspaceId, task, user, kind }) {
+export default function ReadyReleaseBuffer({ workspaceId, task, user, kind, runs = [] }) {
   const { t } = useI18n()
   const id = useId()
   const actor = user?.user_id || user?.id
@@ -133,18 +146,28 @@ export default function ReadyReleaseBuffer({ workspaceId, task, user, kind }) {
   const [denied, setDenied] = useState(false)
   const [error, setError] = useState(null)
   const [busy, setBusy] = useState(false)
+  const [stockBusy, setStockBusy] = useState(false)
   const [sourceTasks, setSourceTasks] = useState([])
   const [draft, setDraft] = useState(null)
   const [refresh, setRefresh] = useState(0)
   const request = useRef(false)
   const canEdit = Boolean(actor && member && !denied && task.status !== 'archived'
     && (!ownerKnown || task.created_by === actor))
-  const canEnable = kind === 'editorial' || Boolean(task.task_config?.material_source_task_id
+  const prepared = state?.enabled && state.settings?.source_mode === preparedVideoMode
+  const stockSupported = state?.prepared_video_supported === true
+  const canSetPrepared = stockSupported && supportsPreparedVideo(task, kind)
+  const canEnable = canSetPrepared || kind === 'editorial' || Boolean(task.task_config?.material_source_task_id
     && task.task_config?.auto_publication && task.task_config?.production_lead_minutes)
+  const actionsBusy = busy || stockBusy || loading
+  const reload = () => setRefresh(previous => previous + 1)
+  const reloadStock = () => {
+    reload()
+    window.dispatchEvent(new CustomEvent('postbridge-video-schedules-updated', { detail: { workspaceId } }))
+  }
   const source = sourceTasks.find(item => item.id === draft?.material_source_task_id)
   const options = sourceProbes(source)
 
-  useWorkspaceSwitchGuard({ busy, dirty: Boolean(draft && canEdit) })
+  useWorkspaceSwitchGuard({ busy: busy || stockBusy, dirty: Boolean(draft && canEdit) })
   useEffect(() => {
     const controller = new AbortController()
     setLoading(true)
@@ -157,6 +180,10 @@ export default function ReadyReleaseBuffer({ workspaceId, task, user, kind }) {
       setState(null)
       if (failure.status === 404) setMissing(true)
       else setError(failure)
+      if (failure.status === 401 || failure.status === 403) {
+        setDenied(true)
+        setDraft(null)
+      }
     }).finally(() => { if (!controller.signal.aborted) setLoading(false) })
     return () => controller.abort()
   }, [workspaceId, task.id, refresh])
@@ -167,6 +194,10 @@ export default function ReadyReleaseBuffer({ workspaceId, task, user, kind }) {
     setBusy(true)
     setError(null)
     try {
+      if (canSetPrepared) {
+        setDraft({ source_mode: preparedVideoMode, horizon: state.settings?.horizon ?? 2 })
+        return
+      }
       const tasks = matchingSourceTasks((await listAgentTasks(workspaceId)).items || [], task, kind)
       const current = state.settings
       const selected = current?.material_source_task_id || (kind === 'video' ? task.task_config.material_source_task_id : '')
@@ -209,10 +240,15 @@ export default function ReadyReleaseBuffer({ workspaceId, task, user, kind }) {
     const probes = sourceProbes(sourceTasks.find(item => item.id === value))
     setDraft(previous => ({ ...previous, material_source_task_id: value, sources: [...probes.keys()].slice(0, 1) }))
   }
-  const sourcesValid = draft?.sources.length > 0 && draft.sources.every(key => options.has(key))
-  const remainingProbe = draft?.sources.length < 24 && [...options.keys()].find(key => !draft.sources.includes(key))
+  const preparedDraft = draft?.source_mode === preparedVideoMode
+  const sourcesValid = draft?.sources?.length > 0 && draft.sources.every(key => options.has(key))
+  const remainingProbe = draft?.sources?.length < 24 && [...options.keys()].find(key => !draft.sources.includes(key))
   const submit = event => {
     event.preventDefault()
+    if (preparedDraft) {
+      void save({ enabled: true, source_mode: preparedVideoMode, horizon: Number(draft.horizon) })
+      return
+    }
     if (!sourcesValid) return
     const values = {
       enabled: true,
@@ -228,27 +264,40 @@ export default function ReadyReleaseBuffer({ workspaceId, task, user, kind }) {
     void save(values)
   }
 
-  if (loading || missing) return null
-  return <section className="ready-release-buffer" aria-labelledby={`${id}-heading`} aria-busy={busy}>
+  if ((loading && !state) || missing) return null
+  return <section className="ready-release-buffer" aria-labelledby={`${id}-heading`} aria-busy={actionsBusy}>
     <h3 id={`${id}-heading`}>{t('readyBuffer.title')}</h3>
-    {state?.enabled ? <BufferStatus state={state} /> : state && <p>{t('readyBuffer.disabled')}</p>}
+    {prepared && <p>{t('readyBuffer.stock.mode')}</p>}
+    {state?.enabled ? <BufferStatus state={state} prepared={prepared} /> : state && <p>{t('readyBuffer.disabled')}</p>}
+    {prepared && stockSupported && canEdit && !draft && <PreparedVideoStock
+      workspaceId={workspaceId} actor={actor} task={task} state={state} runs={runs} refresh={refresh}
+      disabled={busy || loading} onBusy={setStockBusy} onRefresh={reloadStock} onAccessLost={failure => {
+        setDenied(true)
+        setError(failure)
+        reload()
+      }} />}
     {error && <p role="alert" className="error">{error.status === 403 || error.status === 401
       ? t('readyBuffer.noAccess')
       : t(`api.error.${error.code}`, { defaultValue: error.status ? error.message : t('readyBuffer.failed') })}</p>}
-    {state && !canEdit && <p>{t('readyBuffer.readOnly')}</p>}
+    {state && !canEdit && <p>{t(denied ? 'readyBuffer.noAccess' : 'readyBuffer.readOnly')}</p>}
     {state && !draft && canEdit && !ownerKnown && <p className="muted">{t('readyBuffer.ownerOnly')}</p>}
     {!draft && <div className="inline-actions">
-      {state && canEdit && canEnable && <button type="button" className="btn btn-secondary" disabled={busy} onClick={begin}>
+      {state && canEdit && canEnable && <button type="button" className="btn btn-secondary" disabled={actionsBusy} onClick={begin}>
         {t(state.enabled ? 'readyBuffer.edit' : 'readyBuffer.configure')}
       </button>}
-      {state?.enabled && canEdit && <button type="button" className="btn btn-secondary" disabled={busy}
+      {state?.enabled && canEdit && <button type="button" className="btn btn-secondary" disabled={actionsBusy}
         onClick={() => void save({ enabled: false })}>{t('readyBuffer.turnOff')}</button>}
-      <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => setRefresh(previous => previous + 1)}>
+      <button type="button" className="btn btn-secondary" disabled={actionsBusy} onClick={reload}>
         {t('common.refresh')}
       </button>
     </div>}
     {draft && canEdit && <form className="ready-release-buffer-form" onSubmit={submit}>
-      <fieldset disabled={busy}>
+      <fieldset disabled={actionsBusy}>
+        {preparedDraft ? <>
+          <p>{t('readyBuffer.stock.mode')}</p>
+          <label>{t('readyBuffer.horizon')}<input type="number" min="1" max="12" required
+            value={draft.horizon} onChange={event => change('horizon', event.target.value)} /></label>
+        </> : <>
         {kind === 'editorial' && <label>{t('readyBuffer.sourceTask')}
           <select required value={draft.material_source_task_id} onChange={event => chooseSource(event.target.value)}>
             <option value="">{t('readyBuffer.selectSource')}</option>
@@ -290,8 +339,9 @@ export default function ReadyReleaseBuffer({ workspaceId, task, user, kind }) {
               onChange={event => change('generate_image', event.target.checked)} />{t('readyBuffer.generateImage')}</label>
           </>}
         </> : <p>{t('readyBuffer.sourceUnavailable')}</p>}
+        </>}
         <div className="inline-actions">
-          <button type="submit" className="btn" disabled={!sourcesValid}>{t(state.enabled ? 'common.save' : 'readyBuffer.turnOn')}</button>
+          <button type="submit" className="btn" disabled={!preparedDraft && !sourcesValid}>{t(state.enabled ? 'common.save' : 'readyBuffer.turnOn')}</button>
           <button type="button" className="btn btn-secondary" onClick={() => { setDraft(null); setError(null) }}>{t('common.cancel')}</button>
         </div>
       </fieldset>

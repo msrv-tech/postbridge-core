@@ -101,3 +101,40 @@
   margin: 0;
   padding-inline-start: 1.15rem;
 }
+
+.ready-stock {
+  margin-block: .75rem;
+}
+
+.ready-stock-preparations,
+.ready-stock-outputs {
+  display: grid;
+  gap: .75rem;
+  padding: 0;
+  list-style: none;
+}
+
+.ready-stock-preparations li,
+.ready-stock-outputs li {
+  border-inline-start: 2px solid var(--border);
+  padding-inline-start: .75rem;
+}
+
+.ready-stock-preparations li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: start;
+  gap: .5rem;
+}
+
+.ready-stock-review h4,
+.ready-stock-outputs h5,
+.ready-stock-outputs p,
+.ready-stock-preparations p {
+  margin: .25rem 0;
+}
+
+.ready-stock-caption {
+  white-space: pre-wrap;
+}

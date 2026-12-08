@@ -6,12 +6,14 @@ from tempfile import TemporaryDirectory
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from postbridge.api.service_auth import require_service_tenant
 from postbridge.config import get_settings
 from postbridge.db import get_db_session
+from postbridge.domain.errors import PostbridgeError
 from postbridge.services import video_studio as service
 from postbridge.services import video_scene_edits as scene_edits
 from postbridge.services.video_media import MAX_UPLOAD_BYTES, video_error
@@ -171,6 +173,26 @@ def build_router(prefix, tenant_dependency):
     def create_voice_batch(project_id: UUID, payload: batches.VoiceBatchCreate, request: Request,
                            tenant_id: str = Depends(tenant_dependency), session: Session = Depends(get_db_session)):
         return batches.create_voice_batch(session, tenant_id, str(project_id), payload, policy=batch_policy(request))
+
+    if tenant_dependency is require_service_tenant:
+        @router.get("/posts/{content_id}/publication-provenance", include_in_schema=False)
+        def provenance(content_id: UUID, request: Request, session: Session = Depends(get_db_session)):
+            from postbridge.services.video_publication import publication_provenance
+
+            headers = {"Cache-Control": "no-store"}
+            try:
+                if not get_settings().core_service_token:
+                    raise video_error("AUTH_UNAUTHORIZED", "Core service authentication is required")
+                tenant_id = require_service_tenant(request)
+                if str(UUID(tenant_id)) != tenant_id:
+                    raise ValueError
+                return JSONResponse(publication_provenance(session, tenant_id, str(content_id)), headers=headers)
+            except ValueError:
+                return JSONResponse({"code": "VIDEO_POST_NOT_FOUND"}, status_code=404, headers=headers)
+            except PostbridgeError as exc:
+                status = {"VIDEO_POST_NOT_FOUND": 404, "AUTH_UNAUTHORIZED": 401}.get(exc.code, 409)
+                return JSONResponse(exc.to_dict(correlation_id=request.state.correlation_id), status_code=status,
+                                    headers=headers)
 
     @router.get("/posts/{content_id}/publication")
     def publication(content_id: UUID, tenant_id: str = Depends(tenant_dependency), session: Session = Depends(get_db_session)):

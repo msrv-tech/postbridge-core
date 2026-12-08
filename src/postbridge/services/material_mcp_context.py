@@ -50,7 +50,7 @@ def has_mcp_source(config):
 
 
 def has_mcp_refill(row):
-    if not row:
+    if not row or row.settings.get("source_mode") == "prepared_video":
         return False
     pairs = dict.fromkeys((probe["source_id"], probe["query"]) for probe in row.settings.get("sources", ()))
     selected = list(pairs)[:row.settings["max_attempts"]]

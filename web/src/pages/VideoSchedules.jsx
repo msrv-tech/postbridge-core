@@ -103,7 +103,7 @@ function HostedVideoSchedules() {
           }} />}
           {supportsReadyReleaseBuffer(task, 'video') && <ReadyReleaseBuffer
             key={JSON.stringify([workspaceId, user?.user_id || user?.id, task.id])} workspaceId={workspaceId}
-            task={task} user={user} kind="video" />}
+            task={task} user={user} kind="video" runs={runs} />}
           {task.status !== 'archived' && <div className="inline-actions">
             <button className="btn btn-secondary" onClick={() => { setEditing(task); setQuestion(''); field.current?.focus(); field.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }}>{t('videoSchedule.agentEdit')}</button>
             {task.status === 'active' && <button className="btn btn-secondary" disabled={busy} onClick={() => pause(task)}>{t('videoSchedule.pause')}</button>}

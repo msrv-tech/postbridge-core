@@ -120,7 +120,7 @@ def assert_material_input(session, task, material, *, generate_image=False):
 
 
 
-def _video_snapshot(session, task, receipt, material):
+def _video_snapshot(session, task, receipt, material, *, prepared=False):
     run_id = receipt.get("run_id")
     execution = video_auto_publication.execution(session, task.tenant_id, run_id)
     if execution.task_id != task.id:
@@ -130,7 +130,7 @@ def _video_snapshot(session, task, receipt, material):
     if not original_assets and not original_input:
         original_assets = {scene["asset_id"] for scene in execution.input_snapshot.get("video", {}).get("scenes", [])
                            if scene.get("asset_id")}
-    if original_assets != set(material["asset_ids"]):
+    if not prepared and original_assets != set(material["asset_ids"]):
         raise video_error("VIDEO_OUTPUT_CHANGED", "Completed video does not use this verified material set")
     policy = video_auto_publication.assert_policy(session, task.tenant_id, execution)
     revisions = video_auto_publication.execution_revisions(session, execution)
@@ -195,6 +195,15 @@ def _editorial_snapshot(session, task, receipt, material):
 
 def inspect_existing_issue(session, task, receipt, material):
     """Call before readiness and again before binding, using Core's existing checks."""
+    if material.get("source_mode") == "prepared_video":
+        from postbridge.services.prepared_video_stock import approved_snapshot
+        from postbridge.models.ready_release import ReadyReleaseOrm
+
+        execution = video_auto_publication.execution(session, task.tenant_id, receipt.get("run_id"))
+        item = session.get(ReadyReleaseOrm, execution.input_snapshot.get("ready_buffer_release_id"))
+        if not item or item.task_id != task.id or item.material != material or item.issue.get("production_receipt") != receipt:
+            raise video_error("VIDEO_NOT_READY", "The ready video preparation is unavailable")
+        return approved_snapshot(session, task, item)
     if receipt.get("verified_source"):
         from postbridge.services.ready_release_buffer import _buffer, _error
         from postbridge.services.ready_release_refill import material_snapshot

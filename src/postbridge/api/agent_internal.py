@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Body, Depends, Query, Request
 from fastapi.responses import JSONResponse
@@ -676,6 +676,39 @@ def upsert_service_agent_policy(
     return _agent_policy_public_dict(row)
 
 
+class PrepareStockRun(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    purpose: Literal["ready_buffer"]
+    actor_user_id: str = Field(min_length=1, max_length=128)
+
+
+@router.post("/internal/service/agent/tasks/{task_id}/ready-buffer/preparations", include_in_schema=False)
+def prepare_service_agent_task(
+    task_id: str,
+    request: Request,
+    body: PrepareStockRun,
+    tenant_id: str = Depends(require_service_tenant),
+    session: Session = Depends(get_db_session),
+):
+    from postbridge.services.video_schedules import enqueue_video_agent_run
+
+    if not get_settings().core_service_token:
+        return JSONResponse({"code": "AUTH_UNAUTHORIZED"}, status_code=401)
+    try:
+        run = enqueue_video_agent_run(session, tenant_id=tenant_id, task_id=task_id,
+            occurrence_key=request.headers.get("Idempotency-Key"), prepared_actor=body.actor_user_id)
+        session.commit()
+    except PostbridgeError as exc:
+        status = {"VIDEO_REQUEST_CONFLICT": 409, "VIDEO_SCHEDULE_OVERLAP": 409,
+                  "READY_BUFFER_FULL": 409, "VIDEO_SCHEDULE_NOT_FOUND": 404,
+                  "MATERIAL_ACTOR_REVOKED": 403, "MATERIAL_AUTH_SERVICE_UNAVAILABLE": 503,
+                  "READY_BUFFER_CONSENT_REQUIRED": 403}.get(exc.code, 422)
+        return JSONResponse(exc.to_dict(correlation_id=request.state.correlation_id), status_code=status)
+    result = _agent_run_public_dict(run, session=session)
+    result["ready_buffer_release_id"] = result["video_execution"]["input_snapshot"]["ready_buffer_release_id"]
+    return {"task_id": task_id, "run": result}
+
+
 @router.post("/internal/service/agent/tasks/{task_id}/run", include_in_schema=False)
 def run_service_agent_task(
     task_id: str,
@@ -683,12 +716,16 @@ def run_service_agent_task(
     tenant_id: str = Depends(require_service_tenant),
     session: Session = Depends(get_db_session),
 ) -> dict[str, Any]:
-    _ = request
     task = get_agent_task(session, tenant_id=tenant_id, task_id=task_id)
     if task.mode == "video_autopilot":
         from postbridge.services.video_schedules import enqueue_video_agent_run
-        run = enqueue_video_agent_run(session, tenant_id=tenant_id, task_id=task_id,
-            occurrence_key=request.headers.get("Idempotency-Key"))
+        try:
+            run = enqueue_video_agent_run(session, tenant_id=tenant_id, task_id=task_id,
+                occurrence_key=request.headers.get("Idempotency-Key"))
+        except PostbridgeError as exc:
+            if exc.code != "VIDEO_REQUEST_CONFLICT":
+                raise
+            return JSONResponse(exc.to_dict(correlation_id=request.state.correlation_id), status_code=409)
         session.commit()
         return {"task_id": task.id, "run": _agent_run_public_dict(run, session=session)}
     if task.mode == "post_copilot" and task.content_item_id:

@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from postbridge.config import get_settings
 from postbridge.domain.errors import PostbridgeError, ValidationError
-from postbridge.models.domain import AgentTaskOrm, ChannelOrm, MediaAssetOrm, VideoAgentExecutionOrm
+from postbridge.models.domain import AgentRunOrm, AgentTaskOrm, ChannelOrm, MediaAssetOrm, VideoAgentExecutionOrm
 from postbridge.models.ready_release import ReadyReleaseBufferOrm, ReadyReleaseOrm
 from postbridge.services.video_publication import fingerprint
 
@@ -31,6 +31,12 @@ class ReadyBufferSettings(BaseModel):
     material_source_task_id: UUID | None = None
     generate_image: bool = False
     editorial_language: Literal["ru", "en"] = "en"
+
+
+class PreparedVideoSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_mode: Literal["prepared_video"]
+    horizon: int = Field(ge=1, le=12, strict=True)
 
 
 class VerifiedMaterials(BaseModel):
@@ -70,7 +76,7 @@ def _buffer(session, task, *, refresh=True):
     return None
 
 
-def configure(session: Session, tenant_id: str, task_id: str, settings: ReadyBufferSettings):
+def configure(session: Session, tenant_id: str, task_id: str, settings: ReadyBufferSettings | PreparedVideoSettings):
     """Enable only after the schedule owner and existing source policy have been validated."""
     task = _task(session, tenant_id, task_id, lock=True)
     channel = session.get(ChannelOrm, task.channel_id)
@@ -121,7 +127,12 @@ def configure_by_owner(session, tenant_id, task_id, actor, settings):
             session.flush()
     else:
         from postbridge.services.ready_release_refill import configured_source
-        configured_source(session, task, settings)
+        if isinstance(settings, PreparedVideoSettings):
+            from postbridge.services.prepared_video_stock import validate_schedule
+
+            validate_schedule(session, task)
+        else:
+            configured_source(session, task, settings)
         configure(session, tenant_id, task_id, settings)
     return status(session, tenant_id, task_id)
 
@@ -151,6 +162,10 @@ def status(session: Session, tenant_id: str, task_id: str, *, include_outcome=Tr
         "preparing": sum(item.status == "preparing" for item in eligible),
         "issues_ready": sum(item.status == "ready" for item in eligible),
         "last_shortage": row.last_shortage if task.status == "active" else None, "updated_at": row.updated_at}
+    if row.settings.get("source_mode") == "prepared_video":
+        result["awaiting_review"] = sum(item.status == "preparing" and
+            (run := session.get(AgentRunOrm, item.material["run_id"])) is not None
+            and run.status == "awaiting_review" for item in eligible)
     if include_outcome:
         from postbridge.services.ready_release_outcomes import latest_outcome, preparation_recovery
 
