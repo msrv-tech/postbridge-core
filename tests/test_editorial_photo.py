@@ -224,6 +224,7 @@ def test_scheduled_album_checks_semantic_replacement_before_any_album_work(state
     else:
         assert attempts[1]["decision"] == "pending" and renders == []
         assert result["status"] == "awaiting_review"
+        assert db.get(ContentItemOrm, run.content_item_id).title == backup["headline"]
         assert db.scalar(select(PublicationTargetOrm)) is None
         review = db.scalar(select(ReviewQueueItemOrm))
         card = json.loads(review.review_payload_json)

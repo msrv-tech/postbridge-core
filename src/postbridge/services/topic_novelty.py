@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 import math
 
@@ -24,6 +25,11 @@ from postbridge.services.postbridge_workspace_content import _load_extra
 
 
 INDEX_PENDING = "READY_BUFFER_TOPIC_INDEX_PENDING"
+TOPIC_INDEX_KIND = "material_topic"
+
+
+def exact_text_digest(text):
+    return sha256(text.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -103,7 +109,7 @@ def _channel_content(db, tenant_id, channel_id):
             yield content
 
 
-def _channel_material(db, tenant_id, channel_id):
+def _channel_material(db, tenant_id, channel_id, *, include_ordinary=False, source_task_id=None):
     release = select(ReadyReleaseOrm.id).join(ReadyReleaseBufferOrm,
         ReadyReleaseBufferOrm.task_id == ReadyReleaseOrm.task_id).where(
         ReadyReleaseBufferOrm.tenant_id == tenant_id, ReadyReleaseBufferOrm.channel_id == channel_id,
@@ -129,6 +135,16 @@ def _channel_material(db, tenant_id, channel_id):
         AgentTaskOrm.channel_id == channel_id, AgentTaskOrm.status == "active",
         MaterialSelectionOrm.snapshot["topic_novelty"]["channel_id"].as_string() == channel_id,
         MaterialSelectionOrm.snapshot["buffer_search"]["task_id"].as_string().is_(None)).exists()
+    if include_ordinary:
+        # File history includes prepared legacy selections even if a schedule was replaced or archived.
+        # Across tasks, buffer entries must still be reserved or used. Preserve each task's own
+        # previous selections on this channel so it cannot rediscover an already exhausted edition.
+        own_task = MaterialSelectionOrm.source_task_id == source_task_id
+        ordinary_probe = select(AgentRunOrm.id).where(
+            AgentRunOrm.id == MaterialSelectionOrm.id, AgentRunOrm.tenant_id == tenant_id,
+            AgentRunOrm.channel_id == channel_id, AgentRunOrm.graph_name == "material_selection",
+            AgentRunOrm.status == "completed",
+            or_(MaterialSelectionOrm.snapshot["buffer_search"]["task_id"].as_string().is_(None), own_task)).exists()
     return db.scalars(select(MaterialSelectionOrm).where(MaterialSelectionOrm.tenant_id == tenant_id,
         or_(active_release, reservation, consumed, ordinary_probe)))
 
@@ -167,6 +183,7 @@ class TopicHistory:
         self.embedding_fingerprints = {}
         self.proposal_fingerprints = {}
         self.material_fingerprints = {}
+        self.texts = {}
         for content in _channel_content(db, tenant_id, channel_id):
             if content.id in exclude_content_ids:
                 continue
@@ -175,20 +192,45 @@ class TopicHistory:
             topic = Topic(content.title or "", content.body_markdown or "", urls=(url,) if url else (),
                           object_id=extra.get("material_object_id"))
             self.entries.append(("content_item", content.id, topic))
-            self.embedding_fingerprints[("content_item", content.id)] = fingerprint_text(_embedding_text(topic.headline, topic.body))
+            key = ("content_item", content.id)
+            self.texts[key] = topic.embedding_text
+            self.embedding_fingerprints[key] = fingerprint_text(self.texts[key])
         for row in db.scalars(select(ContentCandidateOrm).where(ContentCandidateOrm.tenant_id == tenant_id,
                 ContentCandidateOrm.channel_id == channel_id, ContentCandidateOrm.status.in_(("proposed", "approved", "converted")))):
-            self.proposal_fingerprints[row.id] = fingerprint_text(_embedding_text(row.headline, row.body_markdown, row.summary))
+            text = _embedding_text(row.headline, row.body_markdown, row.summary)
+            self.proposal_fingerprints[row.id] = fingerprint_text(text)
             if row.status != "proposed":
                 self.entries.append(("candidate", row.id, Topic(row.headline or row.topic or "", row.body_markdown or "")))
-                self.embedding_fingerprints[("candidate", row.id)] = self.proposal_fingerprints[row.id]
+                key = ("candidate", row.id)
+                self.texts[key] = text
+                self.embedding_fingerprints[key] = self.proposal_fingerprints[row.id]
         for selection in _channel_material(db, tenant_id, channel_id):
             if selection.id != exclude_selection:
                 topic = selection_topic(selection.snapshot)
                 self.entries.append(("material_selection", selection.id, topic))
+                self.texts["material_selection", selection.id] = topic.embedding_text
                 self.material_fingerprints[selection.id] = fingerprint_text(topic.headline)
 
     def compare(self, topic, *, measured_embedding=None):
+        return self._compare(topic, measured_embedding=measured_embedding)
+
+    def index_plan(self, topic):
+        missing = []
+        decision = self._compare(topic, missing=missing)
+        return decision, missing[0] if missing else None
+
+    @staticmethod
+    def _comparable(topic, prior):
+        return not (
+            (topic.year and prior.year and topic.year != prior.year)
+            or (topic.place and prior.place and normalize_text(topic.place) != normalize_text(prior.place))
+        )
+
+    def eligible_index_texts(self, topic):
+        return {exact_text_digest(text): text for kind, entity_id, prior in self.entries
+                if self._comparable(topic, prior) and (text := self.texts[kind, entity_id])}
+
+    def _compare(self, topic, *, measured_embedding=None, missing=None):
         # Check actual source anchors and topic wording before consulting local embeddings.
         anchors = self._anchors(topic.urls)
         compatible = set()
@@ -199,8 +241,7 @@ class TopicHistory:
                 return {"decision": "repeat", "reason": "source_fingerprint", "matched_kind": kind, "matched_id": entity_id}
             if topic.object_id:
                 continue
-            if ((topic.year and prior.year and topic.year != prior.year) or
-                (topic.place and prior.place and normalize_text(topic.place) != normalize_text(prior.place))):
+            if not self._comparable(topic, prior):
                 continue
             compatible.add((kind, entity_id))
             _, repeats = summarize_dedup([{"title": prior.headline, "body_markdown": prior.body}],
@@ -210,14 +251,14 @@ class TopicHistory:
                         "matched_kind": kind, "matched_id": entity_id}
         if topic.object_id:
             return {"decision": "fresh", "reason": "new_catalogue_object", "semantic_checked": False}
-        return self._semantic(topic, compatible, measured_embedding=measured_embedding)
+        return self._semantic(topic, compatible, measured_embedding=measured_embedding, missing=missing)
 
     @staticmethod
     def _anchors(urls):
         return {key for url in urls if isinstance(url, str)
                 and (key := canonical_source_hash(source_url=url, title=None, body_markdown=None))}
 
-    def _semantic(self, topic, compatible, *, measured_embedding=None):
+    def _semantic(self, topic, compatible, *, measured_embedding=None, missing=None):
         if not compatible:
             return {"decision": "fresh", "reason": "no_comparable_history", "semantic_checked": False}
         query = fingerprint_text(topic.embedding_text)
@@ -234,44 +275,64 @@ class TopicHistory:
             vector = _usable_vector(measured_embedding[1])
             if vector:
                 vectors[len(vector)] = vector
+        exact_query = exact_text_digest(topic.embedding_text)
         if not vectors:
             cached = self.db.scalars(select(ContentEmbeddingOrm).where(
-                *scope, ContentEmbeddingOrm.text_hash == query[:128]).order_by(ContentEmbeddingOrm.entity_id))
+                *scope, or_(ContentEmbeddingOrm.text_hash == query[:128],
+                            and_(ContentEmbeddingOrm.entity_type == TOPIC_INDEX_KIND,
+                                 ContentEmbeddingOrm.text_hash == exact_query))).order_by(ContentEmbeddingOrm.entity_id))
             for row in cached:
-                if self._current_fingerprint(row) == query and (vector := _stored_vector(row)):
+                if row.entity_type == TOPIC_INDEX_KIND:
+                    valid = row.text_hash == exact_query
+                else:
+                    valid = self._current_fingerprint(row) == query
+                if valid and (vector := _stored_vector(row)):
                     vectors.setdefault(len(vector), vector)
-        if not vectors:
+        if not vectors and missing is None:
             return self._pending("candidate_embedding_missing_or_stale", len(compatible))
 
-        materials_by_text = defaultdict(set)
+        materials_by_text, exact_text_keys = defaultdict(set), defaultdict(set)
         for key in compatible:
             if key[0] == "material_selection":
                 materials_by_text[self.material_fingerprints[key[1]]].add(key)
+            if text := self.texts.get(key):
+                exact_text_keys[exact_text_digest(text)].add(key)
         covered = {dimension: set() for dimension in vectors}
         history = select(ContentEmbeddingOrm).where(*scope).order_by(
             ContentEmbeddingOrm.entity_type, ContentEmbeddingOrm.entity_id)
         for row in self.db.scalars(history).yield_per(100):
-            current = self._current_fingerprint(row)
-            if not current or row.text_hash != current[:128]:
+            if row.entity_type == TOPIC_INDEX_KIND:
+                keys = exact_text_keys.get(row.text_hash)
+            else:
+                current = self._current_fingerprint(row)
+                if not current or row.text_hash != current[:128]:
+                    continue
+                keys = ({(row.entity_type, row.entity_id)} & compatible) | materials_by_text.get(current, set())
+            if not keys or not (other := _stored_vector(row)):
                 continue
-            keys = ({(row.entity_type, row.entity_id)} & compatible) | materials_by_text.get(current, set())
-            if not keys:
-                continue
-            other = _stored_vector(row)
-            vector = vectors.get(len(other))
-            if vector is None:
-                continue
-            covered[len(other)].update(keys)
-            score = cosine_similarity(vector, other)
-            if score >= HIGH_CONFIDENCE_DUPLICATE_SIMILARITY:
-                kind, entity_id = min(keys)
-                return {"decision": "repeat", "reason": "semantic_embedding",
-                        "matched_kind": kind, "matched_id": entity_id, "score": round(score, 4)}
+            dimension = len(other)
+            if not vectors and missing is not None:
+                covered.setdefault(dimension, set()).update(keys)
+            elif (vector := vectors.get(dimension)) is not None:
+                covered[dimension].update(keys)
+                score = cosine_similarity(vector, other)
+                if score >= HIGH_CONFIDENCE_DUPLICATE_SIMILARITY:
+                    kind, entity_id = min(keys)
+                    return {"decision": "repeat", "reason": "semantic_embedding",
+                            "matched_kind": kind, "matched_id": entity_id, "score": round(score, 4)}
 
-        comparable_count = max(map(len, covered.values()))
-        if comparable_count < len(compatible):
-            return self._pending("history_embedding_missing_or_stale", len(compatible) - comparable_count)
-        return {"decision": "fresh", "reason": "no_semantic_match", "semantic_checked": True}
+        comparable_keys = max(covered.values(), default=set(), key=len)
+        if not vectors:
+            result = self._pending("candidate_embedding_missing_or_stale", len(compatible))
+        elif comparable_keys == compatible:
+            return {"decision": "fresh", "reason": "no_semantic_match", "semantic_checked": True}
+        else:
+            result = self._pending("history_embedding_missing_or_stale", len(compatible - comparable_keys))
+        if missing is not None:
+            texts = [] if vectors else [topic.embedding_text]
+            texts.extend(self.texts[key] for key in sorted(compatible - comparable_keys) if self.texts.get(key))
+            missing.append((model, tuple(dict.fromkeys(texts))))
+        return result
 
     @staticmethod
     def _pending(reason, missing):

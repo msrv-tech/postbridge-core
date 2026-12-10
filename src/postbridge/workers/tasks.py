@@ -331,7 +331,7 @@ def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None 
             from postbridge.services.ready_release_buffer import enabled
             if task.content_item_id or enabled(session, task):
                 return schedule_ready_draft(session, tenant_id=tenant_id, task_id=task_id, scheduled_for=scheduled_for)
-        photo_policy = None
+        photo_policy = photo_slot = None
         if task_config.get("editorial_photo"):
             from postbridge.agent.scheduling import next_run_at_from_cron
             from postbridge.models.domain import AgentTaskOrm
@@ -347,6 +347,10 @@ def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None 
             task_config = orchestrator.parse_task_config(task.task_config_json)
             photo_policy = EditorialPhotoPolicy.model_validate(task_config["editorial_photo"])
             task.next_run_at = next_run_at_from_cron(task.schedule_cron, base=now, timezone=task.timezone)
+            if get_settings().postbridge_app_mode == "saas":
+                from postbridge.services.editorial_album_index import claimed_slot
+
+                photo_slot = claimed_slot(task, due)
             session.commit()
         result = orchestrator.run_once(
             tenant_id=tenant_id,
@@ -364,6 +368,7 @@ def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None 
             search_image_mode=task_config.get("search_image_mode"),
             seed_urls=task_config.get("seed_urls") if isinstance(task_config.get("seed_urls"), list) else None,
             editorial_photo_policy=photo_policy,
+            editorial_photo_slot=photo_slot,
             editorial_photo_publish=bool(photo_policy),
         )
         usage_event_payload: dict | None = None

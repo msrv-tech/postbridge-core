@@ -28,6 +28,8 @@ from postbridge.models.domain import (
     AgentRunOrm, AgentTaskOrm, ChannelOrm, MaterialSelectionOrm, MaterialSelectionUseOrm, MediaAssetOrm,
 )
 from postbridge.services.media_assets import store_media_asset
+from postbridge.services.material_history import FILE_REPEAT, MaterialHistory
+from postbridge.services.topic_novelty import lock_channel
 from postbridge.services.video_media import inspect_media
 from postbridge.services.postbridge_workspace_content import _dump_extra, _load_extra, create_postbridge_content_item
 
@@ -352,9 +354,8 @@ def _verified_image(data, mime):
             return False
 
 
-def _choose(catalog, policy, ready, *, first, deadline, check_topic=None, rejected=None):
-    used_references = {frame["reference"] for row in ready for frame in row.snapshot["frames"]}
-    used_digests = {frame["sha256"] for row in ready for frame in row.snapshot["frames"]}
+def _choose(catalog, policy, ready, *, provider, material_history, first, deadline, check_topic=None, rejected=None):
+    used_digests = material_history.digests
     used_topics = {row.snapshot["edition_key"] for row in ready}
     searches = [tuple(policy.first_queries or [policy.first_topic])] if first else [(query,) for query in policy.queries]
     first_year = _first_year(policy) if first else None
@@ -387,7 +388,8 @@ def _choose(catalog, policy, ready, *, first, deadline, check_topic=None, reject
             if code or (first_year and record.year != first_year):
                 reject(code or "MATERIAL_FACTS_UNVERIFIED")
                 continue
-            if record.reference in used_references:
+            if material_history.known_source(provider, record):
+                reject(FILE_REPEAT)
                 if check_topic:
                     check_topic(record.title, [record], match_sources=True)
                 continue
@@ -407,7 +409,7 @@ def _choose(catalog, policy, ready, *, first, deadline, check_topic=None, reject
             if check_topic and not check_topic(policy.first_topic if first else ordered[0].title, ordered):
                 continue
             photos = []
-            digests = used_digests.copy()
+            digests = set()
             for record in ordered:
                 if monotonic() >= deadline or len(photos) == policy.max_frames:
                     break
@@ -416,15 +418,19 @@ def _choose(catalog, policy, ready, *, first, deadline, check_topic=None, reject
                     reject("MATERIAL_IMAGE_UNAVAILABLE")
                     continue
                 digest = sha256(data).hexdigest()
-                if digest not in digests:
-                    photos.append((record, data, mime, digest))
-                    digests.add(digest)
+                if digest in used_digests or digest in digests:
+                    reject(FILE_REPEAT)
+                    continue
+                photos.append((record, data, mime, digest))
+                digests.add(digest)
             if len(photos) >= policy.min_frames:
                 return topic_key, policy.first_topic if first else photos[0][0].title, photos
     return None
 
 
-def find_selection(policy, ready):
+def find_selection(policy, ready, material_history=None):
+    if material_history is None:
+        material_history = MaterialHistory(ready)
     attempts = []
     unavailable = set()
     phases = (True, False) if not ready and policy.first_topic else (False,)
@@ -443,8 +449,9 @@ def find_selection(policy, ready):
                     raise CatalogError("MATERIAL_CATALOG_UNAVAILABLE", "Catalogue is unavailable")
                 local_deadline = min(deadline, monotonic() + 30)
                 with open_catalogue(catalogue_id, scope, local_deadline) as catalogue:
-                    result = _choose(catalogue, policy, ready, first=first, deadline=local_deadline, rejected=rejected)
-                status = "ready" if result else "insufficient"
+                    result = _choose(catalogue, policy, ready, provider=catalogue_id, material_history=material_history,
+                                     first=first, deadline=local_deadline, rejected=rejected)
+                status = "ready" if result else FILE_REPEAT if FILE_REPEAT in rejected else "insufficient"
             except CatalogError as exc:
                 unavailable.add(catalogue_id)
                 status = exc.code
@@ -455,7 +462,11 @@ def find_selection(policy, ready):
             if result:
                 return catalogue_id, *result, attempts
     detail = ", ".join(f"{item['provider']} ({item['status']})" for item in attempts)
-    code = "MATERIAL_CATALOG_UNAVAILABLE" if len(unavailable) == len(policy.providers) else "MATERIAL_NO_VERIFIED_SELECTION"
+    code = "MATERIAL_NO_VERIFIED_SELECTION"
+    if len(unavailable) == len(policy.providers):
+        code = "MATERIAL_CATALOG_UNAVAILABLE"
+    elif attempts and all(attempt["status"] == FILE_REPEAT for attempt in attempts):
+        code = FILE_REPEAT
     raise CatalogError(code, f"No verified material selection ({detail})", attempts=attempts)
 
 
@@ -470,7 +481,12 @@ def _finish(run, exc=None):
 def _prepare(db, task, run, config):
     policy = SelectionPolicy.model_validate(config)
     ready = db.scalars(_ready(db, task.tenant_id, task.id)).all()
-    provider, edition_key, topic, photos, attempts = find_selection(policy, ready)
+    history = MaterialHistory.for_channel(db, task.tenant_id, task.channel_id, task.id)
+    provider, edition_key, topic, photos, attempts = find_selection(policy, ready, history)
+    lock_channel(db, task.tenant_id, task.channel_id)
+    if MaterialHistory.for_channel(db, task.tenant_id, task.channel_id, task.id).repeats(provider, photos):
+        attempts[-1]["status"] = FILE_REPEAT
+        raise CatalogError(FILE_REPEAT, "The selected file is already reserved on this source", attempts=attempts)
     snapshot = _save_selection(db, task, run, config, provider, edition_key, topic, photos)
     return {"material_selection": snapshot, "catalogue_attempts": attempts}
 
@@ -570,6 +586,7 @@ def verify_for_buffer(db, tenant_id, source_task_id, probes, *, consumer_id, use
                     blocked.append(exc.decision)
     deadline = monotonic() + 76
     comparison = TopicHistory(db, tenant_id, task.channel_id)
+    file_history = MaterialHistory.for_channel(db, tenant_id, task.channel_id, task.id)
     for probe in probes:
         if monotonic() >= deadline:
             break
@@ -590,8 +607,9 @@ def verify_for_buffer(db, tenant_id, source_task_id, probes, *, consumer_id, use
 
         try:
             with open_catalogue(probe.source_id, scope, local_deadline) as catalogue:
-                result = _choose(catalogue, candidate, history, first=False, deadline=local_deadline, check_topic=check_topic, rejected=rejected)
-            code = "ready" if result else "insufficient"
+                result = _choose(catalogue, candidate, history, provider=probe.source_id, material_history=file_history,
+                                 first=False, deadline=local_deadline, check_topic=check_topic, rejected=rejected)
+            code = "ready" if result else FILE_REPEAT if FILE_REPEAT in rejected else "insufficient"
         except CatalogError as exc:
             result, code = None, exc.code
         attempt = {"provider": probe.source_id, "query": probe.query, "status": code}
@@ -601,7 +619,7 @@ def verify_for_buffer(db, tenant_id, source_task_id, probes, *, consumer_id, use
         if rejections:
             blocked.extend(rejections)
             rejection = next((item for item in rejections if item["decision"] == "pending"), rejections[0])
-            if not result and code == "insufficient":
+            if not result and code in {"insufficient", FILE_REPEAT}:
                 attempt["status"] = "topic_index_pending" if rejection["decision"] == "pending" else "topic_repeat"
             attempt["topic_novelty"] = rejection
         if result:
@@ -618,6 +636,9 @@ def verify_for_buffer(db, tenant_id, source_task_id, probes, *, consumer_id, use
                     decision = TopicHistory(db, tenant_id, task.channel_id).compare(topic)
                     if decision["decision"] != "fresh":
                         raise _TopicBlocked(decision)
+                    if MaterialHistory.for_channel(db, tenant_id, task.channel_id, task.id).repeats(probe.source_id, photos):
+                        attempt["status"] = FILE_REPEAT
+                        continue
                     run = _record_buffer_search(db, task, consumer_id, attempts)
                     snapshot = _save_selection(db, task, run, config, probe.source_id, *result)
                     snapshot["buffer_search"] = {"task_id": consumer_id, "query": probe.query}
@@ -645,8 +666,8 @@ def verify_for_buffer(db, tenant_id, source_task_id, probes, *, consumer_id, use
                                                "topic_novelty": decision}})
         if search_audit is not None:
             search_audit["reason"] = code
-    elif any(attempt.get("rejections") for attempt in attempts):
-        code = "MATERIAL_NO_VERIFIED_SELECTION"
+    elif any(attempt.get("rejections") or attempt["status"] == FILE_REPEAT for attempt in attempts):
+        code = FILE_REPEAT if any(attempt["status"] == FILE_REPEAT for attempt in attempts) else "MATERIAL_NO_VERIFIED_SELECTION"
         _finish(_record_buffer_search(db, task, consumer_id, attempts, code=code),
                 material_error(code, "Catalogue evidence or file rights could not be verified"))
         if search_audit is not None:

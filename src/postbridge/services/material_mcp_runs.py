@@ -14,6 +14,8 @@ from postbridge.integrations.material_catalog import CatalogError, CatalogueScop
 from postbridge.integrations.material_mcp import McpCatalogue, OccurrenceStopped, SOURCE_ERRORS, is_mcp, probe_id
 from postbridge.models.ready_release import ReadyReleaseOrm
 from postbridge.services import material_selections as materials
+from postbridge.services import material_topic_index
+from postbridge.services.material_history import FILE_REPEAT, MaterialHistory
 from postbridge.services import ready_release_buffer as buffer
 from postbridge.services import ready_release_refill as refill
 from postbridge.services.material_mcp_context import ActiveOccurrence, Search, now_ms
@@ -21,7 +23,7 @@ from postbridge.services.ready_release_checks import assert_production_route, sh
 from postbridge.services.topic_novelty import INDEX_PENDING, Topic, TopicHistory, lock_channel, selection_topic
 
 
-def _authorize(task, consumer):
+def _authorize(task, consumer=None):
     settings = get_settings()
     if (settings.postbridge_app_mode != "saas" or not settings.saas_base_url
             or not settings.status_event_webhook_token or not settings.core_service_token):
@@ -111,21 +113,39 @@ def _pick(work, policy, identity, deadline_ms, search, history, image_only, loca
         policy_values["places"] = places
     narrowed = policy.model_copy(update=policy_values)
     comparison = TopicHistory(work.db, work.tenant, history.channel_id)
+    file_history = MaterialHistory.for_channel(work.db, work.tenant, history.channel_id, work.source_id)
     rejected, novelty = {}, []
+    index_checked = False
     attempt = {"provider": search.source, "query": search.queries[0], "first_topic": search.first}
 
     def reject(code):
         rejected[code] = rejected.get(code, 0) + 1
 
     def check_topic(headline, records, *, match_sources=False):
-        decision = comparison.compare(_topic(headline, records, with_urls=bool(match_sources or records[0].subject)))
+        nonlocal comparison, index_checked
+        # A duplicate that every valid subset would include can be rejected before I/O.
+        all_required = is_mcp(search.source) and (len(records) == narrowed.min_frames
+                                                 or len({record.record_url for record in records}) == 1)
+        topic = _topic(headline, records, with_urls=bool(match_sources or records[0].subject or all_required))
+        if is_mcp(search.source) and not match_sources and not index_checked:
+            decision, plan = comparison.index_plan(topic)
+            if plan is not None:
+                index_checked = True
+                code = material_topic_index.ensure(work, identity, topic, plan, local_deadline, _authorize)
+                if code:
+                    attempt["topic_index_code"] = code
+                else:
+                    comparison = TopicHistory(work.db, work.tenant, history.channel_id)
+                    decision = comparison.compare(topic)
+        else:
+            decision = comparison.compare(topic)
         if decision["decision"] == "repeat" or decision["decision"] == "pending" and not match_sources:
             novelty.append(decision)
         return decision["decision"] == "fresh"
 
     def choose(catalogue):
-        return materials._choose(catalogue, narrowed, history.rows, first=search.first, deadline=local_deadline,
-                                 check_topic=check_topic, rejected=rejected)
+        return materials._choose(catalogue, narrowed, history.rows, provider=search.source, material_history=file_history,
+                                 first=search.first, deadline=local_deadline, check_topic=check_topic, rejected=rejected)
 
     result = None
     try:
@@ -142,6 +162,8 @@ def _pick(work, policy, identity, deadline_ms, search, history, image_only, loca
     if not result and novelty and attempt["status"] == "insufficient":
         decision = next((item for item in novelty if item["decision"] == "pending"), novelty[0])
         _record_novelty(attempt, decision)
+    if not result and attempt["status"] == "insufficient" and FILE_REPEAT in rejected:
+        attempt["status"] = FILE_REPEAT
     return result, attempt
 
 
@@ -152,26 +174,27 @@ def _record_novelty(attempt, decision):
 
 def _finalize(work, ordinal, identity, deadline_ms, search, result, attempt):
     db = work.db
+    _, _, _, state, _ = work.current(lock=False)
+    _authorize(*work.actors(state))
     task, consumer, owner, state, config = work.current()
     active = state["active_probe"] or {}
     if (state["ordinal"] != ordinal or active.get("probe_id") != probe_id(identity)
             or active.get("deadline_at_ms") != deadline_ms or deadline_ms <= now_ms()):
         raise OccurrenceStopped()
-    _authorize(task, consumer)
     lock_channel(db, work.tenant, task.channel_id)
     edition, headline, photos = result
     decision = TopicHistory(db, work.tenant, task.channel_id).compare(
         _topic(headline, [item[0] for item in photos], with_urls=True))
     existing = list(db.scalars(materials._ready(db, task.tenant_id, task.id)))
     known_editions = {item.edition_key for item in existing}
-    known_frames = [frame for item in existing for frame in item.snapshot["frames"]]
-    used_refs = {frame["reference"] for frame in known_frames}
-    used_hashes = {frame["sha256"] for frame in known_frames}
-    if edition in known_editions or any(frame.reference in used_refs or digest in used_hashes for frame, _, _, digest in photos):
+    if edition in known_editions:
         attempt["status"] = "topic_repeat"
         return False
     if decision["decision"] != "fresh":
         _record_novelty(attempt, decision)
+        return False
+    if MaterialHistory.for_channel(db, work.tenant, task.channel_id, task.id).repeats(search.source, photos):
+        attempt["status"] = FILE_REPEAT
         return False
     # Actor readback and novelty may take time. Recheck the fence before storage.
     work.current()
@@ -194,6 +217,7 @@ def _finalize(work, ordinal, identity, deadline_ms, search, result, attempt):
         trace = json.loads(run.trace_json or "{}")
         outcome = {"result": {"catalogue_attempts": attempts, "material_selection": snapshot, "topic_novelty": decision}}
         if not consumer:
+            state.pop("active_topic_index", None)
             outcome["material_probe_state"] = {**state, "status": "closed", "result": "ready", "attempts": attempts}
         run.trace_json = json.dumps({**trace, **outcome})
     db.commit()
@@ -210,7 +234,7 @@ def _stop(work, code):
         return
     if consumer and owner.active and owner.policy_epoch == state["occurrence"]["policy_epoch"]:
         stage = "materials" if code in {INDEX_PENDING, "READY_BUFFER_TOPIC_REPEAT",
-                                         "MATERIAL_NO_VERIFIED_SELECTION"} else shortage_stage(code)
+                                         "MATERIAL_NO_VERIFIED_SELECTION", FILE_REPEAT} else shortage_stage(code)
         buffer.record_shortage(db, work.tenant, consumer.id, code, stage=stage, now=datetime.now(UTC))
         if owner.last_shortage:
             owner.last_shortage = {**owner.last_shortage, "attempts": len(state["attempts"])}
@@ -261,6 +285,8 @@ def _run(work):
         code = "MATERIAL_NO_VERIFIED_SELECTION"
         if codes and all(status in SOURCE_ERRORS for status in codes):
             code = codes[-1]
+        if FILE_REPEAT in codes:
+            code = FILE_REPEAT
         if "topic_repeat" in codes:
             code = "READY_BUFFER_TOPIC_REPEAT"
         if "topic_index_pending" in codes:

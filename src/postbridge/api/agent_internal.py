@@ -396,16 +396,8 @@ def list_material_catalogues(_tenant_id: str = Depends(require_service_tenant)):
     return {"items": catalogue_options()}
 
 
-@router.post("/internal/service/agent/tasks/{task_id}/material-probe-context/{probe_id}", include_in_schema=False)
-def read_material_probe_context(
-    task_id: str,
-    probe_id: str,
-    request: Request,
-    body: Any = Body(),
-    session: Session = Depends(get_db_session),
-):
+def _material_context_response(task_id, probe_id, request, body, session, read_context, *, album_version=None):
     from postbridge.integrations.material_mcp import OCCURRENCE_ERRORS, VERSION, OccurrenceStopped
-    from postbridge.services.material_mcp_context import probe_context
 
     settings = get_settings()
     headers = {"Cache-Control": "no-store"}
@@ -418,10 +410,52 @@ def read_material_probe_context(
             code = ("MATERIAL_PROBE_UNAUTHORIZED" if exc.code == "AUTH_UNAUTHORIZED"
                     else "MATERIAL_PROBE_INVALID_CONTEXT")
             raise OccurrenceStopped(code) from None
-        return JSONResponse(probe_context(session, tenant_id, task_id, probe_id, body), headers=headers)
+        return JSONResponse(read_context(session, tenant_id, task_id, probe_id, body), headers=headers)
     except OccurrenceStopped as exc:
-        return JSONResponse({"version": VERSION, "probe_id": probe_id, "scope": "occurrence", "code": exc.code},
-                            status_code=OCCURRENCE_ERRORS[exc.code], headers=headers)
+        if album_version:
+            error = {"version": album_version, "run_id": probe_id, "status": "error", "code": exc.code}
+        else:
+            error = {"version": VERSION, "probe_id": probe_id, "scope": "occurrence", "code": exc.code}
+        return JSONResponse(error, status_code=OCCURRENCE_ERRORS[exc.code], headers=headers)
+
+
+@router.post("/internal/service/agent/tasks/{task_id}/material-probe-context/{probe_id}", include_in_schema=False)
+def read_material_probe_context(
+    task_id: str,
+    probe_id: str,
+    request: Request,
+    body: Any = Body(),
+    session: Session = Depends(get_db_session),
+):
+    from postbridge.services.material_mcp_context import probe_context
+
+    return _material_context_response(task_id, probe_id, request, body, session, probe_context)
+
+
+@router.post("/internal/service/agent/tasks/{task_id}/material-topic-index-context/{probe_id}", include_in_schema=False)
+def read_material_topic_index_context(
+    task_id: str,
+    probe_id: str,
+    request: Request,
+    body: Any = Body(),
+    session: Session = Depends(get_db_session),
+):
+    from postbridge.services.material_topic_index import context
+
+    return _material_context_response(task_id, probe_id, request, body, session, context)
+
+
+@router.post("/internal/service/agent/tasks/{task_id}/editorial-album-topic-index-context/{run_id}", include_in_schema=False)
+def read_editorial_album_topic_index_context(
+    task_id: str,
+    run_id: str,
+    request: Request,
+    body: Any = Body(),
+    session: Session = Depends(get_db_session),
+):
+    from postbridge.services.editorial_album_index import VERSION, context
+
+    return _material_context_response(task_id, run_id, request, body, session, context, album_version=VERSION)
 
 
 @router.post("/internal/service/agent/tasks", include_in_schema=False)

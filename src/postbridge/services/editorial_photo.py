@@ -188,8 +188,8 @@ def render_layout(layout, passage, language, directory):
         yield output.read_bytes()
 
 
-def choose_photo_topic(session, tenant_id, channel_id, candidates, provider):
-    """Reuse the album's single embedding call and reserve only a vetted topic."""
+def choose_photo_topic(session, tenant_id, channel_id, candidates, provider, *, scheduled_slot=None, run_id=None):
+    """Measure within the selected execution contract and reserve only a vetted topic."""
     from postbridge.services.topic_novelty import Topic, TopicHistory, lock_channel
 
     proposals = [(candidate, Topic(candidate.get("headline") or "", candidate.get("body_markdown") or "",
@@ -197,35 +197,41 @@ def choose_photo_topic(session, tenant_id, channel_id, candidates, provider):
                  for candidate in candidates[:PHOTO_TOPIC_CANDIDATES]]
     history = TopicHistory(session, tenant_id, channel_id)
     measured = {}
-    usage = None
+    usage = index_code = None
 
     def compare(history, index, candidate, topic):
         if "possible_duplicate" in (candidate.get("risk_flags") or []):
             return {"decision": "repeat", "reason": "editorial_duplicate_guard"}
         return history.compare(topic, measured_embedding=measured.get(index))
 
-    for index, (candidate, topic) in enumerate(proposals):
-        if compare(history, index, candidate, topic)["decision"] == "repeat" or not topic.embedding_text:
-            continue
-        vector, usage = provider.invoke_embedding(text=topic.embedding_text)
-        if vector:
-            measured[index] = (provider.embedding_model_name or provider.model_name, vector)
-        break
+    if scheduled_slot is not None:
+        from postbridge.services.editorial_album_index import measure
 
-    # Compare again under the same channel lock used to reserve prepared topics.
-    # No provider call takes place while holding this lock.
-    lock_channel(session, tenant_id, channel_id)
+        measured, index_code = measure(session, run_id, scheduled_slot, proposals, history)
+    else:
+        for index, (candidate, topic) in enumerate(proposals):
+            if compare(history, index, candidate, topic)["decision"] == "repeat" or not topic.embedding_text:
+                continue
+            vector, usage = provider.invoke_embedding(text=topic.embedding_text)
+            if vector:
+                measured[index] = (provider.embedding_model_name or provider.model_name, vector)
+            break
+        lock_channel(session, tenant_id, channel_id)
+    # Both paths compare fresh history while holding the same reservation lock.
     history = TopicHistory(session, tenant_id, channel_id)
     decisions = []
     for index, (candidate, topic) in enumerate(proposals):
         decision = compare(history, index, candidate, topic)
+        if index_code and decision["decision"] == "pending":
+            decision["index_code"] = index_code
         decisions.append({"position": index, **decision})
         if decision["decision"] == "fresh":
             return candidate, measured.get(index), decisions, usage, None
     blocked = next((decision for decision in decisions if decision["decision"] == "pending"), decisions[0])
     diagnostic = ("Topic novelty could not be verified before producing the album"
                   if blocked["decision"] == "pending" else "Every proposed topic repeats existing channel work")
-    return proposals[0][0], measured.get(0), decisions, usage, diagnostic
+    position = blocked["position"]
+    return proposals[position][0], measured.get(position), decisions, usage, diagnostic
 
 
 def materialize_photo(session, task, run, candidate, layout_data, policy, *, guardrail_blocked, publish):

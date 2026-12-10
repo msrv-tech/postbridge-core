@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from time import time
+from types import SimpleNamespace
 from uuid import uuid4
 import json
 
@@ -239,6 +240,7 @@ class ActiveOccurrence:
         return True
 
     def close(self, owner, state, code, stamp):
+        state = {key: value for key, value in state.items() if key != "active_topic_index"}
         if self.consumer_id:
             if owner and (owner.material_refill or {}).get("ticket_id") == self.ticket_id:
                 owner.material_refill = {**state, "status": "closed", "result": code}
@@ -283,8 +285,8 @@ class ActiveOccurrence:
             raise OccurrenceStopped()
         return config
 
-    def current(self):
-        task, consumer, owner, state = self.rows(lock=True)
+    def current(self, *, lock=True):
+        task, consumer, owner, state = self.rows(lock=lock)
         stamp = now_ms()
         if state.get("fence") != self.fence:
             raise OccurrenceStopped()
@@ -318,6 +320,7 @@ class ActiveOccurrence:
         _, _, owner, state, _ = self.current()
         if state["ordinal"] != ordinal:
             raise OccurrenceStopped()
+        state.pop("active_topic_index", None)
         self.write(owner, {**state, "ordinal": ordinal + 1, "active_probe": None,
                            "attempts": [*state["attempts"], attempt]})
         self.db.commit()
