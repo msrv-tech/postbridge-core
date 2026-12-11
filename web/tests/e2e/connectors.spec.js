@@ -23,7 +23,7 @@ test.afterEach(async ({ page }, testInfo) => {
   expect(calls.filter(call => /^\/workspaces\/[^/]+\/connectors(?:\/[^/]+)?$/.test(call.path))).toEqual([])
 })
 
-async function mockApi(page, { market = 'ru', locale = market === 'ru' ? 'ru' : 'en', authenticated = false, catalog, personal, delay, workspaceStatus = 200, workspaceHtml = false } = {}) {
+async function mockApi(page, { market = 'ru', locale = market === 'ru' ? 'ru' : 'en', authenticated = false, catalog, personal, delay, workspaceStatus = 200, workspaceHtml = false, freshImport } = {}) {
   const calls = []
   observedApiCalls.set(page, calls)
   await page.addInitScript(({ locale, authenticated }) => {
@@ -63,6 +63,9 @@ async function mockApi(page, { market = 'ru', locale = market === 'ru' ? 'ru' : 
         documentation_url: 'https://example.test/provider-guide',
         ...(item.kind === 'mcp' ? { mcp: { docs_url: '/mcp/docs', server_url: '/mcp' } } : {}),
       })
+    }
+    if (freshImport && path === '/workspaces/ws-one/external-apps/onec-fresh-extension/drafts') {
+      return freshImport({ route, request, json })
     }
     if (path.endsWith('/media/generation-jobs')) return json({ items: [] })
     if (path.endsWith('/videos/capabilities')) return json({ enabled: false })
@@ -1292,4 +1295,111 @@ test('commerce marketer keeps chat locale separate from video language and prese
   await expect(second).toContainText('Голос: Charon')
   expect(turns[2]).toMatchObject({ question: secondQuestion, conversation_id: conversationId, locale: 'ru' })
   expect(turns[2].request_key).not.toBe(turns[0].request_key)
+})
+
+const freshGuide = '/connectors/onec-fresh-extension'
+const freshWorkspaceGuide = '/workspaces/ws-one' + freshGuide
+const freshAction = '/workspaces/ws-one/external-apps/onec-fresh-extension/drafts'
+const freshId = '7297145c-5153-4022-a5c6-d03e404cad47'
+const freshRoute = '/workspaces/ws-one/content/' + freshId
+const freshFact = {
+  version: '1c-fresh-item.v1', request_id: '0daeb58f-eee3-4f4f-91f7-2f485da88ff2',
+  item_id: 'product-42', kind: 'product', name: 'Synthetic 1C item',
+}
+
+test('1C public guide keeps the planned listing and never checks workspace import', async ({ page }) => {
+  const calls = await mockApi(page, { freshImport: ({ json }) => json({ enabled: true }) })
+  await page.goto(freshGuide)
+  await expect(page.locator('[data-connector-detail="onec-fresh-extension"]')).toHaveAttribute('data-readiness', 'planned')
+  await expect(page.getByRole('button', { name: 'Создать черновик' })).toHaveCount(0)
+  expect(calls.filter(call => call.path === freshAction)).toEqual([])
+})
+
+for (const status of [403, 404, 405]) {
+  test(`1C does not show import controls without authenticated capability (${status})`, async ({ page }) => {
+    const calls = await mockApi(page, { authenticated: true, locale: 'en', freshImport: ({ json }) => json({}, status) })
+    const capability = page.waitForResponse(response => new URL(response.url()).pathname === freshAction)
+    await page.goto(freshWorkspaceGuide)
+    expect((await capability).status()).toBe(status)
+    await expect(page.locator('[data-connector-detail="onec-fresh-extension"]')).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Create draft', exact: true })).toHaveCount(0)
+    expect(calls.filter(call => call.path === freshAction)).toEqual([{ method: 'GET', path: freshAction }])
+  })
+}
+
+test('1C upload on mobile validates one export and retries the same draft request', async ({ page }, testInfo) => {
+  const writes = []
+  await page.setViewportSize({ width: 390, height: 900 })
+  await mockApi(page, { authenticated: true, freshImport: ({ route, request, json }) => {
+    if (request.method() === 'GET') return json({ enabled: true })
+    writes.push(request.postDataJSON())
+    if (writes.length === 1) return route.abort('connectionreset')
+    return json({ route: freshRoute, post_reference: { id: freshId }, idempotent_replay: true })
+  } })
+  await page.goto(freshWorkspaceGuide)
+  const form = page.getByRole('region', { name: 'Импорт черновика из 1С' })
+  const file = form.getByLabel('Файл JSON')
+  const json = form.getByLabel('Вставьте JSON')
+  const submit = form.getByRole('button', { name: 'Создать черновик', exact: true })
+  await file.setInputFiles({ name: 'broken.json', mimeType: 'application/json', buffer: Buffer.from('{') })
+  await expect(form.getByRole('alert')).toContainText('Не удалось разобрать JSON')
+  await expect(submit).toBeDisabled()
+  await file.setInputFiles({ name: 'big.json', mimeType: 'application/json', buffer: Buffer.alloc(65537, 'x') })
+  await expect(form.getByRole('alert')).toContainText('превышает 64 КБ')
+  await file.setInputFiles({ name: 'items.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify([freshFact])) })
+  await expect(form.getByRole('alert')).toContainText('Нужен экспорт одной позиции')
+  await file.setInputFiles({ name: 'fact.json', mimeType: 'application/json', buffer: Buffer.from('\uFEFF' + JSON.stringify(freshFact)) })
+  await expect(json).toHaveValue(JSON.stringify(freshFact))
+  expect(writes).toEqual([])
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  await form.screenshot({ path: testInfo.outputPath('mobile-import-ru.png') })
+  await submit.click()
+  await expect(form.getByRole('alert')).toContainText('Повторите попытку с тем же JSON')
+  await expect(json).toHaveValue(JSON.stringify(freshFact))
+  await submit.click()
+  await expect(page).toHaveURL(new RegExp(freshRoute + '$'))
+  expect(writes).toEqual([freshFact, freshFact])
+})
+
+test('1C paste handles access revocation and rejects a different workspace route', async ({ page }) => {
+  const writes = []
+  await mockApi(page, { authenticated: true, locale: 'en', freshImport: ({ request, json }) => {
+    if (request.method() === 'GET') return json({ enabled: true })
+    writes.push(request.postDataJSON())
+    if (writes.length === 1) return json({ route: '/workspaces/ws-two/content/' + freshId, post_reference: { id: freshId } })
+    if (writes.length === 2) return json({ code: 'MCP_IDEMPOTENCY_CONFLICT' }, 409)
+    return json({}, 403)
+  } })
+  await page.goto(freshWorkspaceGuide)
+  const section = page.getByRole('region', { name: 'Import a draft from 1C' })
+  const editor = section.getByLabel('Paste JSON')
+  const submit = section.getByRole('button', { name: 'Create draft' })
+  await editor.fill(JSON.stringify({ ...freshFact, auto_publish: true }))
+  await submit.click()
+  await expect(section.getByRole('alert')).toContainText('Use a 1c-fresh-item.v1 export')
+  expect(writes).toEqual([])
+  await editor.fill(JSON.stringify(freshFact))
+  await submit.click()
+  await expect(section.getByRole('alert')).toContainText('Retry with the same JSON')
+  await expect(page).toHaveURL(new RegExp(freshWorkspaceGuide + '$'))
+  await submit.click()
+  await expect(section.getByRole('alert')).toContainText('already used for different data')
+  await submit.click()
+  await expect(section.getByRole('alert')).toContainText('You need permission')
+  await expect(editor).toHaveCount(0)
+  expect(writes).toEqual([freshFact, freshFact, freshFact])
+})
+
+test('1C hides the form when availability changes between the check and POST', async ({ page }) => {
+  const calls = await mockApi(page, { authenticated: true, locale: 'en',
+    freshImport: ({ request, json }) => request.method() === 'GET'
+      ? json({ enabled: true }) : json({ code: 'ONEC_FRESH_IMPORT_UNAVAILABLE' }, 404),
+  })
+  await page.goto(freshWorkspaceGuide)
+  const section = page.getByRole('region', { name: 'Import a draft from 1C' })
+  await section.getByLabel('Paste JSON').fill(JSON.stringify(freshFact))
+  await section.getByRole('button', { name: 'Create draft' }).click()
+  await expect(section.getByRole('alert')).toContainText('currently unavailable in this workspace')
+  await expect(section.getByRole('button', { name: 'Create draft' })).toHaveCount(0)
+  expect(calls.filter(call => call.path === freshAction).map(call => call.method)).toEqual(['GET', 'POST'])
 })

@@ -31,3 +31,18 @@ export function revokeWorkspaceExternalAppInstallation(workspaceId, installation
     method: 'DELETE',
   })
 }
+
+const onecFreshDraftsPath = workspaceId =>
+  `/workspaces/${encodeURIComponent(workspaceId)}/external-apps/onec-fresh-extension/drafts`
+
+export function getOnecFreshDraftImport(workspaceId, signal) {
+  return api(onecFreshDraftsPath(workspaceId), { cache: 'no-store', signal })
+}
+
+export function importOnecFreshDraft(workspaceId, item, signal) {
+  return api(onecFreshDraftsPath(workspaceId), {
+    method: 'POST',
+    body: JSON.stringify(item),
+    signal,
+  })
+}

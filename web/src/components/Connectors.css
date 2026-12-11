@@ -61,6 +61,13 @@
 .connector-detail-section ol { padding-left:1.3rem; }
 .connector-detail-section li { padding:.4rem 0; }
 .connector-actions { display:flex;align-items:center;flex-wrap:wrap;gap:.75rem;margin-top:1.25rem; }
+.connector-import-fields { display:grid;gap:.55rem;min-width:0;margin:0;padding:0;border:0; }
+.connector-import-fields textarea { width:100%;min-width:0; }
+.connector-import-upload { justify-self:start;cursor:pointer; }
+.connector-import-fields :focus-visible + .connector-import-upload { outline:2px solid currentColor;outline-offset:3px; }
+.connector-import-fields:disabled .connector-import-upload { opacity:.55;cursor:default; }
+.connector-import-fields textarea { resize:vertical;font-family:monospace; }
+.connector-import-fields .connector-actions { margin-top:.4rem; }
 .connector-workspace-choice { margin-top:1rem;padding:1rem;background:var(--bg-muted);border-radius:12px; }
 .connector-workspace-choice label { display:block; }
 .connector-workspace-choice select { display:block;min-width:0;max-width:100%;width:100%;margin-top:.5rem; }

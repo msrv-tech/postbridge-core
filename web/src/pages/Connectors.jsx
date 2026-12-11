@@ -5,6 +5,7 @@ import CustomMcpSettings from '../components/CustomMcpSettings'
 import CommercePilot from '../components/CommercePilot'
 import CommerceMarketer from '../components/CommerceMarketer'
 import WooCommercePilot from '../components/WooCommercePilot'
+import OnecFreshDraftImport from '../components/OnecFreshDraftImport'
 import PublicLayout from '../components/PublicLayout'
 import { ConnectorAgentLinks, ConnectorAvailability, ConnectorGroups, ConnectorLogo, ConnectorPersonalConnection, ConnectorProtocol, ConnectorReadiness, ConnectorRoadmap, connectorPath } from '../components/ConnectorCatalog'
 import { getPublicExternalAppManifest } from '../adapters/externalApps'
@@ -70,6 +71,7 @@ function ConnectorDetail({ item, workspaceId, user, pilot, actorId }) {
     {!workspaceId && <h1>{copy.name}</h1>}
     <ConnectorProtocol item={item} />
     <p className="connector-benefit">{copy.benefit}</p>
+    {item.id === 'onec-fresh-extension' && activeWorkspace && actorId && <OnecFreshDraftImport workspaceId={workspaceId} />}
     {pilot && <CommercePilot pilot={pilot} workspaceId={workspaceId} actorId={actorId} />}
     <section className="connector-detail-section" aria-labelledby="connector-availability-title">
       <h2 id="connector-availability-title">{t('connectors.current')}</h2>
