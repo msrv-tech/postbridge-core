@@ -18,7 +18,7 @@ from postbridge.domain.models import PostPayload, TelegramAlbumReceipt
 from postbridge.integrations.media_download import (
     DownloadedMedia, article_media_error, article_media_type, media_urls, read_article_media,
 )
-from postbridge.integrations.telegram.photo_validation import is_valid_telegram_photo
+from postbridge.integrations.telegram.photo_validation import is_valid_telegram_photo, static_webp_as_png
 from postbridge.integrations.telegram.proxy_config import (
     httpx_proxy_arg,
     should_retry_telegram_bot_api_without_proxy,
@@ -182,7 +182,7 @@ class TelegramPublisher:
     def _send_article_media(self, token: str, chat_id: str, payload: PostPayload, urls: list[str], caption: str) -> str | None:
         if len(urls) > 2:
             raise article_media_error("telegram", "UNSUPPORTED", "Use one native attachment or a two-photo album")
-        types = [article_media_type(payload, url, source="telegram") for url in urls]
+        types = [article_media_type(payload, url, source="telegram", allow_webp=True) for url in urls]
         if types == ["video/mp4"]:
             video = read_article_media(payload, urls[0], source="telegram", max_bytes=_VIDEO_UPLOAD_MAX_BYTES)
             return self._send_uploaded_video(token, chat_id, video, caption)
@@ -191,7 +191,14 @@ class TelegramPublisher:
 
         photos = []
         for url in urls:
-            photo = read_article_media(payload, url, source="telegram", max_bytes=_PHOTO_UPLOAD_MAX_BYTES)
+            photo = read_article_media(
+                payload, url, source="telegram", max_bytes=_PHOTO_UPLOAD_MAX_BYTES, allow_webp=True,
+            )
+            if photo.content_type == "image/webp":
+                png = static_webp_as_png(photo.data, max_bytes=_PHOTO_UPLOAD_MAX_BYTES)
+                if png is None:
+                    raise article_media_error("telegram", "INVALID", "The WebP must be a static photo within Telegram limits")
+                photo = DownloadedMedia(url, png, "image/png", "postbridge-media.png")
             if not is_valid_telegram_photo(photo.data, png=photo.content_type == "image/png"):
                 raise article_media_error("telegram", "INVALID", "The managed photo does not meet Telegram image limits")
             photos.append(photo)

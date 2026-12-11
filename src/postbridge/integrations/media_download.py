@@ -13,7 +13,9 @@ from postbridge.domain.errors import ExternalApiError
 from postbridge.domain.models import PostPayload
 from postbridge.infrastructure.media_storage import read_media_object
 
-_ARTICLE_MEDIA_EXTENSIONS = {"image/jpeg": ".jpg", "image/png": ".png", "video/mp4": ".mp4"}
+_ARTICLE_MEDIA_EXTENSIONS = {
+    "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "video/mp4": ".mp4",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,12 +49,12 @@ def filename_from_url(url: str) -> str:
     return name or "postbridge-media"
 
 
-def article_media_type(payload: PostPayload, url: str, *, source: str) -> str:
+def article_media_type(payload: PostPayload, url: str, *, source: str, allow_webp: bool = False) -> str:
     asset = (payload.article_media or {}).get(url)
     content_type = asset.content_type if asset else ""
     if content_type == "image/jpg":
         content_type = "image/jpeg"
-    if content_type not in _ARTICLE_MEDIA_EXTENSIONS:
+    if content_type not in _ARTICLE_MEDIA_EXTENSIONS or (content_type == "image/webp" and not allow_webp):
         raise article_media_error(source, "UNSUPPORTED", "Expected a managed JPEG, PNG or MP4 attachment")
     return content_type
 
@@ -62,8 +64,10 @@ def article_media_error(source: str, suffix: str, message: str, *, retryable: bo
                             retryable=retryable, details={"publication_outcome": "not_sent"})
 
 
-def read_article_media(payload: PostPayload, url: str, *, source: str, max_bytes: int) -> DownloadedMedia:
-    content_type = article_media_type(payload, url, source=source)
+def read_article_media(
+    payload: PostPayload, url: str, *, source: str, max_bytes: int, allow_webp: bool = False,
+) -> DownloadedMedia:
+    content_type = article_media_type(payload, url, source=source, allow_webp=allow_webp)
     asset = payload.article_media[url]
     if not 0 < asset.byte_size <= max_bytes:
         raise article_media_error(source, "TOO_LARGE", "The attachment exceeds the provider size limit")
@@ -74,6 +78,10 @@ def read_article_media(payload: PostPayload, url: str, *, source: str, max_bytes
     valid = {
         "image/jpeg": lambda: data.startswith(b"\xff\xd8\xff"),
         "image/png": lambda: data.startswith(b"\x89PNG\r\n\x1a\n"),
+        "image/webp": lambda: (
+            len(data) >= 20 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+            and int.from_bytes(data[4:8], "little") == len(data) - 8
+        ),
         "video/mp4": lambda: len(data) >= 16 and data[4:8] == b"ftyp" and 16 <= int.from_bytes(data[:4]) <= len(data),
     }
     if len(data) != asset.byte_size or not valid[content_type]():

@@ -328,13 +328,15 @@ def telegram_article_files(tmp_path_factory):
         check=True, timeout=15,
     )
     return {"cover": (_fixture_image("mjpeg"), "image/jpeg"), "other": (album_cover, "image/jpeg"),
-            "clip": (path.read_bytes(), "video/mp4")}
+            "clip": (path.read_bytes(), "video/mp4"), "webp": (_fixture_image("libwebp"), "image/webp")}
 
 
 @pytest.mark.parametrize(("kind", "ai_failure", "outcome"), [
     ("photo", False, "sent"),
     ("photo", True, "sent"),
     ("photo", True, "timeout"),
+    ("webp", False, "sent"),
+    ("webp", False, "timeout"),
     ("video", False, "sent"),
     ("video", True, "timeout"),
     ("video", False, "wrong_type"),
@@ -368,7 +370,7 @@ def test_scheduled_native_telegram_uses_managed_media_and_never_resends(
     objects = {}
     urls = []
     attachments = {
-        "photo": ("cover",), "video": ("clip",), "album": ("cover", "other"),
+        "photo": ("cover",), "webp": ("webp",), "video": ("clip",), "album": ("cover", "other"),
         "mixed": ("cover", "clip"), "too_many": ("cover", "other", "cover"),
     }[kind]
     monkeypatch.setenv("MEDIA_STORAGE_TYPE", "s3")
@@ -433,7 +435,7 @@ def test_scheduled_native_telegram_uses_managed_media_and_never_resends(
     def bot(request):
         requests.append(request)
         assert not pre_dispatch_error
-        method = {"photo": "sendPhoto", "video": "sendVideo", "album": "sendMediaGroup"}[kind]
+        method = {"photo": "sendPhoto", "webp": "sendPhoto", "video": "sendVideo", "album": "sendMediaGroup"}[kind]
         assert request.method == "POST" and request.url.host == "api.telegram.org"
         assert request.url.path.endswith("/" + method)
         multipart = request.headers["Content-Type"]
@@ -463,7 +465,7 @@ def test_scheduled_native_telegram_uses_managed_media_and_never_resends(
                 receipt[1]["document"] = receipt[1].pop("photo")
         else:
             caption = fields["caption"].get_payload(decode=True).decode()
-            file_fields = [kind]
+            file_fields = ["photo" if kind == "webp" else kind]
             receipt = {"message_id": 5321}
             if kind == "video":
                 assert fields["supports_streaming"].get_payload(decode=True) == b"true"
@@ -473,9 +475,14 @@ def test_scheduled_native_telegram_uses_managed_media_and_never_resends(
         assert ("fallback" if ai_failure else "Generated") in caption
         for field, asset in zip(file_fields, attachments, strict=True):
             data, mime = telegram_article_files[asset]
-            assert fields[field].get_content_type() == mime
-            assert fields[field].get_filename() == "postbridge-media." + ("mp4" if mime == "video/mp4" else "jpg")
-            assert fields[field].get_payload(decode=True) == data
+            if mime == "image/webp":
+                assert fields[field].get_content_type() == "image/png"
+                assert fields[field].get_filename() == "postbridge-media.png"
+                assert fields[field].get_payload(decode=True).startswith(b"\x89PNG\r\n\x1a\n")
+            else:
+                assert fields[field].get_content_type() == mime
+                assert fields[field].get_filename() == "postbridge-media." + ("mp4" if mime == "video/mp4" else "jpg")
+                assert fields[field].get_payload(decode=True) == data
         assert all(url.encode() not in request.content for url in urls)
         if outcome == "timeout":
             raise httpx.ReadTimeout("Stub lost final response", request=request)

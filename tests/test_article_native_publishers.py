@@ -3,6 +3,7 @@
 from email import policy
 from email.parser import BytesParser
 import json
+import subprocess
 from urllib.parse import parse_qs
 
 import httpx
@@ -20,6 +21,8 @@ from postbridge.integrations.facebook.publisher import FacebookPublisher
 from postbridge.integrations.instagram.publisher import InstagramPublisher
 from postbridge.integrations.mastodon.publisher import MastodonPublisher
 from postbridge.integrations.max.publisher import MaxPublisher
+from postbridge.integrations.media_download import article_media_type
+from postbridge.integrations.telegram.photo_validation import is_valid_telegram_photo
 from postbridge.integrations.telegram.publisher import TelegramPublisher
 from postbridge.integrations.vk.publisher import VKPublisher
 from postbridge.integrations.x.publisher import XPublisher
@@ -331,7 +334,9 @@ def test_no_native_media_url_fetch_or_fallback_for_unmanaged_attachment(monkeypa
     assert error.value.details["publication_outcome"] == "not_sent"
 
 
-@pytest.mark.parametrize(("codec", "mime", "extension"), [("mjpeg", "image/jpeg", "jpg"), ("png", "image/png", "png")])
+@pytest.mark.parametrize(("codec", "mime", "extension"), [
+    ("mjpeg", "image/jpeg", "jpg"), ("png", "image/png", "png"), ("libwebp", "image/webp", "png"),
+])
 def test_telegram_article_photo_is_a_native_multipart_upload(monkeypatch, codec, mime, extension):
     photo = _fixture_image(codec)
     calls = []
@@ -348,8 +353,14 @@ def test_telegram_article_photo_is_a_native_multipart_upload(monkeypatch, codec,
         assert parts["chat_id"].get_payload(decode=True) == b"@stub"
         assert parts["caption"].get_payload(decode=True) == b"Caption\n\nhttps://article.example.test"
         assert parts["photo"].get_filename() == f"postbridge-media.{extension}"
-        assert parts["photo"].get_content_type() == mime
-        assert parts["photo"].get_payload(decode=True) == photo
+        outgoing = parts["photo"].get_payload(decode=True)
+        if mime == "image/webp":
+            assert parts["photo"].get_content_type() == "image/png"
+            assert outgoing.startswith(b"\x89PNG\r\n\x1a\n")
+            assert is_valid_telegram_photo(outgoing, png=True)
+        else:
+            assert parts["photo"].get_content_type() == mime
+            assert outgoing == photo
         assert MEDIA_URL.encode() not in request.content
         return httpx.Response(200, json={"ok": True, "result": {"message_id": 12}})
 
@@ -362,6 +373,42 @@ def test_telegram_article_photo_is_a_native_multipart_upload(monkeypatch, codec,
                        article_media={MEDIA_URL: ManagedPostMedia("managed-cover", mime, len(photo))})
     assert TelegramPublisher().publish_post("@stub", post, TelegramCredentials(bot_token="test")) == "12"
     assert len(calls) == 1
+    assert post.article_media[MEDIA_URL].content_type == mime
+
+
+@pytest.mark.parametrize("kind", ["corrupt", "animated"])
+def test_telegram_rejects_non_static_or_invalid_webp_before_sending(monkeypatch, kind):
+    if kind == "animated":
+        data = subprocess.check_output(
+            ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=64x64",
+             "-frames:v", "2", "-threads", "1", "-c:v", "libwebp_anim", "-f", "webp", "pipe:1"],
+            timeout=15,
+        )
+        assert data[12:16] == b"VP8X" and data[20] & 0x02
+    else:
+        # Keep a valid RIFF envelope so the decoder, not just the signature check, rejects it.
+        original = _fixture_image("libwebp")
+        tail = original[8:len(original) // 2]
+        data = b"RIFF" + len(tail).to_bytes(4, "little") + tail
+
+    monkeypatch.setattr("postbridge.integrations.media_download.read_media_object",
+                        lambda key, *, max_bytes: data)
+    monkeypatch.setattr(TelegramPublisher, "_request_bot_api",
+                        lambda *args, **kwargs: pytest.fail("Invalid WebP must not reach Telegram"))
+    post = PostPayload("article", "Caption", media_url=MEDIA_URL,
+                       article_media={MEDIA_URL: ManagedPostMedia("cover", "image/webp", len(data))})
+    with pytest.raises(ExternalApiError) as error:
+        TelegramPublisher().publish_post("@stub", post, TelegramCredentials(bot_token="test"))
+    assert error.value.code == "EXTERNAL_API_TELEGRAM_MEDIA_INVALID"
+    assert error.value.details["publication_outcome"] == "not_sent"
+
+
+def test_other_article_publishers_keep_default_webp_rejection():
+    post = PostPayload("article", "Caption", media_url=MEDIA_URL,
+                       article_media={MEDIA_URL: ManagedPostMedia("cover", "image/webp", 32)})
+    with pytest.raises(ExternalApiError) as error:
+        article_media_type(post, MEDIA_URL, source="vk")
+    assert error.value.code == "EXTERNAL_API_VK_MEDIA_UNSUPPORTED"
 
 
 @pytest.mark.parametrize("damage", ["oversize", "truncated"])
