@@ -99,6 +99,52 @@ test('Telegram bot link keeps the channel when sign-in is required', async ({ pa
   expect(new URL(page.url()).searchParams.get('return_to')).toBe(activationPath)
 })
 
+for (const existing of [false, true]) {
+  test(`managed Telegram resumes after returning to the wizard and reloading (${existing ? 'existing' : 'new'} channel)`, async ({ page }) => {
+    await mockSaasBff(page)
+    const workspaceId = 'ws-1'
+    const endpoint = `/workspaces/${workspaceId}/external-apps/moysklad-app/telegram-bridge`
+    const channelId = existing ? '-1004256472132' : '-1004256472133'
+    const setup = { ticket: 'f'.repeat(64), url: 'https://t.me/postbridge_test_bot?start=test', bot: '@postbridge_test_bot' }
+    let state = { state: 'idle' }
+    const connections = []
+    let starts = 0
+    await page.addInitScript(({ workspaceId, endpoint }) => {
+      sessionStorage.setItem('postbridge_workspace_entry', JSON.stringify({ workspaceId, telegramBridgePath: endpoint, token: 'managed-token' }))
+      localStorage.setItem('postbridge.locale', 'en')
+    }, { workspaceId, endpoint })
+    await page.route(`**${endpoint}/status`, route => route.fulfill({ json: state }))
+    await page.route(`**${endpoint}/start`, route => {
+      starts += 1
+      state = { ...setup, state: 'awaiting_bot' }
+      return route.fulfill({ json: state })
+    })
+    await page.route(`**${endpoint}/connect`, route => {
+      connections.push(route.request().postDataJSON())
+      state = { state: 'connected', channel_title: 'Test destination' }
+      return route.fulfill({ json: { bridge_id: 'bridge-telegram', channel_title: state.channel_title } })
+    })
+
+    await page.goto(`/workspaces/${workspaceId}/${existing ? 'channels/add' : 'migrate'}`)
+    if (existing) await expect(page.getByLabel('Platform')).toHaveValue('telegram')
+    await page.getByRole('button', { name: 'Get bot link', exact: true }).click()
+    await expect(page.getByRole('link', { name: 'Open bot in Telegram', exact: false })).toBeVisible()
+    await page.reload()
+    await expect(page.getByRole('link', { name: 'Open bot in Telegram', exact: false })).toBeVisible()
+    state = { ...setup, state: 'verified', channels: existing ? [{ id: channelId, title: 'Previously connected' }] : [] }
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await expect(page.getByText('Your Telegram account is verified.', { exact: true })).toBeVisible()
+    if (existing) await page.getByLabel('Connected channel', { exact: true }).selectOption(channelId)
+    else await page.getByLabel('Telegram channel', { exact: true }).fill(channelId)
+    await page.reload()
+    await expect(page.getByLabel('Telegram channel', { exact: true })).toHaveValue(channelId)
+    await page.getByRole('region', { name: 'Connect Telegram for publishing' }).getByRole('button', { name: 'Create bridge' }).click()
+    await expect(page).toHaveURL(/\/channels\?success=channel_connected$/)
+    expect(starts).toBe(1)
+    expect(connections).toEqual([{ ticket: setup.ticket, channel_id: channelId }])
+  })
+}
+
 async function mockSaasBff(page, calls = []) {
   await page.route('**/*', async (route) => {
     const request = route.request()

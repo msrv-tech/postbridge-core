@@ -22,6 +22,7 @@ import {
 import AppShell from '../components/AppShell'
 import { useWorkspaceSwitchGuard } from '../components/WorkspaceNavigation'
 import TelegramDeepLinkField from '../components/TelegramDeepLinkField'
+import TelegramWorkspaceBridge from '../components/TelegramWorkspaceBridge'
 import { listInstallationSecrets, upsertInstallationSecret } from '../adapters/installationSecrets'
 import { isSelfhostMode } from '../adapters/runtime'
 import { telegramBridgePath } from '../adapters/workspaceSession'
@@ -80,13 +81,13 @@ const GLOBAL_PLATFORM_COPY = {
 export default function AddChannel() {
   const { t } = useI18n()
   const { workspaceId } = useParams()
-  const availablePlatforms = telegramBridgePath(workspaceId) ? PLATFORMS.filter(({ id }) => id !== 'telegram') : PLATFORMS
+  const telegramSetup = telegramBridgePath(workspaceId)
   const [params] = useSearchParams()
   const navigate = useNavigate()
   const [platform, setPlatform] = useState(() => {
     const requested = params.get('platform')
-    return !isSelfhostMode() && isMetaChannelPlatform(requested) && isChannelPlatformEnabled(requested)
-      ? requested : availablePlatforms[0]?.id || 'postbridge'
+    return !isSelfhostMode() && (isMetaChannelPlatform(requested) || (requested === 'telegram' && telegramSetup)) && isChannelPlatformEnabled(requested)
+      ? requested : PLATFORMS[0]?.id || 'postbridge'
   })
   const [channelId, setChannelId] = useState('')
   const [title, setTitle] = useState('')
@@ -522,6 +523,15 @@ export default function AddChannel() {
     }
   }
 
+  const platformPicker = <div className="form-group">
+    <label htmlFor="platform"><PlatformLogo platform={platform} compact />{t('common.platform')}</label>
+    <select id="platform" value={platform} onChange={(e) => handlePlatformChange(e.target.value)} className="form-control">
+      {PLATFORMS.map((item) => <option key={item.id} value={item.id}>
+        {item.id === 'zen' ? t('platform.zen') : item.label}
+      </option>)}
+    </select>
+  </div>
+
   return (
     <AppShell
       title={t('addChannel.title')}
@@ -534,22 +544,12 @@ export default function AddChannel() {
     >
       <div className="card">
         <h3>{t('addChannel.newChannel')}</h3>
-        <form onSubmit={handleSubmit}>
-          <div className="form-group">
-            <label htmlFor="platform"><PlatformLogo platform={platform} compact />{t('common.platform')}</label>
-            <select
-              id="platform"
-              value={platform}
-              onChange={(e) => handlePlatformChange(e.target.value)}
-              className="form-control"
-            >
-              {availablePlatforms.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.id === 'zen' ? t('platform.zen') : p.label}
-                </option>
-              ))}
-            </select>
-          </div>
+        {platform === 'telegram' && telegramSetup ? <>
+          {platformPicker}
+          <TelegramWorkspaceBridge endpoint={telegramSetup}
+            onConnected={() => navigate(`/workspaces/${workspaceId}/channels?success=channel_connected`)} />
+        </> : <form onSubmit={handleSubmit}>
+          {platformPicker}
           {platform === 'youtube' ? <div>
             <p>{t('youtube.connectHint')}</p>
             <label className="checkbox-label">
@@ -1119,7 +1119,7 @@ export default function AddChannel() {
             </button>
           </div>
           </>}
-        </form>
+        </form>}
       </div>
     </AppShell>
   )
