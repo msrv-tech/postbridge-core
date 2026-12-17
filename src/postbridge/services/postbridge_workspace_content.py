@@ -243,8 +243,12 @@ def create_postbridge_content_item(
 
 
 def get_postbridge_content_item(
-    session: Session, *, tenant_id: str, content_id: str
+    session: Session, *, tenant_id: str, content_id: str, lock: bool = False
 ) -> ContentItemOrm | None:
+    if lock:
+        return session.scalar(select(ContentItemOrm).where(
+            ContentItemOrm.id == content_id, ContentItemOrm.tenant_id == tenant_id, ContentItemOrm.source_type == SOURCE_TYPE,
+        ).with_for_update().execution_options(populate_existing=True))
     row = session.get(ContentItemOrm, content_id)
     if row is None or row.tenant_id != tenant_id or row.source_type != SOURCE_TYPE:
         return None

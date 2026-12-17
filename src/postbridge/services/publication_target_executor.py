@@ -388,16 +388,19 @@ class PublicationTargetExecutor:
             if target.render_variant_id
             else None
         )
+        from postbridge.services import reviewed_publication
+
+        plan = self.session.get(PublicationPlanOrm, target.publication_plan_id)
+        reviewed = plan is not None and plan.strategy == reviewed_publication.STRATEGY
+        tracking = None
         content: ContentItemOrm | None = None
         content_item_id_for_payload = target.id
         if render:
             content_item_id_for_payload = render.content_item_id
             content = self.session.get(ContentItemOrm, render.content_item_id)
-        else:
-            plan = self.session.get(PublicationPlanOrm, target.publication_plan_id)
-            if plan:
-                content_item_id_for_payload = plan.content_item_id
-                content = self.session.get(ContentItemOrm, plan.content_item_id)
+        elif plan:
+            content_item_id_for_payload = plan.content_item_id
+            content = self.session.get(ContentItemOrm, plan.content_item_id)
 
         logger.info(
             "publication_target_run target_id=%s tenant_id=%s channel_id=%s platform=%s correlation_id=%s",
@@ -412,8 +415,14 @@ class PublicationTargetExecutor:
                 content_item_id=content_item_id_for_payload, render=render, content=content)
             if content is not None and content.tenant_id != target.tenant_id:
                 raise ValidationError(code="VALIDATION_CONTENT_NOT_FOUND", message="Publication content not found")
+            if reviewed:
+                tracking, reviewed_link = reviewed_publication.verify_target(
+                    self.session, target, channel, content, render, post,
+                )
             if not video_approval and content is not None:
                 _set_article_media(self.session, content, post)
+            if reviewed:
+                post.link_url = reviewed_link
             from postbridge.services.editorial_media import verify_scheduled_target
             editorial_media_approval = not video_approval and verify_scheduled_target(self.session, target, content, post)
             photo_approval = False
@@ -515,6 +524,8 @@ class PublicationTargetExecutor:
             target.status = PUBLICATION_TARGET_PUBLISHED
             target.published_at = now
             target.external_post_id = str(external_id) if external_id else None
+            if tracking is not None:
+                reviewed_publication.record_delivery(self.session, tracking, external_id)
             if receipt:
                 target.external_url = receipt.url
             elif (video_approval or photo_approval or (editorial_media_approval and target.platform == "telegram")) and external_id:

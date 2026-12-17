@@ -1799,7 +1799,9 @@ def cleanup_agent_runtime(
 
     # Video occurrences retain their production/billing provenance with the video project.
     from postbridge.services.material_selections import MATERIAL_GRAPHS
-    protected = ("video_autopilot", *MATERIAL_GRAPHS)
+    from postbridge.services.reviewed_publication import ADAPT_GRAPH
+
+    protected = ("video_autopilot", ADAPT_GRAPH, *MATERIAL_GRAPHS)
     trace_runs_stmt = select(AgentRunOrm).where(AgentRunOrm.created_at < trace_cutoff, AgentRunOrm.graph_name.not_in(protected))
     runs_stmt = select(AgentRunOrm).where(AgentRunOrm.created_at < review_cutoff, AgentRunOrm.graph_name.not_in(protected))
     reviews_stmt = select(ReviewQueueItemOrm).where(ReviewQueueItemOrm.created_at < review_cutoff)

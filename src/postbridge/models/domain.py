@@ -285,6 +285,26 @@ class PublicationTargetOrm(Base):
     )
 
 
+class ReviewedPublicationOrm(Base):
+    """Immutable admission receipt and selected bindings for an existing publication plan."""
+
+    __tablename__ = "reviewed_publications"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "request_key", name="uq_reviewed_publications_tenant_key"),
+    )
+
+    publication_plan_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("publication_plans.id", ondelete="CASCADE"), primary_key=True
+    )
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    )
+    request_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    request_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    receipt: Mapped[dict] = mapped_column(JSON, nullable=False)
+    bindings: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
 class VideoDeliveryStateOrm(Base):
     __tablename__ = "video_delivery_states"
     target_id: Mapped[str] = mapped_column(String(36), ForeignKey("publication_targets.id", ondelete="CASCADE"), primary_key=True)

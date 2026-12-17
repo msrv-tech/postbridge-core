@@ -441,6 +441,7 @@ def process_due_agent_tasks_task() -> int:
         from postbridge.models.domain import AgentRunOrm, PublicationPlanOrm
         from postbridge.services.editorial_media import STRATEGY as MEDIA_STRATEGY
         from postbridge.services.editorial_photo import PHOTO_STRATEGY
+        from postbridge.services.reviewed_publication import STRATEGY as REVIEWED_STRATEGY
         from postbridge.services.material_selections import MATERIAL_GRAPHS, enqueue
         from postbridge.services.ready_release_buffer import enabled
         task_refs = []
@@ -465,14 +466,16 @@ def process_due_agent_tasks_task() -> int:
         session.flush()
         material_runs = session.scalars(select(AgentRunOrm.id).where(AgentRunOrm.graph_name.in_(MATERIAL_GRAPHS),
             AgentRunOrm.status == "queued").order_by(AgentRunOrm.updated_at, AgentRunOrm.id).limit(25)).all()
-        editorial_targets = session.execute(select(PublicationTargetOrm.id, PublicationPlanOrm.strategy).join(PublicationPlanOrm).where(
-            PublicationPlanOrm.strategy.in_((PHOTO_STRATEGY, MEDIA_STRATEGY)), PublicationPlanOrm.status == "scheduled",
+        publication_targets = session.execute(select(PublicationTargetOrm.id, PublicationPlanOrm.strategy).join(PublicationPlanOrm).where(
+            PublicationPlanOrm.strategy.in_((PHOTO_STRATEGY, MEDIA_STRATEGY, REVIEWED_STRATEGY)),
+            PublicationPlanOrm.status == "scheduled",
             PublicationTargetOrm.status == "pending").order_by(PublicationTargetOrm.created_at).limit(25)).all()
         session.commit()
         session.close()
-        for target_id, strategy in editorial_targets:
-            prefix = "editorial-photo" if strategy == PHOTO_STRATEGY else "editorial-media"
-            process_publication_target_task.delay(target_id, f"{prefix}:{target_id}")
+        prefixes = {PHOTO_STRATEGY: "editorial-photo", MEDIA_STRATEGY: "editorial-media",
+                    REVIEWED_STRATEGY: "reviewed-publication"}
+        for target_id, strategy in publication_targets:
+            process_publication_target_task.delay(target_id, f"{prefixes[strategy]}:{target_id}")
         for args in task_refs:
             run_agent_task_task.delay(*args)
         for run_id in material_runs:

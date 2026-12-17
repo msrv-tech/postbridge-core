@@ -73,6 +73,7 @@ from postbridge.services.postbridge_workspace_content import (
     update_postbridge_content_item,
 )
 from postbridge.services.media_assets import delete_media_asset, store_media_asset
+from postbridge.services import reviewed_publication
 from postbridge.services.publication_planning import create_content_with_plan_and_targets
 from postbridge.storage.batch_import_run_store import BatchImportRunStore
 from postbridge.workers.tasks import process_batch_import_run_task, process_publication_target_task
@@ -1389,7 +1390,62 @@ def get_postbridge_content(
             message_key="error.validation.content_item_not_found",
             details={"content_id": content_id},
         )
-    return content_item_to_api_dict(row)
+    return reviewed_publication.content_snapshot(row)
+
+
+def require_reviewed_publication_tenant(tenant_id: str = Depends(require_service_tenant)) -> str:
+    if not get_settings().core_service_token:
+        raise ValidationError(code="AUTH_UNAUTHORIZED", message="Core service token is required")
+    return tenant_id
+
+
+@router.post("/internal/service/content-items/postbridge/{content_id}/reviewed-publication", include_in_schema=False)
+def admit_reviewed_publication(
+    content_id: UUID,
+    body: reviewed_publication.ReviewedPublicationRequest,
+    tenant_id: str = Depends(require_reviewed_publication_tenant),
+    session: Session = Depends(get_db_session),
+) -> dict:
+    return reviewed_publication.admit(session, tenant_id, str(content_id), body)
+
+
+@router.get(
+    "/internal/service/content-items/postbridge/{content_id}/reviewed-publication/{request_key}", include_in_schema=False,
+)
+def read_reviewed_publication(
+    content_id: UUID,
+    request_key: reviewed_publication.RequestKey,
+    tenant_id: str = Depends(require_reviewed_publication_tenant),
+    session: Session = Depends(get_db_session),
+) -> dict:
+    return reviewed_publication.read_receipt(session, tenant_id, str(content_id), request_key)
+
+
+@router.post(
+    "/internal/service/content-items/postbridge/{content_id}/reviewed-publication/adaptations/{operation_key}",
+    include_in_schema=False,
+)
+def prepare_reviewed_adaptation(
+    content_id: UUID,
+    operation_key: reviewed_publication.RequestKey,
+    body: reviewed_publication.ReviewedAdaptationRequest,
+    tenant_id: str = Depends(require_reviewed_publication_tenant),
+    session: Session = Depends(get_db_session),
+) -> dict:
+    return reviewed_publication.prepare_adaptation(session, tenant_id, str(content_id), operation_key, body)
+
+
+@router.get(
+    "/internal/service/content-items/postbridge/{content_id}/reviewed-publication/adaptations/{operation_key}",
+    include_in_schema=False,
+)
+def read_reviewed_adaptation(
+    content_id: UUID,
+    operation_key: reviewed_publication.RequestKey,
+    tenant_id: str = Depends(require_reviewed_publication_tenant),
+    session: Session = Depends(get_db_session),
+) -> dict:
+    return reviewed_publication.read_adaptation(session, tenant_id, str(content_id), operation_key)
 
 
 @router.patch(
@@ -1402,7 +1458,7 @@ def patch_postbridge_content(
     tenant_id: str = Depends(require_service_tenant),
     session: Session = Depends(get_db_session),
 ) -> dict:
-    row = get_postbridge_content_item(session, tenant_id=tenant_id, content_id=content_id)
+    row = get_postbridge_content_item(session, tenant_id=tenant_id, content_id=content_id, lock=True)
     if row is None:
         raise ValidationError(
             code="VALIDATION_CONTENT_ITEM_NOT_FOUND",
@@ -1410,6 +1466,7 @@ def patch_postbridge_content(
             message_key="error.validation.content_item_not_found",
             details={"content_id": content_id},
         )
+    reviewed_publication.reject_legacy_mutation(session, row)
     sched_at = (
         body.scheduled_publish_at
         if "scheduled_publish_at" in body.model_fields_set
@@ -1458,7 +1515,7 @@ def delete_postbridge_content(
     tenant_id: str = Depends(require_service_tenant),
     session: Session = Depends(get_db_session),
 ) -> Response:
-    row = get_postbridge_content_item(session, tenant_id=tenant_id, content_id=content_id)
+    row = get_postbridge_content_item(session, tenant_id=tenant_id, content_id=content_id, lock=True)
     if row is None:
         raise ValidationError(
             code="VALIDATION_CONTENT_ITEM_NOT_FOUND",
@@ -1466,6 +1523,7 @@ def delete_postbridge_content(
             message_key="error.validation.content_item_not_found",
             details={"content_id": content_id},
         )
+    reviewed_publication.reject_legacy_mutation(session, row)
     delete_postbridge_content_item(session, row=row)
     session.commit()
     return Response(status_code=204)

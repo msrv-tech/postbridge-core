@@ -62,6 +62,9 @@ def ingest_live_sync_publication(
     article_source = article is not None and article.tenant_id == tenant_id and article.source_type == SOURCE_TYPE
     article_meta = None
     if article_source:
+        from postbridge.services.reviewed_publication import reject_legacy_mutation
+
+        reject_legacy_mutation(session, article)
         destination = session.get(ChannelOrm, target_core_channel_id)
         if destination and not article_bridge_supported(destination.platform):
             raise ValidationError(code="VALIDATION_ARTICLE_TARGET_UNSUPPORTED",

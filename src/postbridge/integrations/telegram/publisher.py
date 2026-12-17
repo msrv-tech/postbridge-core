@@ -61,6 +61,20 @@ def _caption(text: str, link_url: str | None) -> str:
     return "\n\n".join(part for part in (prefix, link) if part)
 
 
+def validate_article_media(payload: PostPayload, urls: list[str]) -> tuple[list[str], str]:
+    """Check article layout and trusted metadata without reading attachment bytes."""
+    if len(urls) > 2:
+        raise article_media_error("telegram", "UNSUPPORTED", "Use one native attachment or a two-photo album")
+    types = [article_media_type(payload, url, source="telegram", allow_webp=True) for url in urls]
+    if "video/mp4" in types and len(types) != 1:
+        raise article_media_error("telegram", "UNSUPPORTED", "Use a single MP4 or a photo-only album")
+    for url, content_type in zip(urls, types, strict=True):
+        limit = _VIDEO_UPLOAD_MAX_BYTES if content_type == "video/mp4" else _PHOTO_UPLOAD_MAX_BYTES
+        if not 0 < payload.article_media[url].byte_size <= limit:
+            raise article_media_error("telegram", "TOO_LARGE", "The attachment exceeds the provider size limit")
+    return types, _caption(payload.text or "", payload.link_url)
+
+
 def _unknown_receipt(chat_id: str) -> ExternalApiError:
     return ExternalApiError(code="EXTERNAL_API_TELEGRAM_UNKNOWN_RESULT", message="Telegram returned an incomplete media receipt",
                             source="telegram", retryable=True, details={"target_channel": chat_id})
@@ -149,7 +163,7 @@ class TelegramPublisher:
             if payload.article_media is not None:
                 urls = media_urls(payload, limit=3)
                 if urls:
-                    return self._send_article_media(token, chat_id, payload, urls, _caption(text, payload.link_url))
+                    return self._send_article_media(token, chat_id, payload, urls)
             if payload.media_type == "video":
                 return self._send_video(token, chat_id, payload.media_url or "", _caption(text, payload.link_url))
             media_url = payload.media_url or (payload.media_urls[0] if payload.media_urls else None)
@@ -179,15 +193,11 @@ class TelegramPublisher:
                 details={"target_channel": target_channel, "reason": type(exc).__name__},
             ) from exc
 
-    def _send_article_media(self, token: str, chat_id: str, payload: PostPayload, urls: list[str], caption: str) -> str | None:
-        if len(urls) > 2:
-            raise article_media_error("telegram", "UNSUPPORTED", "Use one native attachment or a two-photo album")
-        types = [article_media_type(payload, url, source="telegram", allow_webp=True) for url in urls]
+    def _send_article_media(self, token: str, chat_id: str, payload: PostPayload, urls: list[str]) -> str | None:
+        types, caption = validate_article_media(payload, urls)
         if types == ["video/mp4"]:
             video = read_article_media(payload, urls[0], source="telegram", max_bytes=_VIDEO_UPLOAD_MAX_BYTES)
             return self._send_uploaded_video(token, chat_id, video, caption)
-        if "video/mp4" in types:
-            raise article_media_error("telegram", "UNSUPPORTED", "Use a single MP4 or a photo-only album")
 
         photos = []
         for url in urls:

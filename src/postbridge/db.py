@@ -342,6 +342,7 @@ def init_db() -> None:
         "batch_import_enqueued_posts",
         "batch_import_fetched_posts",
         "published_posts",
+        "reviewed_publications",
         "rss_feed_items",
         "rss_feeds",
         "bridges",
