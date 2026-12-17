@@ -502,13 +502,22 @@ class VideoAutopilot:
                 on_stage("generating_images")
                 generated_id = str(uuid5(NAMESPACE_URL, f"postbridge-video:{self.job_id}:image:{index}"))
                 name = f"image:{index}"
+                profile = (options.get("generation_profile") or {}).get("image")
                 payload = {
-                    "model": settings.video_image_model, "prompt": (
+                    "model": profile["model"] if profile else settings.video_image_model, "prompt": (
                         "Create one vertical 9:16 illustrative scene. No text, no readable UI, no logos, no watermark. "
                         + item["image_prompt"] + "\nStyle: " + options["style"]),
                     "size": "1024x1536", "n": 1, "response_format": "b64_json",
                 }
-                if video_image_generation.use_keyed_image(self.progress.get("steps", {}).get(name, {}), settings.ai_gateway_base_url):
+                if profile and profile["provider"] == "openai":
+                    from postbridge.integrations.gitsell.openai_media import IMAGE_PROFILE
+                    from postbridge.services.video_openai_media import paid_media_step
+
+                    result = paid_media_step(self, name=name, stage="image", payload={**payload, **IMAGE_PROFILE},
+                        artifact_id=generated_id, restore=lambda: self.restore_generated_image(generated_id),
+                        consume=lambda body: self.store_generated_image(base64.b64decode(body["data"][0]["b64_json"], validate=True),
+                                                                        generated_id, directory))
+                elif video_image_generation.use_keyed_image(self.progress.get("steps", {}).get(name, {}), settings.ai_gateway_base_url):
                     result = video_image_generation.generate_scene(
                         self, name=name, payload=payload, artifact_id=generated_id, directory=directory,
                     )

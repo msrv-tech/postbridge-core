@@ -2,6 +2,9 @@ import { useState, useEffect } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { clearToken } from '../adapters/sessionToken'
 import { listAdminWorkspaces } from '../adapters/admin'
+import { isSelfhostMode } from '../adapters/runtime'
+import { getWorkspaceSession } from '../adapters/workspaceSession'
+import AdminVideoGenerationMode from '../components/AdminVideoGenerationMode'
 import { useAuth } from '../useAuth'
 import AppShell from '../components/AppShell'
 import { useI18n } from '../i18n'
@@ -43,6 +46,8 @@ export default function Admin() {
       onLogout={handleLogout}
       showAdminLink
     >
+      {!isSelfhostMode() && !getWorkspaceSession() &&
+        <AdminVideoGenerationMode key={user.user_id || user.id} />}
       {loading && <p className="muted">{t('common.loading')}</p>}
       {!loading && error && <p className="error">{error}</p>}
       {!loading && (

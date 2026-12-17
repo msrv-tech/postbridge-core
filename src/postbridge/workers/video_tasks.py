@@ -19,6 +19,8 @@ from postbridge.services.video_autopilot import WaitingForStoredImage
 from postbridge.services.video_media import MAX_UPLOAD_BYTES, inspect_media, render_montage, video_error
 from postbridge.services.video_generation import WaitingForVideo
 from postbridge.services.video_image_generation import SETTLEMENT_PENDING, WaitingForImageReadback
+from postbridge.services.video_openai_media import KIND as OPENAI_MEDIA_KIND
+from postbridge.services.video_openai_media import SETTLEMENT_PENDING as OPENAI_SETTLEMENT_PENDING, WaitingForOpenAIMedia
 from postbridge.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
@@ -31,7 +33,8 @@ def dispatch_video_jobs():
         now = datetime.now(UTC)
         ids = session.scalars(select(VideoProductionJobOrm.id).where(VideoProductionJobOrm.status.in_(["cancelled", "failed"]),
             or_(VideoProductionJobOrm.progress_json["video_settlement_pending"].as_boolean().is_(True),
-                VideoProductionJobOrm.progress_json[SETTLEMENT_PENDING].as_boolean().is_(True)),
+                VideoProductionJobOrm.progress_json[SETTLEMENT_PENDING].as_boolean().is_(True),
+                VideoProductionJobOrm.progress_json[OPENAI_SETTLEMENT_PENDING].as_boolean().is_(True)),
             or_(VideoProductionJobOrm.lease_until.is_(None), VideoProductionJobOrm.lease_until < now)).limit(20)).all()
     for job_id in ids:
         celery_app.send_task("postbridge.video.settle_scenes", args=[job_id], queue="video")
@@ -92,6 +95,9 @@ def process_video_job(job_id: str):
         scenes, tenant_id = [{**scene, "scene_id": scene.get("scene_id") or str(uuid5(NAMESPACE_URL, f"video:{revision.id}:scene:{index}"))}
             for index, scene in enumerate(revision.scenes)], job.tenant_id
         options = dict(revision.production_options or {})
+        revision_id = revision.id
+        openai_started = any(step.get("kind") == OPENAI_MEDIA_KIND
+                             for step in (job.progress_json or {}).get("steps", {}).values())
         from postbridge.models.domain import VideoProjectOrm
         brief = session.get(VideoProjectOrm, revision.project_id).brief
         session.commit()
@@ -126,6 +132,17 @@ def process_video_job(job_id: str):
             if resume_assembly:
                 scenes = assembly["scenes"]
             else:
+                if (profile := options.get("generation_profile")) and not openai_started:
+                    from postbridge.services.video_generation_profiles import GenerationProfile
+                    from postbridge.services.video_studio import require_video_generation_profile
+
+                    choice = GenerationProfile.model_validate(profile)
+                    if any(stage.provider == "openai" for stage in (choice.image, choice.speech) if stage):
+                        from postbridge.services.video_openai_media import require_hosted_scope
+
+                        with SESSION_LOCAL() as scope_db:
+                            require_hosted_scope(scope_db, tenant_id, revision_id, get_settings())
+                    require_video_generation_profile(choice, check_gateway=True)
                 copy_sources(scenes)
                 paid_engine = None
                 generated = any(not s.get("asset_id") or s.get("regenerate_image") or s.get("regenerate_video") for s in scenes)
@@ -225,13 +242,18 @@ def process_video_job(job_id: str):
                 job.completed_at = datetime.now(UTC)
                 session.commit()
                 uploaded_key = None
-    except (WaitingForVideo, WaitingForStoredImage, WaitingForImageReadback) as wait:
+    except (WaitingForVideo, WaitingForStoredImage, WaitingForImageReadback, WaitingForOpenAIMedia) as wait:
         with SESSION_LOCAL() as session:
             job = session.scalar(select(VideoProductionJobOrm).where(VideoProductionJobOrm.id == job_id).with_for_update())
             if job.status == "running" and job.lease_token == token:
-                if isinstance(wait, (WaitingForVideo, WaitingForImageReadback)):
+                if isinstance(wait, (WaitingForVideo, WaitingForImageReadback, WaitingForOpenAIMedia)):
                     job.status = "queued"
-                    job.stage = "generating_video" if isinstance(wait, WaitingForVideo) else "generating_images"
+                    if isinstance(wait, WaitingForVideo):
+                        job.stage = "generating_video"
+                    elif isinstance(wait, WaitingForOpenAIMedia) and wait.stage == "speech":
+                        job.stage = "generating_speech"
+                    else:
+                        job.stage = "generating_images"
                     job.attempts = max(0, job.attempts - 1)
                 elif job.attempts < 3:
                     job.status, job.stage = "queued", "generating_images"
@@ -271,6 +293,7 @@ def settle_video_scenes(job_id):
     from postbridge.services.video_autopilot import VideoAutopilot
     from postbridge.services.video_generation import settle_pending
     from postbridge.services.video_image_generation import settle_pending_images
+    from postbridge.services.video_openai_media import settle_pending as settle_openai_media
     token = str(uuid4())
     with SESSION_LOCAL() as db:
         job = db.scalar(select(VideoProductionJobOrm).where(VideoProductionJobOrm.id == job_id).with_for_update())
@@ -283,7 +306,7 @@ def settle_video_scenes(job_id):
         job.lease_token, job.lease_until = token, now + timedelta(seconds=180)
         db.commit()
     try:
-        for settle in (settle_pending, settle_pending_images):
+        for settle in (settle_pending, settle_pending_images, settle_openai_media):
             try:
                 settle(VideoAutopilot(SESSION_LOCAL, job_id, token))
             except Exception:

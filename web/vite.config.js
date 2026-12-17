@@ -75,7 +75,7 @@ export default defineConfig({
       '/external-apps': { target: apiProxyTarget, changeOrigin: true },
       '/video-attribution': { target: apiProxyTarget, changeOrigin: true },
       '/billing': { target: apiProxyTarget, changeOrigin: true },
-      '/admin': { target: apiProxyTarget, changeOrigin: true },
+      '^/admin/.+': { target: apiProxyTarget, changeOrigin: true },
       '/workspaces': {
         target: apiProxyTarget,
         changeOrigin: true,

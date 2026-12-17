@@ -62,14 +62,17 @@ def create_voice_variant(session, tenant_id: str, project_id: str, payload: Voic
     # Assets and text come from the immutable selected revision, not client URLs.
     scenes = [{key: value for key, value in scene.items() if key in VideoScene.model_fields and key not in {"speech_asset_id", "regenerate_image", "regenerate_video"}}
               for scene in (job.progress_json or {}).get("scenes", source.scenes)]
+    source_options = source.production_options or {}
+    profile = source_options.get("generation_profile") or {}
+    if (speech := profile.get("speech")) and payload.language not in speech["voices_by_language"]:
+        raise video_error("VIDEO_GENERATION_PROFILE_INCOMPATIBLE", "Choose a speech voice for the variant language")
+    create = VideoCreate(brief=project.brief, request_key=payload.request_key, mode="manual",
+        language=payload.language, narration_enabled=True, voice=payload.voice, voice_style=payload.voice_style,
+        scenes=scenes, billing_reservation_id=payload.billing_reservation_id, billing_budget_units=payload.billing_budget_units,
+        **{key: source_options[key] for key in ("template", "brand_name", "brand_color", "generation_profile") if key in source_options})
     project.current_version += 1
     from datetime import UTC, datetime
     project.updated_at = datetime.now(UTC)
-    create = VideoCreate(brief=project.brief, request_key=payload.request_key, mode="manual",
-        language=payload.language, narration_enabled=True, voice=payload.voice, voice_style=payload.voice_style,
-        scenes=scenes, billing_reservation_id=payload.billing_reservation_id, billing_budget_units=payload.billing_budget_units)
-    source_options = source.production_options or {}
-    create = create.model_copy(update={key: source_options[key] for key in ("template", "brand_name", "brand_color") if key in source_options})
     _add_revision(session, project, create, material_selection=(job.progress_json or {}).get("material_selection"),
                   frame_sources=source_options.get("frame_sources"))
     revision = session.scalar(select(VideoRevisionOrm).where(VideoRevisionOrm.project_id == project.id,
@@ -103,7 +106,7 @@ def produce_speech(engine, *, scenes: list[dict], options: dict, directory: Path
         return engine.progress["speech_scenes"]
     settings = get_settings()
     if not settings.video_speech_enabled:
-        raise video_error("VIDEO_SPEECH_UNAVAILABLE", "Google speech generation was disabled")
+        raise video_error("VIDEO_SPEECH_UNAVAILABLE", "Video speech generation was disabled")
     scenes = json.loads(json.dumps(scenes))
     publication = options.get("source_publication")
     selection = engine.progress.get("material_selection")
@@ -147,6 +150,9 @@ def produce_speech(engine, *, scenes: list[dict], options: dict, directory: Path
         engine.progress["publication"] = publication
     engine.progress["scenes"] = scenes
     engine.save()
+    profile = (options.get("generation_profile") or {}).get("speech")
+    model = profile["model"] if profile else settings.video_speech_model
+    voice = profile["voices_by_language"][options["language"]] if profile else options["voice"]
     for index, scene in enumerate(scenes):
         shortened = engine.progress.get("shortened_speech", {}).get(str(index))
         if shortened:
@@ -166,7 +172,8 @@ def produce_speech(engine, *, scenes: list[dict], options: dict, directory: Path
         on_stage("generating_speech")
         text_hash = hashlib.sha256(text.encode()).hexdigest()
         cache_key = hashlib.sha256(json.dumps({"text": text, "language": options["language"],
-            "voice": options["voice"], "style": options["voice_style"], "model": settings.video_speech_model}, sort_keys=True).encode()).hexdigest()
+            "voice": voice, "style": options["voice_style"], "model": model,
+            **({"provider": profile["provider"]} if profile else {})}, sort_keys=True).encode()).hexdigest()
         with engine.factory() as session:
             cached = session.scalar(select(VideoSpeechAssetOrm).where(VideoSpeechAssetOrm.tenant_id == engine.tenant_id,
                 VideoSpeechAssetOrm.cache_key == cache_key))
@@ -211,14 +218,22 @@ def produce_speech(engine, *, scenes: list[dict], options: dict, directory: Path
                         delete_media_object(key)
                     return {"asset_id": cached.asset_id, "sample_count": cached.sample_count}
             return {"asset_id": generated_id, "sample_count": len(pcm) // 2}
-        if result is None or step_name in engine.progress.get("steps", {}):
-            result = engine.paid_step(step_name, "/v1/audio/generations", {
-                "model": settings.video_speech_model, "text": text,
-                "language": {"ru": "ru-RU", "en": "en-US"}[options["language"]],
-                "voice": options["voice"], "style": options["voice_style"]}, consume,
-                restore=restore, artifact_id=generated_id)
-        duration = result["sample_count"] / 24000
         available = min(15, MAX_DURATION - sum(s["duration_seconds"] for i,s in enumerate(scenes) if i != index))
+        if result is None or step_name in engine.progress.get("steps", {}):
+            body = {"model": model, "text": text, "language": {"ru": "ru-RU", "en": "en-US"}[options["language"]],
+                    "voice": voice, "style": options["voice_style"]}
+            if profile and profile["provider"] == "openai":
+                from postbridge.services.video_openai_media import paid_media_step
+
+                maximum = math.floor(math.floor(available * FPS + 1e-8) * 1000 / FPS)
+                if maximum < 1:
+                    raise video_error("VIDEO_SPEECH_TOO_LONG", "The remaining video duration cannot hold this narration")
+                result = paid_media_step(engine, name=step_name, stage="speech", payload={**body, "max_output_audio_ms": maximum},
+                                         consume=consume, restore=restore, artifact_id=generated_id)
+            else:
+                result = engine.paid_step(step_name, "/v1/audio/generations", body, consume,
+                                          restore=restore, artifact_id=generated_id)
+        duration = result["sample_count"] / 24000
         if result.get("too_long") or math.ceil(duration * FPS) / FPS > available:
             if options.get("translate_from") and not shortened and not subject:
                 def parse_short(body):

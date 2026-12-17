@@ -152,6 +152,8 @@ class Settings:
     video_ai_selfhost_budget_units: int = 0
     video_image_model: str = "gemini-2.5-flash-image"
     video_speech_enabled: bool = False
+    video_openai_media_enabled: bool = False
+    video_generation_mode_task_ids: frozenset[str] = frozenset()
     video_speech_model: str = "gemini-2.5-flash-tts"
     video_generation_enabled: bool = False
     video_generation_model: str = "veo-3.1-fast-generate-001"
@@ -317,6 +319,9 @@ def get_settings() -> Settings:
         video_ai_selfhost_budget_units=int(os.getenv("VIDEO_AI_SELFHOST_BUDGET_UNITS", "0")),
         video_image_model=os.getenv("VIDEO_IMAGE_MODEL", "gemini-2.5-flash-image").strip(),
         video_speech_enabled=_to_bool(os.getenv("VIDEO_SPEECH_ENABLED")),
+        video_openai_media_enabled=_to_bool(os.getenv("VIDEO_OPENAI_MEDIA_ENABLED")),
+        video_generation_mode_task_ids=frozenset(item.strip() for item in
+                                                os.getenv("VIDEO_GENERATION_MODE_TASK_IDS", "").split(",") if item.strip()),
         video_speech_model=os.getenv("VIDEO_SPEECH_MODEL", "gemini-2.5-flash-tts").strip(),
         video_generation_enabled=_to_bool(os.getenv("VIDEO_GENERATION_ENABLED")),
         video_generation_model=os.getenv("VIDEO_GENERATION_MODEL", "veo-3.1-fast-generate-001").strip(),

@@ -18,3 +18,13 @@ export async function listAdminWorkspaces() {
   }
   return api('/admin/workspaces')
 }
+
+const generationModePath = '/admin/video-generation-mode'
+
+export function getVideoGenerationMode(signal) {
+  return api(generationModePath, { signal, cache: 'no-store' })
+}
+
+export function setVideoGenerationMode(intent, signal) {
+  return api(generationModePath, { method: 'PUT', body: JSON.stringify(intent), signal })
+}

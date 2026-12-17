@@ -49,7 +49,15 @@ def build_router(prefix, tenant_dependency):
 
     @router.get("/capabilities")
     def capabilities(tenant_id: str = Depends(tenant_dependency)):
-        return service.capabilities()
+        hosted = get_settings().postbridge_app_mode == "saas"
+        result = service.capabilities(check_gateway=not hosted)
+        if hosted:
+            # In the hosted rollout the admin mode selects OpenAI for enrolled schedules.
+            result["generation_profiles"] = {
+                stage: [choice for choice in choices if choice["provider"] != "openai"]
+                for stage, choices in result["generation_profiles"].items()
+            }
+        return result
 
     @router.get("/generation-price")
     def generation_price(tenant_id: str = Depends(tenant_dependency)):

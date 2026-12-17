@@ -17,6 +17,9 @@ from postbridge.config import get_settings
 from postbridge.infrastructure.media_storage import managed_media_url, upload_media_file
 from postbridge.models.domain import MediaAssetOrm, TenantOrm, VideoProjectOrm, VideoRevisionOrm, VideoProductionJobOrm, VideoSpeechAssetOrm
 from postbridge.services.video_frame_sources import resolve_frame_sources, saved_frame_sources
+from postbridge.services.video_generation_profiles import (
+    GOOGLE_IMAGE, GOOGLE_SPEECH, GOOGLE_VOICES, GenerationProfile, generation_profiles, require_generation_profile,
+)
 from postbridge.services.video_media import HEIGHT, WIDTH, MAX_DURATION, MAX_SCENES, MAX_UPLOAD_BYTES, SceneEffect, inspect_media, video_error
 
 
@@ -59,6 +62,7 @@ class VideoCreate(BaseModel):
     duration_seconds: int = Field(default=20, ge=10, le=45)
     style: str = Field(default="", max_length=500)
     generated_visuals: Literal["images", "video"] = "images"
+    generation_profile: GenerationProfile | None = Field(default=None, exclude_if=lambda value: value is None)
     template: Literal["problem_solution", "product_demo", "tutorial"] | None = None
     brand_name: str | None = Field(default=None, max_length=80)
     brand_color: str | None = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
@@ -78,6 +82,12 @@ class VideoCreate(BaseModel):
             raise PydanticCustomError("video_speech_needs_scenes", "Narration requires video scenes")
         if sum(s.duration_seconds for s in self.scenes) > MAX_DURATION:
             raise PydanticCustomError("video_duration_limit", "Maximum video duration is {maximum} seconds", {"maximum": MAX_DURATION})
+        profile = self.generation_profile
+        if profile and profile.image and (self.generated_visuals == "video" or any(
+                scene.regenerate_video or not scene.asset_id and scene.generation_kind == "video" for scene in self.scenes)):
+            raise video_error("VIDEO_GENERATION_PROFILE_INCOMPATIBLE", "An explicit image profile requires still visual generation")
+        if profile and profile.speech and self.language not in profile.speech.voices_by_language:
+            raise video_error("VIDEO_GENERATION_PROFILE_INCOMPATIBLE", "Choose a speech voice for the video language")
         return self
 
 
@@ -85,21 +95,28 @@ class VideoRevise(VideoCreate):
     expected_version: int = Field(ge=1)
 
 
-def capabilities() -> dict:
+def capabilities(*, check_gateway=False) -> dict:
     settings = get_settings()
     funded = bool(settings.video_ai_enabled and settings.ai_gateway_base_url and settings.ai_gateway_default_model
                      and (settings.postbridge_app_mode == "saas"
                      and settings.saas_base_url and settings.status_event_webhook_token
                      or settings.postbridge_app_mode == "selfhost" and settings.video_ai_selfhost_budget_units > 0))
-    autopilot = bool(funded and settings.video_image_model == "gemini-2.5-flash-image")
+    autopilot = bool(funded and settings.video_image_model == GOOGLE_IMAGE)
+    speech = bool(funded and settings.video_speech_enabled and settings.video_speech_model == GOOGLE_SPEECH)
     return {"enabled": settings.video_studio_enabled, "generated_media": autopilot, "autopilot_enabled": autopilot,
-            "speech_enabled": bool(funded and settings.video_speech_enabled and settings.video_speech_model == "gemini-2.5-flash-tts"),
+            "speech_enabled": speech, "generation_profiles": generation_profiles(
+                settings, image_enabled=autopilot, speech_enabled=speech, funded=funded, check_gateway=check_gateway),
             "video_generation_enabled": bool(funded and settings.video_generation_enabled and settings.video_generation_model in {
                 "veo-3.1-fast-generate-001", "veo-3.1-fast-generate-001:720p"}),
-            "speech_languages": ["ru", "en"], "speech_voices": ["Kore", "Charon", "Puck"],
+            "speech_languages": ["ru", "en"], "speech_voices": list(GOOGLE_VOICES),
             "max_upload_bytes": MAX_UPLOAD_BYTES, "max_scenes": MAX_SCENES, "max_duration_seconds": MAX_DURATION,
             "width": WIDTH, "height": HEIGHT, "supports_schedules": bool(settings.video_studio_enabled and
                 (settings.postbridge_app_mode == "selfhost" or settings.saas_base_url and settings.status_event_webhook_token))}
+
+
+def require_video_generation_profile(profile: GenerationProfile | None, *, check_gateway=False) -> None:
+    if profile is not None:
+        require_generation_profile(profile, capabilities(check_gateway=check_gateway)["generation_profiles"])
 
 
 def require_enabled():
@@ -215,6 +232,8 @@ def project_payload(session: Session, project: VideoProjectOrm) -> dict:
                               if key.startswith("analysis:") and step.get("state") == "done"}},
                       **{key: (revision.production_options or {}).get(key) for key in ("template", "brand_name", "brand_color")},
                       "created_at": revision.created_at, "mode": (revision.production_options or {}).get("mode", "manual"),
+                      **({"generation_profile": revision.production_options["generation_profile"]}
+                         if (revision.production_options or {}).get("generation_profile") else {}),
                       "language": (revision.production_options or {}).get("language", "ru"),
                       "narration_enabled": (revision.production_options or {}).get("narration_enabled", False),
                       "generated_visuals": (revision.production_options or {}).get("generated_visuals", "images"),
@@ -248,14 +267,20 @@ def get_project(session: Session, tenant_id: str, project_id: str) -> dict:
 
 def job_usage(job) -> dict:
     progress = (job.progress_json or {}) if job else {}
+    from postbridge.services.video_openai_media import SETTLEMENT_PENDING, provider_receipts
+
     steps = progress.get("steps", {}).values()
+    receipts = provider_receipts(job)
     return {"tokens_charged": sum(s.get("units", 0) for s in steps),
-            "uncertain": any(s.get("state") in {"started", "unknown", "video_pending"} for s in steps),
-            "reservation_id": progress.get("billing", {}).get("reservation_id")}
+            "uncertain": bool(progress.get(SETTLEMENT_PENDING)) or any(s.get("state") in {"started", "unknown", "video_pending"} for s in steps),
+            "reservation_id": progress.get("billing", {}).get("reservation_id"),
+            **({"provider_receipts": receipts} if receipts else {})}
 
 
 def production_options(payload) -> dict:
     options = {key: getattr(payload, key) for key in ("mode", "language", "duration_seconds", "style")}
+    if payload.generation_profile:
+        options["generation_profile"] = payload.generation_profile.model_dump(mode="json")
     if payload.generated_visuals != "images":
         options["generated_visuals"] = payload.generated_visuals
     if payload.narration_enabled or any(scene.speech_asset_id for scene in payload.scenes):
@@ -275,6 +300,7 @@ def project_by_request(session: Session, tenant_id: str, request_key: str) -> di
 
 
 def _add_revision(session: Session, project: VideoProjectOrm, payload: VideoCreate, *, material_selection=None, frame_sources=None):
+    require_video_generation_profile(payload.generation_profile)
     scenes = [s.model_dump(exclude_none=True) for s in payload.scenes]
     # Serialize admission with media deletion and other submissions in this tenant.
     session.scalar(select(TenantOrm).where(TenantOrm.id == project.tenant_id).with_for_update())

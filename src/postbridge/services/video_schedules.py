@@ -13,7 +13,7 @@ from postbridge.config import get_settings
 from postbridge.models.domain import (AgentRunOrm, AgentTaskOrm, ChannelOrm, TenantOrm,
     VideoAgentExecutionOrm, VideoProductionJobOrm, VideoRevisionOrm)
 from postbridge.services.video_media import video_error
-from postbridge.services.video_studio import VideoCreate, _check_assets, capabilities, require_enabled
+from postbridge.services.video_studio import VideoCreate, _check_assets, capabilities, require_enabled, require_video_generation_profile
 from postbridge.services.video_batches import ProjectBatchCreate, VoiceChoice
 
 
@@ -104,6 +104,7 @@ def create_video_agent_task(session, *, tenant_id, channel_id, goal_text, schedu
                             task_config, created_by, autonomy_mode, max_candidates_per_run):
     require_enabled()
     config = validate_template(task_config, goal_text)
+    require_video_generation_profile(config.video.generation_profile)
     if autonomy_mode != "draft_approval" or max_candidates_per_run != 1:
         raise video_error("VIDEO_SCHEDULE_INVALID", "Video tasks create one bounded draft batch per run")
     if not capabilities()["supports_schedules"]:
@@ -168,14 +169,20 @@ def update_video_agent_task(session, *, tenant_id, task_id, expected_hash, goal_
         raise video_error("VIDEO_SCHEDULE_NOT_FOUND", "Video task not found")
     if task.created_by != created_by:
         raise video_error("VIDEO_SCHEDULE_ACTOR_REVOKED", "Only the schedule owner can edit its template")
+    stored = json.loads(task.task_config_json)
+    incoming_video = task_config.get("video")
+    if (isinstance(incoming_video, dict) and "generation_profile" not in incoming_video
+            and (previous_profile := stored.get("video", {}).get("generation_profile")) is not None):
+        task_config = {**task_config, "video": {**incoming_video, "generation_profile": previous_profile}}
     config = validate_template(task_config, goal_text)
     canonical = config.model_dump()
     same = (task.goal_text == goal_text and task.schedule_cron == schedule_cron
-        and task.timezone == timezone and json.loads(task.task_config_json) == canonical)
+        and task.timezone == timezone and stored == canonical)
     if same:
         return task  # Lost acknowledgement of this exact edit.
     if template_hash(task) != expected_hash:
         raise video_error("VIDEO_VERSION_CONFLICT", "This schedule changed; reload before editing")
+    require_video_generation_profile(config.video.generation_profile)
     # Reuse creation validation without creating a second schedule or changing its owner.
     from croniter import croniter
     try:
@@ -310,7 +317,10 @@ def enqueue_video_agent_run(session, *, tenant_id, task_id, occurrence_key=None,
             **({"ready_buffer_preparation": True, "ready_buffer_release_id": occurrence_key}
                if buffer_material is not None else {}),
             **prepared,
-            "auto_publication": config.auto_publication.model_dump() if config.auto_publication else None}, notification_acknowledged=1 if active else 0))
+            "auto_publication": config.auto_publication.model_dump() if config.auto_publication else None,
+            **({"media_generation_mode_required": True} if get_settings().postbridge_app_mode == "saas"
+               and task.id in get_settings().video_generation_mode_task_ids else {}),
+        }, notification_acknowledged=1 if active else 0))
     if buffer_material is None:
         task.last_run_at = now
     if scheduled:

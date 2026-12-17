@@ -12,7 +12,7 @@ from postbridge.db import SESSION_LOCAL
 from postbridge.domain.errors import PostbridgeError
 from postbridge.models.domain import AgentRunOrm, VideoAgentExecutionOrm, VideoProjectOrm
 from postbridge.services.video_schedules import synchronize_video_agent_runs, utc
-from postbridge.services.video_studio import VideoCreate, create_project
+from postbridge.services.video_studio import VideoCreate, create_project, require_video_generation_profile
 from postbridge.services.video_media import video_error
 from postbridge.workers.celery_app import celery_app
 
@@ -142,11 +142,20 @@ def prepare_video_agent_run(run_id):
         run.status, run.started_at = "running", run.started_at or now
         db.commit()
         try:
+            from postbridge.services.video_generation_mode import pin_run_mode, resolved_video_input
+
+            if execution.input_snapshot.get("media_generation_mode_required") and not execution.input_snapshot.get("media_generation"):
+                pin_run_mode(db, execution, token)
             if release_id := execution.input_snapshot.get("ready_buffer_release_id"):
                 from postbridge.services.ready_release_refill import require_current_preparation
                 require_current_preparation(db, release_id, execution.tenant_id, execution_id=execution.id)
-            body = VideoCreate.model_validate(execution.input_snapshot["video"])
             snapshot = execution.input_snapshot
+            body = VideoCreate.model_validate(resolved_video_input(snapshot))
+            if (settings.postbridge_app_mode == "saas" and body.generation_profile
+                    and any(stage.provider == "openai" for stage in (body.generation_profile.image, body.generation_profile.speech) if stage)
+                    and (snapshot.get("media_generation") or {}).get("mode") != "openai"):
+                raise video_error("VIDEO_GENERATION_PROFILE_UNAVAILABLE", "OpenAI media requires an enrolled hosted schedule")
+            require_video_generation_profile(body.generation_profile, check_gateway=True)
             if snapshot.get("count", 1) > 1 or snapshot.get("variants"):
                 from postbridge.services.video_batches import ProjectBatchCreate, create_project_batch
                 # Creation and run linkage commit together. Each child is authorized just before admission.

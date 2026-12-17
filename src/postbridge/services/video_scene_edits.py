@@ -148,7 +148,7 @@ def _preview(session, project, payload):
     intent = fingerprint([operation.model_dump(mode="json", exclude_unset=True) for operation in payload.operations])
     modified = _apply_operations(before, payload.operations, revision_id=revision.id, intent=intent)
     options = revision.production_options or {}
-    inherited_keys = ("language", "duration_seconds", "style", "template", "brand_name", "brand_color", "voice", "voice_style")
+    inherited_keys = ("language", "duration_seconds", "style", "template", "brand_name", "brand_color", "generation_profile", "voice", "voice_style")
     try:
         # Use the same input validation as normal revisions, including the total duration limit.
         production = studio.VideoCreate(
