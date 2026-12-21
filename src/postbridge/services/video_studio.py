@@ -23,10 +23,15 @@ from postbridge.services.video_generation_profiles import (
 from postbridge.services.video_media import HEIGHT, WIDTH, MAX_DURATION, MAX_SCENES, MAX_UPLOAD_BYTES, SceneEffect, inspect_media, video_error
 
 
+MAX_STORYBOARD_SCENES = 6
+MAX_SCENE_SECONDS = 15
+STORYBOARD_DURATION_TOLERANCE_SECONDS = 1
+
+
 class VideoScene(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     asset_id: str | None = Field(default=None, min_length=36, max_length=36)
-    duration_seconds: float = Field(default=5, ge=1, le=15)
+    duration_seconds: float = Field(default=5, ge=1, le=MAX_SCENE_SECONDS)
     caption: str = Field(default="", max_length=180)
     narration_text: str | None = Field(default=None, max_length=400)
     speech_asset_id: str | None = Field(default=None, min_length=36, max_length=36)
@@ -62,6 +67,9 @@ class VideoCreate(BaseModel):
     duration_seconds: int = Field(default=20, ge=10, le=45)
     style: str = Field(default="", max_length=500)
     generated_visuals: Literal["images", "video"] = "images"
+    storyboard_scene_count: int | None = Field(
+        default=None, strict=True, ge=1, le=MAX_STORYBOARD_SCENES, exclude_if=lambda value: value is None,
+    )
     generation_profile: GenerationProfile | None = Field(default=None, exclude_if=lambda value: value is None)
     template: Literal["problem_solution", "product_demo", "tutorial"] | None = None
     brand_name: str | None = Field(default=None, max_length=80)
@@ -75,6 +83,11 @@ class VideoCreate(BaseModel):
 
     @model_validator(mode="after")
     def check_duration(self):
+        if self.storyboard_scene_count is not None:
+            if self.mode != "autopilot":
+                raise PydanticCustomError("video_storyboard_count_mode", "Exact storyboard scene count requires autopilot")
+            if self.duration_seconds > self.storyboard_scene_count * MAX_SCENE_SECONDS + STORYBOARD_DURATION_TOLERANCE_SECONDS:
+                raise PydanticCustomError("video_storyboard_count_duration", "The chosen scene count cannot fit the requested duration")
         scene_ids = [scene.scene_id for scene in self.scenes if scene.scene_id]
         if len(scene_ids) != len(set(scene_ids)):
             raise ValueError("Scene IDs must be unique")
@@ -234,6 +247,8 @@ def project_payload(session: Session, project: VideoProjectOrm) -> dict:
                       "created_at": revision.created_at, "mode": (revision.production_options or {}).get("mode", "manual"),
                       **({"generation_profile": revision.production_options["generation_profile"]}
                          if (revision.production_options or {}).get("generation_profile") else {}),
+                      **({"storyboard_scene_count": count} if
+                         (count := (revision.production_options or {}).get("storyboard_scene_count")) is not None else {}),
                       "language": (revision.production_options or {}).get("language", "ru"),
                       "narration_enabled": (revision.production_options or {}).get("narration_enabled", False),
                       "generated_visuals": (revision.production_options or {}).get("generated_visuals", "images"),
@@ -285,7 +300,8 @@ def production_options(payload) -> dict:
         options["generated_visuals"] = payload.generated_visuals
     if payload.narration_enabled or any(scene.speech_asset_id for scene in payload.scenes):
         options.update(narration_enabled=payload.narration_enabled, voice=payload.voice, voice_style=payload.voice_style)
-    options.update({key: getattr(payload, key) for key in ("template", "brand_name", "brand_color") if getattr(payload, key) is not None})
+    options.update({key: getattr(payload, key) for key in ("template", "brand_name", "brand_color", "storyboard_scene_count")
+                    if getattr(payload, key) is not None})
     return options
 
 

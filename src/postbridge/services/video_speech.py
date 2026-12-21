@@ -120,7 +120,20 @@ def produce_speech(engine, *, scenes: list[dict], options: dict, directory: Path
         on_stage("translating")
         script_model = LocalizedEpisode if publication else LocalizedScript
         def parse(body):
-            script = script_model.model_validate_json(body["choices"][0]["message"]["content"])
+            result = json.loads(body["choices"][0]["message"]["content"])
+            if isinstance(result, dict):
+                if "target_language" in result and result.pop("target_language") != options["language"]:
+                    raise video_error("VIDEO_INVALID_TRANSLATION", "Translation changed the target language")
+                translated_scenes = result.get("scenes")
+                if isinstance(translated_scenes, list):
+                    if len(translated_scenes) != len(scenes):
+                        raise video_error("VIDEO_INVALID_TRANSLATION", "Translation changed the scene count")
+                    for translated, source in zip(translated_scenes, scenes, strict=True):
+                        if isinstance(translated, dict) and "duration_seconds" in translated:
+                            duration = translated.pop("duration_seconds")
+                            if type(duration) not in (int, float) or duration != source["duration_seconds"]:
+                                raise video_error("VIDEO_INVALID_TRANSLATION", "Translation changed a scene duration")
+            script = script_model.model_validate(result)
             if len(script.scenes) != len(scenes):
                 raise video_error("VIDEO_INVALID_TRANSLATION", "Translation changed the scene count")
             if selection and publication:

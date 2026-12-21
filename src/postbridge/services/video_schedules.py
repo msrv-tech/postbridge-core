@@ -171,9 +171,15 @@ def update_video_agent_task(session, *, tenant_id, task_id, expected_hash, goal_
         raise video_error("VIDEO_SCHEDULE_ACTOR_REVOKED", "Only the schedule owner can edit its template")
     stored = json.loads(task.task_config_json)
     incoming_video = task_config.get("video")
-    if (isinstance(incoming_video, dict) and "generation_profile" not in incoming_video
-            and (previous_profile := stored.get("video", {}).get("generation_profile")) is not None):
-        task_config = {**task_config, "video": {**incoming_video, "generation_profile": previous_profile}}
+    if isinstance(incoming_video, dict):
+        retained = {
+            key: stored["video"][key] for key in ("generation_profile", "storyboard_scene_count")
+            if key not in incoming_video and stored.get("video", {}).get(key) is not None
+        }
+        if incoming_video.get("mode") != "autopilot":
+            retained.pop("storyboard_scene_count", None)
+        if retained:
+            task_config = {**task_config, "video": {**retained, **incoming_video}}
     config = validate_template(task_config, goal_text)
     canonical = config.model_dump()
     same = (task.goal_text == goal_text and task.schedule_cron == schedule_cron

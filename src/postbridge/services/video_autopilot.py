@@ -18,7 +18,9 @@ from postbridge.config import get_settings
 from postbridge.domain.errors import PostbridgeError
 from postbridge.models.domain import MediaAssetOrm, VideoMaterialOrm, VideoProductionJobOrm
 from postbridge.services.video_media import video_error
-from postbridge.services.video_studio import store_video_material
+from postbridge.services.video_studio import (
+    MAX_SCENE_SECONDS, MAX_STORYBOARD_SCENES, STORYBOARD_DURATION_TOLERANCE_SECONDS, store_video_material,
+)
 
 
 class WaitingForStoredImage(Exception):
@@ -28,7 +30,7 @@ class WaitingForStoredImage(Exception):
 class PlannedScene(BaseModel):
     model_config = ConfigDict(extra="forbid")
     asset_id: str | None = Field(default=None, min_length=36, max_length=36)
-    duration_seconds: float = Field(ge=1, le=15)
+    duration_seconds: float = Field(ge=1, le=MAX_SCENE_SECONDS)
     caption: str = Field(default="", max_length=180)
     image_prompt: str | None = Field(default=None, max_length=1200)
     narration_text: str | None = Field(default=None, max_length=400)
@@ -51,7 +53,7 @@ class MaterialAnalysis(BaseModel):
 
 class Storyboard(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    scenes: list[PlannedScene] = Field(min_length=1, max_length=6)
+    scenes: list[PlannedScene] = Field(min_length=1, max_length=MAX_STORYBOARD_SCENES)
 
     @model_validator(mode="after")
     def check_total(self):
@@ -110,6 +112,12 @@ def structured_output(model, name):
                 strict(value)
     strict(schema)
     return {"type": "json_schema", "json_schema": {"name": name, "strict": True, "schema": schema}}
+
+
+def require_storyboard_scene_count(scenes, expected_count):
+    if expected_count is not None and len(scenes) != expected_count:
+        raise video_error("VIDEO_AI_INVALID_STORYBOARD",
+                          f"The storyboard must contain exactly {expected_count} scenes (received {len(scenes)})")
 
 
 def fit_clip_fragments(plan, materials):
@@ -315,7 +323,9 @@ class VideoAutopilot:
         return {"asset_id": material["media_asset_id"]}
 
     def produce(self, *, brief: str, options: dict, input_scenes: list[dict], directory: Path, on_stage) -> list[dict]:
+        scene_count = options.get("storyboard_scene_count")
         if self.progress.get("scenes"):
+            require_storyboard_scene_count(self.progress["scenes"], scene_count)
             return self.progress["scenes"]
         settings = get_settings()
         allowed = {s["asset_id"] for s in input_scenes}
@@ -328,6 +338,7 @@ class VideoAutopilot:
 
             on_stage("storyboard")
             scenes, publication = object_storyboard(selection, options["language"], options["duration_seconds"], allowed)
+            require_storyboard_scene_count(scenes, scene_count)
             self.progress["publication"] = publication
             return self.materialize(scenes, options=options, directory=directory, on_stage=on_stage)
         for asset_id in sorted(allowed - {None}) if not selection else ():
@@ -371,12 +382,14 @@ class VideoAutopilot:
                     {"role": "user", "content": content}], "response_format": structured_output(MaterialAnalysis, "video_material_analysis"),
                 "temperature": .2, "max_tokens": 1400}, parse_analysis)
             context.append({"asset_id": asset_id, **meta, "analysis": analysis})
+        scene_instruction = (f"Use exactly {scene_count} scenes. " if scene_count is not None
+                             else "Use 2..4 scenes, at most 6. ")
         instruction = (
             "Create a short vertical promotional video storyboard. Return ONLY JSON with a scenes array. "
             "Each scene: asset_id (an uploaded id or null), duration_seconds (1..15), caption (max 180 characters), "
             "image_prompt (English, needed only for generated scenes), purpose (hook/demo/benefit/cta), visual_description, "
             "source_start_seconds (video only), motion (none/zoom_in/pan_left/pan_right for images), transition (cut/fade). "
-            "Use 2..4 scenes, at most 6. The last scene must have purpose cta. "
+            f"{scene_instruction}The last scene must have purpose cta. "
             "Use uploaded assets preferentially. Use only visible facts from their saved frame analyses and supplied product facts. "
             "Video analyses contain sampled frames, not continuous understanding; select source_start_seconds within clip bounds so the full scene fits. "
             "When no assets exist, generate illustrative images for all scenes. Do not fabricate product interfaces, "
@@ -405,10 +418,14 @@ class VideoAutopilot:
             order = [frame["asset_id"] for frame in frames]
             while len(order) < math.ceil(options["duration_seconds"] / 15):
                 order.append(frames[len(order) % len(frames)]["asset_id"])
+            require_storyboard_scene_count(order, scene_count)
             context = [{"asset_id": frame["asset_id"], "kind": "image", "title": frame["title"],
                 "place": frame["place"], "year": frame["year"], "catalog_date": frame["catalog_date"]} for frame in frames]
+            if scene_count is None:
+                instruction += " This input is a verified material selection. For it, override the promotional framing and scene count."
+            else:
+                instruction += " This input is a verified material selection. Override the promotional framing."
             instruction += (
-                " This input is a verified material selection. For it, override the promotional framing and scene count."
                 " Follow the required_asset_order exactly, repeating a still only where the order repeats it."
                 " Keep all images as original stills. Digital framing and pan/zoom are allowed, generation is forbidden."
                 " Base the narrative, captions and publication text only on the catalogue evidence supplied in materials."
@@ -427,6 +444,7 @@ class VideoAutopilot:
             # An in-flight response saved by an older worker can lack public copy.
             model = PublishableStoryboard if self.progress["steps"].get(storyboard_step, {}).get("publication_schema") else Storyboard
             plan = model.model_validate_json(text)
+            require_storyboard_scene_count(plan.scenes, scene_count)
             if selection:
                 if ([s.asset_id for s in plan.scenes] != order or
                         any(s.regenerate_video or s.generation_kind == "video" or s.source_start_seconds for s in plan.scenes)):
@@ -437,7 +455,7 @@ class VideoAutopilot:
                     raise video_error("VIDEO_AI_INVALID_STORYBOARD", "Use the verified year and no unsupported years")
             if any(s.asset_id and s.asset_id not in allowed for s in plan.scenes):
                 raise video_error("VIDEO_AI_INVALID_STORYBOARD", "The storyboard referenced an unavailable material")
-            if abs(sum(s.duration_seconds for s in plan.scenes) - options["duration_seconds"]) > 1:
+            if abs(sum(s.duration_seconds for s in plan.scenes) - options["duration_seconds"]) > STORYBOARD_DURATION_TOLERANCE_SECONDS:
                 raise video_error("VIDEO_AI_INVALID_STORYBOARD", "The storyboard did not match the requested duration")
             by_id = {m["asset_id"]: m for m in context}
             generated_videos = 0
@@ -453,6 +471,9 @@ class VideoAutopilot:
                 raise video_error("VIDEO_AI_INVALID_STORYBOARD", "The storyboard exceeded its video-scene budget")
             fit_clip_fragments(plan, by_id)
             return plan.model_dump(exclude_none=True)
+        response_format = structured_output(PublishableStoryboard, "video_storyboard")
+        if scene_count is not None:
+            response_format["json_schema"]["schema"]["properties"]["scenes"].update(minItems=scene_count, maxItems=scene_count)
         payload = {
             "model": settings.ai_gateway_default_model, "messages": [
                 {"role": "system", "content": instruction},
@@ -460,7 +481,7 @@ class VideoAutopilot:
                     "target_seconds": options["duration_seconds"], "style": options["style"], "template": options.get("template"),
                     "brand_name": options.get("brand_name"), "materials": context,
                     **({"topic": selection["topic"], "required_asset_order": order} if selection else {})}, ensure_ascii=False)}],
-            "response_format": structured_output(PublishableStoryboard, "video_storyboard"),
+            "response_format": response_format,
             "temperature": 0.3, "max_tokens": 2500}
         storyboard_step = "storyboard"
         try:
@@ -479,6 +500,8 @@ class VideoAutopilot:
                     raise video_error(retry_error.code, "The storyboard was invalid and the remaining budget "
                                       "did not authorize a correction") from retry_error
                 raise
+        # Check a checkpointed plan too. Paid-step replay may reuse a stored result without parsing it again.
+        require_storyboard_scene_count(plan["scenes"], scene_count)
         if plan.get("publication"):
             self.progress["publication"] = plan["publication"]
         return self.materialize(plan["scenes"], options=options, directory=directory, on_stage=on_stage)
