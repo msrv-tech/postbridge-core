@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import logging
+import re
+
 import httpx
 
 from postbridge.api.schemas import XCredentials
@@ -10,6 +13,8 @@ from postbridge.domain.errors import ConfigurationError, ExternalApiError
 from postbridge.domain.models import PostPayload
 from postbridge.integrations.media_download import article_media_error, article_media_type, download_media, media_urls, read_article_media
 from postbridge.integrations.text_rule.publish_text import x_text
+
+logger = logging.getLogger(__name__)
 
 X_API_BASE = "https://api.x.com"
 X_MAX_MEDIA_BYTES = 512 * 1024 * 1024
@@ -137,10 +142,55 @@ def _error_details(target_channel: str, *, before_dispatch: bool) -> dict[str, o
     return details
 
 
+_X_ERROR_PREFIXES = ("https://api.x.com/2/problems/", "https://api.twitter.com/2/problems/")
+_X_PROBLEM_TYPES = frozenset({
+    "client-forbidden", "client-not-enrolled", "credits-depleted", "disallowed-resource",
+    "invalid-request", "not-authorized-for-resource", "resource-not-found",
+    "unsupported-authentication", "usage-capped", "operational-disconnect", "rate-limit-exceeded",
+})
+_X_REQUEST_ID = re.compile(r"(?:[a-fA-F0-9]{8,64}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})")
+
+
+def _response_metadata(response: httpx.Response) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for header in ("x-request-id", "x-transaction-id"):
+        candidate = response.headers.get(header, "")
+        if _X_REQUEST_ID.fullmatch(candidate):
+            result["provider_request_id"] = candidate
+            break
+    if len(response.content) > 16384:
+        return result
+    try:
+        body = response.json()
+    except ValueError:
+        return result
+    if not isinstance(body, dict):
+        return result
+    problem_type = body.get("type")
+    if isinstance(problem_type, str):
+        for prefix in _X_ERROR_PREFIXES:
+            problem = problem_type.removeprefix(prefix)
+            if problem in _X_PROBLEM_TYPES:
+                result["provider_problem"] = problem
+                break
+    errors = body.get("errors")
+    entries = [body, *(errors[:8] if isinstance(errors, list) else [])]
+    codes = sorted({entry["code"] for entry in entries if isinstance(entry, dict)
+                    and type(entry.get("code")) is int and 0 <= entry["code"] <= 99999})
+    if codes:
+        result["provider_codes"] = codes
+    return result
+
+
 def _x_error(exc: httpx.HTTPStatusError, target_channel: str, *, before_dispatch: bool) -> ExternalApiError:
     status = exc.response.status_code
     details = _error_details(target_channel, before_dispatch=before_dispatch)
-    details["status_code"] = status
+    stage = "media_upload" if before_dispatch else "create_post"
+    metadata = _response_metadata(exc.response)
+    details.update(status_code=status, provider_stage=stage, **metadata)
+    logger.warning("x_api_http_error stage=%s status=%d problem=%s codes=%s request_id=%s",
+                   stage, status, metadata.get("provider_problem"), metadata.get("provider_codes"),
+                   metadata.get("provider_request_id"))
     return ExternalApiError(
         code="EXTERNAL_API_X_HTTP_ERROR",
         message=f"X API returned HTTP {status}",

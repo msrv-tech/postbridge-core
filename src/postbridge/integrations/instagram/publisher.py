@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 
 import httpx
@@ -17,6 +18,7 @@ INSTAGRAM_GRAPH_BASE = "https://graph.facebook.com"
 INSTAGRAM_MAX_CAROUSEL_ITEMS = 10
 INSTAGRAM_CONTAINER_POLL_ATTEMPTS = 12
 INSTAGRAM_CONTAINER_POLL_DELAY_SECONDS = 5.0
+_TRACE_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{8,64}")
 
 
 def _trim_caption(text: str) -> str:
@@ -333,6 +335,7 @@ def _photo_container_rejection(response: httpx.Response) -> ExternalApiError:
         "stage": "create_container",
         "status_code": response.status_code,
     }
+    trace_id = None
     if len(response.content) <= 16_384:
         try:
             body = response.json()
@@ -340,12 +343,17 @@ def _photo_container_rejection(response: httpx.Response) -> ExternalApiError:
             body = None
         error = body.get("error") if isinstance(body, dict) else None
         if isinstance(error, dict):
+            trace_id = error.get("fbtrace_id")
             for key, field in (("code", "provider_code"), ("error_subcode", "provider_subcode")):
                 value = error.get(key)
                 if type(value) is int and 0 <= value <= 2_147_483_647:
                     details[field] = value
-    # Target rows already persist the error message, but not exception details.
+    # Keep support identifiers in the internal receipt, outside the status message.
     diagnostic = ", ".join(f"{key}={value}" for key, value in details.items() if key != "publication_outcome")
+    if not isinstance(trace_id, str) or not _TRACE_ID_PATTERN.fullmatch(trace_id):
+        trace_id = response.headers.get("X-FB-Trace-ID")
+    if isinstance(trace_id, str) and _TRACE_ID_PATTERN.fullmatch(trace_id):
+        details["provider_trace_id"] = trace_id
     return ExternalApiError(
         code="EXTERNAL_API_INSTAGRAM_MEDIA_PREPARE_ERROR",
         message=f"Instagram rejected image container creation ({diagnostic})",

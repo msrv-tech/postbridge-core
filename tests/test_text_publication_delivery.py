@@ -12,7 +12,7 @@ from postbridge.db import Base, ENGINE, SESSION_LOCAL, init_db
 from postbridge.domain.errors import ConfigurationError, ExternalApiError, InternalError, ValidationError
 from postbridge.models.domain import ChannelOrm, PublicationTargetOrm, TenantOrm
 from postbridge.services.publication_delivery_state import (
-    begin_text_dispatch, delivery_view, prepare_manual_dispatch,
+    begin_text_dispatch, delivery_view, prepare_manual_dispatch, text_delivery_state,
 )
 from postbridge.services.publication_planning import create_content_with_plan_and_targets
 from postbridge.services.publication_target_executor import (
@@ -84,6 +84,33 @@ def test_confirmed_success_remains_idempotent_after_restart(target):
         assert delivery_view(db,row)=={'delivery_outcome':'sent','reconciliation_required':False,'delivery_retry_safe':False}
         assert PublicationTargetExecutor(db,publisher).run(target[1])==0
     assert len(publisher.calls)==1
+
+
+@pytest.mark.parametrize(
+    ("code", "source", "outcome", "expected_status", "retry_safe"),
+    [
+        ("EXTERNAL_API_MAX_MEDIA_PREPARE_ERROR", "max", "not_sent", "failed", True),
+        ("EXTERNAL_API_INSTAGRAM_MEDIA_PREPARE_ERROR", "instagram", "rejected", "failed", True),
+        ("EXTERNAL_API_INSTAGRAM_MEDIA_PREPARE_ERROR", "instagram", "unknown", "unknown", False),
+    ],
+)
+def test_provider_trace_is_omitted_outside_instagram_prepare_not_sent(
+    target, code, source, outcome, expected_status, retry_safe,
+):
+    _, target_id = target
+    error = ExternalApiError(
+        code=code, message="Fixture rejection", source=source, retryable=False,
+        details={"publication_outcome": outcome, "provider_trace_id": "FixtureTraceOutsideScope"},
+    )
+    with SESSION_LOCAL() as db, pytest.raises(ExternalApiError):
+        PublicationTargetExecutor(db, Publisher(error)).run(target_id)
+    with SESSION_LOCAL() as db:
+        row = db.get(PublicationTargetOrm, target_id)
+        receipt = text_delivery_state(db, target_id)
+        assert row.status == expected_status
+        assert receipt["outcome"] == outcome
+        assert "provider_trace_id" not in receipt
+        assert delivery_view(db, row)["delivery_retry_safe"] is retry_safe
 
 
 @pytest.mark.parametrize('status',[403,429])

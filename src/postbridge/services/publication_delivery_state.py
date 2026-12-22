@@ -41,6 +41,7 @@ def text_delivery_state(session, target_id):
 
 def write_text_delivery(
     session, target_id, outcome, *, attempt_id, error_code=None, telegram_album: TelegramAlbumReceipt | None = None,
+    provider_trace_id: str | None = None,
 ):
     row = session.get(VideoDeliveryStateOrm, target_id)
     if row is None:
@@ -49,6 +50,8 @@ def write_text_delivery(
     state = {"kind": TEXT_DELIVERY_KIND, "attempt_id": attempt_id, "outcome": outcome}
     if error_code:
         state["error_code"] = error_code
+    if outcome == "not_sent" and error_code == "EXTERNAL_API_INSTAGRAM_MEDIA_PREPARE_ERROR" and provider_trace_id:
+        state["provider_trace_id"] = provider_trace_id
     if telegram_album is not None:
         state["telegram_album"] = asdict(telegram_album)
     row.encrypted_state = json.dumps(state, sort_keys=True)
@@ -123,7 +126,10 @@ def mark_text_failure(session, target_id, attempt_id, error, *, outcome, correla
     if target is None or text_delivery_state(session, target_id).get("attempt_id") != attempt_id:
         session.rollback()
         return
-    write_text_delivery(session, target_id, outcome, attempt_id=attempt_id, error_code=error.code)
+    write_text_delivery(
+        session, target_id, outcome, attempt_id=attempt_id, error_code=error.code,
+        provider_trace_id=error.details.get("provider_trace_id"),
+    )
     inc_publication_failure(classify_publication_failure(error))
     target.status = "failed" if outcome in SAFE_OUTCOMES else "unknown"
     target.error_code = error.code if outcome in SAFE_OUTCOMES else UNKNOWN_CODE

@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import select
 
 from postbridge.api.main import app
-from postbridge.db import SESSION_LOCAL, init_db
+from postbridge.db import PublicationStatusEventOutboxOrm, SESSION_LOCAL, init_db
 from postbridge.domain.errors import ExternalApiError
 from postbridge.models.domain import ChannelOrm, ContentItemOrm, MediaAssetOrm, PublicationTargetOrm, TenantOrm
 from postbridge.services.live_sync_publish_service import ingest_live_sync_publication
@@ -137,21 +137,40 @@ def test_instagram_managed_photo_is_public_and_preserves_source(monkeypatch, tmp
         assert len(db.scalars(select(MediaAssetOrm).where(MediaAssetOrm.tenant_id == tenant_id)).all()) == len(objects)
 
 
-@pytest.mark.parametrize("provider_error", [
-    {"code": 100, "error_subcode": 36003},
-    {"code": True, "error_subcode": "36003-secret"},
-])
-def test_instagram_photo_400_retains_only_safe_diagnostics_and_does_not_retry(monkeypatch, photo_delivery,
-                                                                            provider_error):
+@pytest.mark.parametrize(
+    ("provider_error", "headers", "expected_trace"),
+    [
+        pytest.param(
+            {"code": 9004, "error_subcode": 2207052, "fbtrace_id": "FixtureBody_Trace-01"},
+            {"X-FB-Trace-ID": "FixtureHeaderTrace02"}, "FixtureBody_Trace-01", id="body",
+        ),
+        pytest.param(
+            {"code": 9004, "error_subcode": 2207052},
+            {"X-FB-Trace-ID": "FixtureHeaderTrace02"}, "FixtureHeaderTrace02", id="header",
+        ),
+        pytest.param(
+            {"code": True, "error_subcode": "36003-secret",
+             "fbtrace_id": "https://private.example.test/?access_token=fixture-secret"},
+            {"X-FB-Trace-ID": "invalid header"}, None, id="unsafe",
+        ),
+        pytest.param(
+            {"code": 9004, "error_subcode": 2207052, "fbtrace_id": "x" * 65}, {}, None, id="oversized",
+        ),
+        pytest.param({"code": 9004, "error_subcode": 2207052}, {}, None, id="absent"),
+    ],
+)
+def test_instagram_photo_400_retains_only_safe_diagnostics_and_does_not_retry(
+    monkeypatch, photo_delivery, provider_error, headers, expected_trace,
+):
     make_delivery, _ = photo_delivery
-    target_id, *_ = make_delivery("1774x887")
+    target_id, tenant_id, *_ = make_delivery("1774x887")
     calls = []
 
     def meta(request):
         calls.append((request.method, request.url.path.rsplit("/", 1)[-1]))
         assert calls == [("POST", "media")]
-        return httpx.Response(400, json={"error": {
-            **provider_error, "message": "Must not persist fixture-secret", "fbtrace_id": "fixture-trace",
+        return httpx.Response(400, headers=headers, json={"error": {
+            **provider_error, "message": "Must not persist fixture-secret",
         }})
 
     client = httpx.Client
@@ -160,8 +179,10 @@ def test_instagram_photo_400_retains_only_safe_diagnostics_and_does_not_retry(mo
     with pytest.raises(ExternalApiError) as failure:
         process_publication_target_task.run(target_id)
     expected = {"publication_outcome": "not_sent", "stage": "create_container", "status_code": 400}
-    if provider_error["code"] == 100:
-        expected.update(provider_code=100, provider_subcode=36003)
+    if provider_error["code"] == 9004:
+        expected.update(provider_code=9004, provider_subcode=2207052)
+    if expected_trace is not None:
+        expected["provider_trace_id"] = expected_trace
     assert failure.value.details == expected
     assert not failure.value.retryable
     assert process_publication_target_task.run(target_id) == 0
@@ -169,10 +190,34 @@ def test_instagram_photo_400_retains_only_safe_diagnostics_and_does_not_retry(mo
     with SESSION_LOCAL() as db:
         target = db.get(PublicationTargetOrm, target_id)
         assert (target.status, target.retry_count, target.external_post_id) == ("failed", 0, None)
-        assert text_delivery_state(db, target_id)["outcome"] == "not_sent"
+        receipt = text_delivery_state(db, target_id)
+        assert receipt["outcome"] == "not_sent"
+        expected_keys = {"kind", "attempt_id", "outcome", "error_code"}
+        if expected_trace is not None:
+            expected_keys.add("provider_trace_id")
+            assert receipt["provider_trace_id"] == expected_trace
+        assert receipt.keys() == expected_keys
         assert "stage=create_container, status_code=400" in target.error_message
-        if provider_error["code"] == 100:
-            assert "provider_code=100, provider_subcode=36003" in target.error_message
+        if provider_error["code"] == 9004:
+            assert "provider_code=9004, provider_subcode=2207052" in target.error_message
         else:
             assert "provider_code" not in target.error_message and "provider_subcode" not in target.error_message
-        assert "secret" not in target.error_message and "fixture-trace" not in target.error_message
+        assert "secret" not in target.error_message and "provider_trace_id" not in target.error_message
+        if expected_trace is not None:
+            assert expected_trace not in target.error_message
+            event = db.scalar(
+                select(PublicationStatusEventOutboxOrm)
+                .where(PublicationStatusEventOutboxOrm.publication_target_id == target_id)
+                .order_by(PublicationStatusEventOutboxOrm.id.desc())
+                .limit(1)
+            )
+            assert event is not None
+            assert "provider_trace_id" not in event.payload_json and expected_trace not in event.payload_json
+    if expected_trace is not None:
+        with TestClient(app) as service_client:
+            response = service_client.get(
+                f"/internal/service/publication-targets/{target_id}",
+                headers={"Authorization": "Bearer svc-test-secret", "X-Tenant-Id": tenant_id},
+            )
+        assert response.status_code == 200 and response.json()["delivery_outcome"] == "not_sent"
+        assert "provider_trace_id" not in response.json() and expected_trace not in response.text
