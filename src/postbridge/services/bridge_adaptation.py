@@ -16,7 +16,9 @@ from postbridge.integrations.registry import (
     RULE_POST_TEXT_LIMITS,
     adapt_post_dict_for_platform,
 )
+from postbridge.domain.errors import ExternalApiError
 from postbridge.integrations.text_rule.common import truncate_at_word
+from postbridge.integrations.text_rule.publish_text import FORMATTERS
 from postbridge.models.domain import AgentRunOrm
 
 logger = logging.getLogger(__name__)
@@ -243,11 +245,23 @@ def adapt_post_for_bridge(
             run_id=run_id,
         )
 
-    cleaned, normalization_reason = _normalize_agent_text(ai_text, limit)
+    formatter = FORMATTERS.get(platform)
+    cleaned, normalization_reason = _normalize_agent_text(ai_text, None if formatter else limit)
+    if cleaned and formatter:
+        link = post.get("link_url")
+        try:
+            formatted = formatter(cleaned, link if isinstance(link, str) else None)
+        except ExternalApiError:
+            normalization_reason = "agent_text_over_limit"
+        else:
+            if cleaned != formatted:
+                cleaned, normalization_reason = formatted, "agent_text_trimmed_to_limit"
     fallback_reason: str | None = None
-    if not cleaned:
+    if normalization_reason == "agent_text_over_limit":
+        fallback_reason = normalization_reason
+    elif not cleaned:
         fallback_reason = "agent_empty_text"
-    elif limit is not None and len(cleaned) > limit:
+    elif not formatter and limit is not None and len(cleaned) > limit:
         fallback_reason = "agent_text_over_limit"
 
     if fallback_reason:

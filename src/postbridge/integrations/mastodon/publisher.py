@@ -14,18 +14,11 @@ from postbridge.domain.models import PostPayload
 from postbridge.integrations.media_download import (
     article_media_error, article_media_type, download_media, media_urls, read_article_media,
 )
-from postbridge.integrations.mastodon.rule_post_text import MASTODON_TEXT_LIMIT
+from postbridge.integrations.text_rule.publish_text import MASTODON_LIMIT, MASTODON_URL_COST, mastodon_text
 
 _VALID_VISIBILITY = {"public", "unlisted", "private", "direct"}
 MASTODON_MAX_MEDIA_BYTES = 100 * 1024 * 1024
 MASTODON_MAX_MEDIA_ITEMS = 4
-
-
-def _trim_text(text: str) -> str:
-    value = (text or "").strip() or " "
-    if len(value) <= MASTODON_TEXT_LIMIT:
-        return value
-    return value[: MASTODON_TEXT_LIMIT - 1].rstrip() + "..."
 
 
 class MastodonPublisher:
@@ -52,6 +45,10 @@ class MastodonPublisher:
         dispatching = False
         try:
             with httpx.Client(timeout=httpx.Timeout(60.0, connect=15.0)) as client:
+                limit, url_cost = MASTODON_LIMIT, MASTODON_URL_COST
+                if payload.article_media is not None and payload.link_url:
+                    limit, url_cost = _instance_text_budget(client, instance_url)
+                text = mastodon_text(payload.text, payload.link_url, limit=limit, url_cost=url_cost)
                 media_ids = self._upload_media(
                     client=client,
                     instance_url=instance_url,
@@ -60,7 +57,7 @@ class MastodonPublisher:
                     target_channel=target_channel,
                 )
                 data: dict[str, str | list[str]] = {
-                    "status": _trim_text(payload.text),
+                    "status": text,
                     "visibility": visibility,
                 }
                 if media_ids:
@@ -151,6 +148,30 @@ class MastodonPublisher:
             if attempt < 5:
                 time.sleep(2)
         raise article_media_error("mastodon", "NOT_READY", "Mastodon did not finish processing the attachment")
+
+
+def _instance_text_budget(client: httpx.Client, instance_url: str) -> tuple[int, int]:
+    for version in ("v2", "v1"):
+        try:
+            response = client.get(f"{instance_url}/api/{version}/instance", timeout=5.0)
+            if version == "v2" and response.status_code in {404, 410}:
+                continue
+            response.raise_for_status()
+            configuration = response.json()["configuration"]["statuses"]
+        except (KeyError, TypeError):
+            continue
+        except (httpx.HTTPError, ValueError):
+            break
+        if not isinstance(configuration, dict):
+            continue
+        maximum = configuration.get("max_characters")
+        url_cost = configuration.get("characters_reserved_per_url")
+        limit_present = type(maximum) is int and maximum > 0
+        url_cost_present = type(url_cost) is int and url_cost > 0
+        if limit_present or url_cost_present:
+            return maximum if limit_present else MASTODON_LIMIT, url_cost if url_cost_present else MASTODON_URL_COST
+    # Keep delivery compatible with instances that do not expose status limits.
+    return MASTODON_LIMIT, MASTODON_URL_COST
 
 
 def _mastodon_error(exc: httpx.HTTPStatusError, target_channel: str) -> ExternalApiError:

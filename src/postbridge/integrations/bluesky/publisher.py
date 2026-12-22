@@ -13,7 +13,7 @@ from postbridge.config import Settings, get_settings
 from postbridge.domain.errors import ConfigurationError, ExternalApiError
 from postbridge.domain.models import PostPayload
 from postbridge.integrations.bluesky.richtext import link_facets
-from postbridge.integrations.bluesky.rule_post_text import BLUESKY_TEXT_LIMIT
+from postbridge.integrations.text_rule.publish_text import bluesky_text
 from postbridge.integrations.media_download import (
     article_media_error, article_media_type, download_media, media_urls, read_article_media,
 )
@@ -21,13 +21,6 @@ from postbridge.integrations.media_download import (
 BLUESKY_DEFAULT_SERVICE = "https://bsky.social"
 BLUESKY_MAX_IMAGE_BYTES = 1_000_000
 BLUESKY_MAX_IMAGES = 4
-
-
-def _trim_text(text: str) -> str:
-    value = (text or "").strip() or " "
-    if len(value) <= BLUESKY_TEXT_LIMIT:
-        return value
-    return value[: BLUESKY_TEXT_LIMIT - 1].rstrip() + "..."
 
 
 class BlueskyPublisher:
@@ -46,6 +39,7 @@ class BlueskyPublisher:
         if not creds.identifier or not creds.app_password:
             raise ConfigurationError("Missing Bluesky identifier or app password.")
         service_url = (creds.service_url or self.settings.bluesky_service_url).rstrip("/")
+        text = bluesky_text(payload.text, payload.link_url)
         dispatching = False
         try:
             with httpx.Client(timeout=httpx.Timeout(60.0, connect=15.0)) as client:
@@ -67,10 +61,10 @@ class BlueskyPublisher:
                     )
                 record: dict[str, object] = {
                     "$type": "app.bsky.feed.post",
-                    "text": _trim_text(payload.text),
+                    "text": text,
                     "createdAt": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
                 }
-                facets = link_facets(str(record["text"]), source_text=(payload.text or "").strip() or " ")
+                facets = link_facets(text, source_text=text)
                 if facets:
                     record["facets"] = facets
                 urls = media_urls(payload, limit=BLUESKY_MAX_IMAGES + 1)

@@ -9,18 +9,11 @@ from postbridge.config import Settings, get_settings
 from postbridge.domain.errors import ConfigurationError, ExternalApiError
 from postbridge.domain.models import PostPayload
 from postbridge.integrations.media_download import article_media_error, article_media_type, download_media, media_urls, read_article_media
-from postbridge.integrations.x.rule_post_text import X_TEXT_LIMIT
+from postbridge.integrations.text_rule.publish_text import x_text
 
 X_API_BASE = "https://api.x.com"
 X_MAX_MEDIA_BYTES = 512 * 1024 * 1024
 X_MAX_MEDIA_ITEMS = 4
-
-
-def _trim_text(text: str) -> str:
-    value = (text or "").strip() or " "
-    if len(value) <= X_TEXT_LIMIT:
-        return value
-    return value[: X_TEXT_LIMIT - 1].rstrip() + "..."
 
 
 class XPublisher:
@@ -42,6 +35,7 @@ class XPublisher:
             "Authorization": f"Bearer {creds.access_token}",
             "Content-Type": "application/json",
         }
+        text = x_text(payload.text, payload.link_url)
         dispatch_started = False
         try:
             with httpx.Client(timeout=httpx.Timeout(60.0, connect=15.0)) as client:
@@ -51,7 +45,7 @@ class XPublisher:
                     payload=payload,
                     target_channel=target_channel,
                 )
-                body: dict[str, object] = {"text": _trim_text(payload.text)}
+                body: dict[str, object] = {"text": text}
                 if media_ids:
                     body["media"] = {"media_ids": media_ids}
                 dispatch_started = True

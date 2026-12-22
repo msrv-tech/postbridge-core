@@ -132,8 +132,7 @@ def test_url_truncated_mid_token_has_no_fabricated_shortened_destination(publish
     perform, _, _ = publish
     source = 'x' * 275 + ' https://example.com/long-complete-article-token'
     record = perform(source)
-    # Existing publisher trim is preserved, including its ellipsis behavior.
-    assert record['text'] == source[:299].rstrip() + '...'
+    assert record['text'] == 'x' * 275 + ' …'
     assert 'facets' not in record
 
 
@@ -150,16 +149,16 @@ def test_only_complete_links_before_cutoff_survive(publish):
     first = 'https://example.com/first'
     source = '😺 ' + first + ' ' + 'x' * 250 + ' https://example.com/not-in-final-text'
     record = perform(source)
-    assert record['text'] == source[:299].rstrip() + '...'
+    assert record['text'] == source.split(' https://example.com/not-in-final-text')[0] + ' …'
     assert [(v, uri) for v, uri, _ in links(record)] == [(first, first)]
 
 
 def test_url_completed_at_trim_boundary_can_still_be_linked(publish):
     perform, _, _ = publish
     url = 'https://example.com/complete'
-    source = 'x' * (298 - len(url)) + ' ' + url + ' more text omitted'
+    source = 'x' * (297 - len(url)) + ' ' + url + ' more text omitted'
     record = perform(source)
-    assert record['text'].endswith(url + '...')
+    assert record['text'].endswith(url + ' …')
     assert [(v, uri) for v, uri, _ in links(record)] == [(url, url)]
 
 

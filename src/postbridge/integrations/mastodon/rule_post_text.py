@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from postbridge.integrations.text_rule.common import truncate_at_word
-
-MASTODON_TEXT_LIMIT = 500
+from postbridge.integrations.text_rule.publish_text import (
+    MASTODON_LIMIT as MASTODON_TEXT_LIMIT,
+    adapt_publish_text,
+    mastodon_text,
+)
 
 
 def adapt_post_dict(post: dict[str, object]) -> str:
-    return truncate_at_word(str(post.get("text") or "").strip(), MASTODON_TEXT_LIMIT)
+    return adapt_publish_text(post, mastodon_text)
