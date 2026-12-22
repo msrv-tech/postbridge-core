@@ -85,30 +85,83 @@ def test_instagram_native_video_waits_for_reel_container(monkeypatch, payload):
     assert [method for method, _ in calls] == ["POST", "GET", "GET", "POST"]
 
 
-@pytest.mark.parametrize("kind", ["cover", "video"])
-def test_facebook_article_chooses_native_api_and_waits_for_playable_video(monkeypatch, payload, kind):
-    make, _ = payload
+@pytest.mark.parametrize("status", [200, 400])
+def test_facebook_sends_managed_article_jpeg_as_one_multipart_photo(monkeypatch, payload, status):
+    make, reads = payload
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        assert request.method == "POST"
+        assert request.url.path == "/v25.0/123/photos"
+        content_type = request.headers["Content-Type"]
+        assert content_type.startswith("multipart/form-data;")
+        wire = f"Content-Type: {content_type}\r\n\r\n".encode() + request.content
+        parts = {
+            part.get_param("name", header="content-disposition"): part
+            for part in BytesParser(policy=policy.default).parsebytes(wire).iter_parts()
+        }
+        assert set(parts) == {"source", "caption", "published", "access_token"}
+        assert parts["source"].get_filename() == "postbridge-media.jpg"
+        assert parts["source"].get_content_type() == "image/jpeg"
+        assert parts["source"].get_payload(decode=True) == JPEG
+        assert parts["published"].get_payload(decode=True) == b"true"
+        assert parts["caption"].get_payload(decode=True) == b"Caption"
+        if status == 400:
+            return httpx.Response(status, json={"error": {"code": 324, "error_subcode": 2069019}})
+        return httpx.Response(status, json={"id": "456", "post_id": "123_456"})
+
+    mock_httpx(monkeypatch, "facebook", handle)
+    publisher = FacebookPublisher()
+    credentials = FacebookCredentials(page_access_token="test-token", graph_api_version="v25.0")
+    post = make("cover")
+    if status == 400:
+        with pytest.raises(ExternalApiError) as error:
+            publisher.publish_post("123", post, credentials)
+        assert error.value.code == "EXTERNAL_API_FACEBOOK_HTTP_ERROR"
+        assert "publication_outcome" not in error.value.details
+    else:
+        assert publisher.publish_post("123", post, credentials) == "456"
+    assert len(calls) == 1
+    assert reads == [("cover", len(JPEG))]
+
+
+@pytest.mark.parametrize(("byte_size", "error_suffix"), [(10_000_001, "TOO_LARGE"), (1, "INVALID")])
+def test_facebook_managed_article_jpeg_validation_fails_before_upload(monkeypatch, payload, byte_size, error_suffix):
+    make, reads = payload
+
+    def handle(request):
+        pytest.fail(f"Unexpected provider request: {request.method} {request.url.path}")
+
+    mock_httpx(monkeypatch, "facebook", handle)
+    post = make("cover")
+    post.article_media[MEDIA_URL] = ManagedPostMedia("cover", "image/jpeg", byte_size)
+    with pytest.raises(ExternalApiError) as error:
+        FacebookPublisher().publish_post("123", post, FacebookCredentials(page_access_token="test-token"))
+    assert error.value.code == f"EXTERNAL_API_FACEBOOK_MEDIA_{error_suffix}"
+    assert error.value.details["publication_outcome"] == "not_sent"
+    assert reads == ([] if error_suffix == "TOO_LARGE" else [("cover", 1)])
+
+
+def test_facebook_article_waits_for_playable_video(monkeypatch, payload):
+    make, reads = payload
     calls, accepted = [], []
 
     def handle(request):
         calls.append(request)
         if request.method == "POST":
             form = parse_qs(request.content.decode())
-            if kind == "cover":
-                assert request.url.path.endswith("/photos") and form["url"] == [MEDIA_URL]
-                return httpx.Response(200, json={"id": "456"})
             assert request.url.path.endswith("/videos") and form["file_url"] == [MEDIA_URL]
             return httpx.Response(200, json={"id": "123"})
         assert accepted == ["123"] and request.url.path.endswith("/123")
         return httpx.Response(200, json={"status": {"video_status": "processing" if len(calls) == 2 else "ready"}})
 
     mock_httpx(monkeypatch, "facebook", handle)
-    post = make(kind)
+    post = make("video")
     post.on_provider_acceptance = accepted.append
-    assert FacebookPublisher().publish_post("123", post, FacebookCredentials(page_access_token="test-token")) == (
-        "456" if kind == "cover" else "123"
-    )
-    assert [request.method for request in calls] == (["POST"] if kind == "cover" else ["POST", "GET", "GET"])
+    assert FacebookPublisher().publish_post("123", post, FacebookCredentials(page_access_token="test-token")) == "123"
+    assert [request.method for request in calls] == ["POST", "GET", "GET"]
+    assert reads == []
 
 
 @pytest.mark.parametrize("status", [202, 403])

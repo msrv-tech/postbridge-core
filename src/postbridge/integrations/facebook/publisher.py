@@ -9,11 +9,17 @@ from postbridge.api.schemas import FacebookCredentials
 from postbridge.config import Settings, get_settings
 from postbridge.domain.errors import ConfigurationError, ExternalApiError
 from postbridge.domain.models import PostPayload
-from postbridge.integrations.media_download import article_media_error, article_media_type, media_urls
+from postbridge.integrations.media_download import (
+    article_media_error,
+    article_media_type,
+    media_urls,
+    read_article_media,
+)
 
 FACEBOOK_GRAPH_BASE = "https://graph.facebook.com"
 FACEBOOK_TEXT_LIMIT = 63206
 FACEBOOK_MAX_ATTACHED_MEDIA = 10
+FACEBOOK_MAX_PHOTO_BYTES = 10_000_000
 
 
 def _trim_text(text: str) -> str:
@@ -110,14 +116,19 @@ class FacebookPublisher:
                 if article:
                     self._wait_for_article_video(client, version, response, token, payload.on_provider_acceptance)
             else:
+                data = {"caption": text, "published": "true", "access_token": token}
+                files = None
+                if article and article_media_type(payload, media_url, source="facebook") == "image/jpeg":
+                    photo = read_article_media(
+                        payload, media_url, source="facebook", max_bytes=FACEBOOK_MAX_PHOTO_BYTES,
+                    )
+                    files = {"source": (photo.filename, photo.data, photo.content_type)}
+                else:
+                    data["url"] = media_url
                 response = client.post(
                     f"{FACEBOOK_GRAPH_BASE}/{version}/{page_id}/photos",
-                    data={
-                        "url": media_url,
-                        "caption": text,
-                        "published": "true",
-                        "access_token": token,
-                    },
+                    data=data,
+                    files=files,
                 )
             response.raise_for_status()
             return response
