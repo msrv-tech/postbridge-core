@@ -252,6 +252,7 @@ class AgentTaskCreateBody(BaseModel):
     seed_urls: list[str] = Field(default_factory=list, max_length=20)
     require_source_approval: bool = False
     created_by: str = Field(min_length=1, max_length=64)
+    editorial_fiction_contract: Literal["reviewed_scenes_v1"] | None = None
 
 
 class AgentRunCreateBody(BaseModel):
@@ -471,6 +472,9 @@ def create_service_agent_task(
     }
     if body.search_image_mode is not None and body.mode != "video_autopilot":
         task_config["search_image_mode"] = body.search_image_mode
+    from postbridge.services import editorial_fiction
+
+    editorial_fiction.validate_create(body, task_config)
     row = create_agent_task(
         session,
         tenant_id=tenant_id,
@@ -751,6 +755,10 @@ def run_service_agent_task(
     session: Session = Depends(get_db_session),
 ) -> dict[str, Any]:
     task = get_agent_task(session, tenant_id=tenant_id, task_id=task_id)
+    from postbridge.services import editorial_fiction
+
+    if editorial_fiction.KEY in EditorialExecutionService.parse_task_config(task.task_config_json):
+        raise editorial_fiction.failure("REVIEW_REQUIRED", "Fiction is prepared only for its configured occurrence")
     if task.mode == "video_autopilot":
         from postbridge.services.video_schedules import enqueue_video_agent_run
         try:

@@ -44,6 +44,7 @@ class PreparedEditorialSettings(BaseModel):
     source_mode: Literal["prepared_editorial"]
     horizon: int = Field(ge=1, le=1, strict=True)
     lead_minutes: int = Field(ge=5, le=1440, strict=True)
+    expected_fiction_review_hash: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class VerifiedMaterials(BaseModel):
@@ -91,6 +92,8 @@ def configure(session: Session, tenant_id: str, task_id: str, settings: ReadyBuf
         raise _error("CONSENT_REQUIRED", "Choose an authorized workspace schedule")
     row = session.get(ReadyReleaseBufferOrm, task.id)
     payload = settings.model_dump(mode="json")
+    if isinstance(settings, PreparedEditorialSettings) and settings.expected_fiction_review_hash is None:
+        payload.pop("expected_fiction_review_hash")
     if row and row.active and row.channel_id == task.channel_id and row.settings == payload:
         return
     if row is None:
@@ -144,7 +147,12 @@ def configure_by_owner(session, tenant_id, task_id, actor, settings):
 
             validate_schedule(session, task)
         elif isinstance(settings, PreparedEditorialSettings):
+            from postbridge.services import editorial_fiction
+
             prepared_editorial_stock.validate_schedule(session, task)
+            expected = editorial_fiction.readback(task).get("fiction_review_hash")
+            if expected != settings.expected_fiction_review_hash:
+                raise editorial_fiction.failure("REVIEW_REQUIRED", "Review the exact scenes, image and bridge")
         else:
             configured_source(session, task, settings)
         configure(session, tenant_id, task_id, settings)
@@ -168,15 +176,20 @@ def _update_status(session, row, code, *, stage, attempts, slots_missing, now):
 def status(session: Session, tenant_id: str, task_id: str, *, include_outcome=True) -> dict:
     task = _task(session, tenant_id, task_id, lock=False)
     row = _buffer(session, task, refresh=False)
+    fiction = {}
+    if include_outcome:
+        from postbridge.services import editorial_fiction
+
+        fiction = editorial_fiction.readback(task)
     if row is None:
-        return {"enabled": False}
+        return {"enabled": False, **fiction}
     policy = _policy(task, row)
     eligible = _eligible(session, row, policy) if task.status == "active" else []
     if row.settings.get("source_mode") == "prepared_editorial":
         from postbridge.services.prepared_editorial_stock import matches_slot, scheduled_for
 
         eligible = [item for item in eligible if matches_slot(item, scheduled_for(task))]
-    result = {"enabled": True, "horizon": row.settings["horizon"], "settings": row.settings, "materials_ready": len(eligible),
+    result = {**fiction, "enabled": True, "horizon": row.settings["horizon"], "settings": row.settings, "materials_ready": len(eligible),
         "preparing": sum(item.status == "preparing" for item in eligible),
         "issues_ready": sum(item.status == "ready" for item in eligible),
         "last_shortage": row.last_shortage if task.status == "active" else None, "updated_at": row.updated_at}
@@ -421,6 +434,13 @@ def permits_editorial_delivery(session, task, *, release_id, content_id, target_
         from postbridge.services.prepared_editorial_stock import editorial_policy_is_current
 
         if not editorial_policy_is_current(session, task, item.issue["production_receipt"]):
+            return False
+        from postbridge.services.editorial_fiction import current_scene
+        from postbridge.models.domain import ContentItemOrm
+
+        try:
+            current_scene(session, task, row, item, session.get(ContentItemOrm, content_id, populate_existing=True))
+        except PostbridgeError:
             return False
     issue = item.issue["snapshot"]
     return (assigned == scheduled and assigned <= now < deadline and issue["kind"] == "editorial"

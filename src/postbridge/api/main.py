@@ -209,7 +209,7 @@ def _status_code_for_error(exc: PostbridgeError) -> int:
         if any(part in exc.code for part in ("_UNAVAILABLE", "_DISABLED")):
             return 503
         return 422
-    if exc.code.startswith("VALIDATION_"):
+    if exc.code.startswith(("VALIDATION_", "EDITORIAL_FICTION_")):
         return 422
     if exc.code.startswith("AUTH_"):
         return 403

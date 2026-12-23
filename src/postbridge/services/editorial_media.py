@@ -115,12 +115,16 @@ def schedule_ready_draft(session, *, tenant_id: str, task_id: str, scheduled_for
         return {}
     if occurrence != due:
         return {}
-    from postbridge.services import prepared_editorial_stock, ready_release_buffer
+    from postbridge.services import editorial_fiction, prepared_editorial_stock, ready_release_buffer
 
     buffered = None
     content_id = task.content_item_id
     row = ready_release_buffer._buffer(session, task)
-    if _load_json(task.task_config_json).get(prepared_editorial_stock.INTENT) is True:
+    config = _load_json(task.task_config_json)
+    original_editorial = config.get(prepared_editorial_stock.INTENT) is True
+    if editorial_fiction.KEY in config and (not original_editorial or task.content_item_id):
+        return {"diagnostic": "EDITORIAL_FICTION_REVIEW_REQUIRED"}
+    if original_editorial:
         if not prepared_editorial_stock.is_prepared(row):
             task.last_run_at = now
             task.next_run_at = next_run_at_from_cron(task.schedule_cron, base=now, timezone=task.timezone)
@@ -189,14 +193,18 @@ def schedule_ready_draft(session, *, tenant_id: str, task_id: str, scheduled_for
             or buffered["issue"]["consent"] != consent.model_dump(mode="json")
         ):
             raise _diagnostic("REVIEW_REQUIRED", "The ready draft changed before publication")
+        fiction = editorial_fiction.profile_for(task) is not None
         with session.begin_nested():
             adaptation = adapt_post_for_bridge(session, tenant_id=tenant_id,
-                post={"text": post.text, "title": content.title, "summary": extra.get("summary"),
-                      "cta": extra.get("cta"), "link_url": post.link_url},
+                post={"text": post.text, "title": None if fiction else content.title,
+                      "summary": None if fiction else extra.get("summary"),
+                      "cta": None if fiction else extra.get("cta"), "link_url": post.link_url},
                 platform=target.platform, bridge_settings=bridge.settings_json, target_channel_id=target.id,
                 content_item_id=content.id)
             if adaptation.status != "ready" or not adaptation.text.strip():
                 raise _diagnostic("REVIEW_REQUIRED", "The bridge text needs review")
+            if fiction and (adaptation.text != post.text or post.link_url):
+                raise editorial_fiction.failure("REVIEW_REQUIRED", "The final bridge caption would change the reviewed scene")
             chain = create_plan_and_targets_for_content_item(session, tenant_id=tenant_id, content_item=content,
                 channel_ids=[target.id], plan_strategy=STRATEGY)
             from postbridge.models.domain import RenderVariantOrm
@@ -248,5 +256,10 @@ def verify_scheduled_target(session, target, content, post) -> bool:
             or _content_fingerprint(content, post) != snapshot.get("content_hash")
             or fingerprint(post.text) != snapshot.get("render_hash")):
         raise _diagnostic("REVIEW_REQUIRED", "The confirmed image draft or bridge has changed")
+    from postbridge.services import editorial_fiction
+
+    if editorial_fiction.profile_for(task) is not None and (not release_id or
+            post.text != content.body_markdown or post.link_url):
+        raise editorial_fiction.failure("REVIEW_REQUIRED", "The outgoing caption differs from the reviewed scene")
     _check_image(post)
     return True

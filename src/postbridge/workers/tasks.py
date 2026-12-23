@@ -328,6 +328,18 @@ def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None 
                 return {}
         orchestrator = EditorialExecutionService(session)
         task_config = orchestrator.parse_task_config(task.task_config_json)
+        from postbridge.services import editorial_fiction
+
+        if editorial_fiction.KEY in task_config:
+            if preparation is not None:
+                result = editorial_fiction.prepare_occurrence(session, task, preparation)
+                session.commit()
+                return result
+            if not scheduled_for:
+                return {}
+            from postbridge.services.editorial_media import schedule_ready_draft
+
+            return schedule_ready_draft(session, tenant_id=tenant_id, task_id=task_id, scheduled_for=scheduled_for)
         original_editorial = task_config.get(prepared_editorial_stock.INTENT) is True
         if task.mode == "video_autopilot" and not original_editorial:
             # Legacy broker messages also enter the durable occurrence path.
@@ -455,13 +467,14 @@ def process_due_agent_tasks_task() -> int:
         from postbridge.services.editorial_photo import PHOTO_STRATEGY
         from postbridge.services.reviewed_publication import STRATEGY as REVIEWED_STRATEGY
         from postbridge.services.material_selections import MATERIAL_GRAPHS, enqueue
+        from postbridge.services.editorial_fiction import KEY as FICTION
         from postbridge.services.prepared_editorial_stock import INTENT
         from postbridge.services.ready_release_buffer import enabled
         task_refs = []
         video_count = 0
         for row in due:
             config = EditorialExecutionService.parse_task_config(getattr(row, "task_config_json", None))
-            if config.get(INTENT) is True:
+            if config.get(INTENT) is True or FICTION in config:
                 at = row.next_run_at
                 stamp = at.astimezone(UTC) if at.tzinfo else at.replace(tzinfo=UTC)
                 task_refs.append((row.id, row.tenant_id, stamp.isoformat()))

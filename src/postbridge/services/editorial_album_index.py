@@ -55,6 +55,11 @@ def _current(db, run_id, slot, *, lock):
         task_stmt, run_stmt = task_stmt.with_for_update(), run_stmt.with_for_update()
     task = db.scalar(task_stmt.execution_options(populate_existing=True))
     run = db.scalar(run_stmt.execution_options(populate_existing=True))
+    if "fiction_release_id" in slot:
+        from postbridge.services.editorial_fiction import verify_index_scope
+
+        verify_index_scope(db, task, run, slot)
+        return task
     if (task is None or run is None or run.status != "running" or run.trigger_type != "scheduled"
             or run.agent_task_id != task.id or run.channel_id != slot["channel_id"] or task.status != "active"
             or not slot["actor_id"] or _policy(task) != slot["policy_hash"]

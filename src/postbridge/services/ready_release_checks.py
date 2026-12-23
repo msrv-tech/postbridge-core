@@ -11,6 +11,7 @@ from postbridge.config import get_settings
 from postbridge.domain.errors import ValidationError
 from postbridge.domain.models import PostPayload
 from postbridge.integrations.platform_policy import is_platform_enabled
+from postbridge.models.ready_release import ReadyReleaseOrm
 from postbridge.models.domain import BridgeOrm, ContentItemOrm, MediaAssetOrm, MediaGenerationJobOrm, PublicationPlanOrm, VideoPostDraftOrm
 from postbridge.infrastructure.media_storage import _s3_client, managed_media_url
 from postbridge.services import editorial_media, video_auto_publication
@@ -176,6 +177,17 @@ def _editorial_snapshot(session, task, receipt, material):
         raise editorial_media._diagnostic("DRAFT_REQUIRED", "The draft needs publishable text")
     editorial_media._check_image(post)
     media_ids = material["asset_ids"]
+    if material.get("source_mode") == "prepared_editorial":
+        from postbridge.services import editorial_fiction
+        from postbridge.services.ready_release_buffer import _buffer
+
+        if receipt.get("fiction"):
+            item = session.get(ReadyReleaseOrm, receipt.get("fiction_release_id"))
+            if not item or item.task_id != task.id or item.material != material or item.issue["production_receipt"] != receipt:
+                raise editorial_fiction.failure("REVIEW_REQUIRED", "The reviewed occurrence is unavailable")
+            editorial_fiction.current_scene(session, task, _buffer(session, task), item, content)
+        elif editorial_fiction.profile_for(task) is not None:
+            raise editorial_fiction.failure("REVIEW_REQUIRED", "The draft lacks a reviewed scene")
     if job_id := receipt.get("media_job_id"):
         job = session.get(MediaGenerationJobOrm, job_id, populate_existing=True)
         if (not job or job.tenant_id != task.tenant_id or job.content_item_id != content.id
