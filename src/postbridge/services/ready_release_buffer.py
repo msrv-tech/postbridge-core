@@ -39,6 +39,13 @@ class PreparedVideoSettings(BaseModel):
     horizon: int = Field(ge=1, le=12, strict=True)
 
 
+class PreparedEditorialSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_mode: Literal["prepared_editorial"]
+    horizon: int = Field(ge=1, le=1, strict=True)
+    lead_minutes: int = Field(ge=5, le=1440, strict=True)
+
+
 class VerifiedMaterials(BaseModel):
     """Output of the authorized source verifier, never request JSON from an editor."""
 
@@ -76,7 +83,7 @@ def _buffer(session, task, *, refresh=True):
     return None
 
 
-def configure(session: Session, tenant_id: str, task_id: str, settings: ReadyBufferSettings | PreparedVideoSettings):
+def configure(session: Session, tenant_id: str, task_id: str, settings: ReadyBufferSettings | PreparedVideoSettings | PreparedEditorialSettings):
     """Enable only after the schedule owner and existing source policy have been validated."""
     task = _task(session, tenant_id, task_id, lock=True)
     channel = session.get(ChannelOrm, task.channel_id)
@@ -126,11 +133,18 @@ def configure_by_owner(session, tenant_id, task_id, actor, settings):
             row.active = False
             session.flush()
     else:
+        from postbridge.services import prepared_editorial_stock
         from postbridge.services.ready_release_refill import configured_source
+
+        original = json.loads(task.task_config_json or "{}").get(prepared_editorial_stock.INTENT) is True
+        if original and not isinstance(settings, PreparedEditorialSettings):
+            raise _error("ORIGINAL_EDITORIAL_REQUIRED", "Choose the original editorial buffer for this schedule")
         if isinstance(settings, PreparedVideoSettings):
             from postbridge.services.prepared_video_stock import validate_schedule
 
             validate_schedule(session, task)
+        elif isinstance(settings, PreparedEditorialSettings):
+            prepared_editorial_stock.validate_schedule(session, task)
         else:
             configured_source(session, task, settings)
         configure(session, tenant_id, task_id, settings)
@@ -158,10 +172,16 @@ def status(session: Session, tenant_id: str, task_id: str, *, include_outcome=Tr
         return {"enabled": False}
     policy = _policy(task, row)
     eligible = _eligible(session, row, policy) if task.status == "active" else []
+    if row.settings.get("source_mode") == "prepared_editorial":
+        from postbridge.services.prepared_editorial_stock import matches_slot, scheduled_for
+
+        eligible = [item for item in eligible if matches_slot(item, scheduled_for(task))]
     result = {"enabled": True, "horizon": row.settings["horizon"], "settings": row.settings, "materials_ready": len(eligible),
         "preparing": sum(item.status == "preparing" for item in eligible),
         "issues_ready": sum(item.status == "ready" for item in eligible),
         "last_shortage": row.last_shortage if task.status == "active" else None, "updated_at": row.updated_at}
+    if row.settings.get("source_mode") == "prepared_editorial":
+        result["materials_ready"] = result["issues_ready"]
     if row.settings.get("source_mode") == "prepared_video":
         result["awaiting_review"] = sum(item.status == "preparing" and
             (run := session.get(AgentRunOrm, item.material["run_id"])) is not None
@@ -275,7 +295,7 @@ def stage_production(session: Session, tenant_id: str, task_id: str, release_id:
     return True
 
 
-def register_ready(session: Session, tenant_id: str, task_id: str, release_id: str):
+def register_ready(session: Session, tenant_id: str, task_id: str, release_id: str, *, ready_before=None):
     """Record a full immutable output receipt only after the existing delivery validator accepts it."""
     from postbridge.services.ready_release_checks import inspect_existing_issue
 
@@ -294,6 +314,8 @@ def register_ready(session: Session, tenant_id: str, task_id: str, release_id: s
         _update_status(session, row, exc.code, stage="production", attempts=0,
                        slots_missing=max(1, row.settings["horizon"] - status(session, tenant_id, task_id, include_outcome=False)["issues_ready"]),
                        now=datetime.now(UTC))
+        return False
+    if ready_before is not None and datetime.now(UTC) >= ready_before:
         return False
     issue_hash = fingerprint(snapshot)
     # A producer replay referring to the same rendered release must not create another usable entry.
@@ -338,7 +360,12 @@ def claim(session: Session, tenant_id: str, task_id: str, slot: ReleaseSlot, *, 
         return {"state": "missed", "code": "READY_BUFFER_DEADLINE_MISSED", "last_shortage": row.last_shortage}
     if now < slot.opens_at:
         return {"state": "not_due"}
+    from postbridge.services.prepared_editorial_stock import matches_slot
+    from postbridge.services.video_schedules import utc
+
     for item in _eligible(session, row, _policy(task, row)):
+        if row.settings.get("source_mode") == "prepared_editorial" and not matches_slot(item, utc(slot.slot_at).isoformat()):
+            continue
         if item.status != "ready":
             continue
         try:
@@ -390,6 +417,11 @@ def permits_editorial_delivery(session, task, *, release_id, content_id, target_
     # SQLite represents timezone-aware timestamps as naive UTC.
     assigned = item.slot_at if item.slot_at.tzinfo else item.slot_at.replace(tzinfo=UTC)
     deadline = item.slot_deadline if item.slot_deadline.tzinfo else item.slot_deadline.replace(tzinfo=UTC)
+    if item.material.get("source_mode") == "prepared_editorial":
+        from postbridge.services.prepared_editorial_stock import editorial_policy_is_current
+
+        if not editorial_policy_is_current(session, task, item.issue["production_receipt"]):
+            return False
     issue = item.issue["snapshot"]
     return (assigned == scheduled and assigned <= now < deadline and issue["kind"] == "editorial"
             and issue["content_item_id"] == content_id and issue["target_channel_id"] == target_id)

@@ -45,7 +45,7 @@ def configured_source(db, task, settings):
     return source, material_selections._policy_revision(config)
 
 
-def require_current_preparation(db, release_id, tenant_id, *, execution_id=None):
+def require_current_preparation(db, release_id, tenant_id, *, execution_id=None, media_job_id=None):
     item = db.get(ReadyReleaseOrm, release_id)
     task = db.get(AgentTaskOrm, item.task_id, populate_existing=True) if item else None
     row = buffer._buffer(db, task) if task and task.tenant_id == tenant_id and task.status == "active" else None
@@ -55,6 +55,11 @@ def require_current_preparation(db, release_id, tenant_id, *, execution_id=None)
         from postbridge.services.prepared_video_stock import require_current_preparation as require_prepared_video
 
         require_prepared_video(db, task, item, execution_id=execution_id)
+        return
+    if item.material.get("source_mode") == "prepared_editorial":
+        from postbridge.services.prepared_editorial_stock import require_image_preparation
+
+        require_image_preparation(db, task, item, media_job_id)
         return
     assert_production_route(db, task)
     if not material_snapshot(db, task, row, item.material):
@@ -213,6 +218,21 @@ def run_cycle(db, task_id, tenant_id, *, now=None, refill_ticket_id=None):
     current_row = buffer._buffer(db, current_task) if current_task and current_task.tenant_id == tenant_id else None
     from postbridge.services.prepared_video_stock import is_prepared, observe
 
+    from postbridge.services import prepared_editorial_stock
+
+    if prepared_editorial_stock.is_prepared(current_row):
+        if refill_ticket_id is not None:
+            return None
+        now = now or datetime.now(UTC)
+        task = _lock(db, task_id, tenant_id)
+        row = buffer._buffer(db, task) if task else None
+        if prepared_editorial_stock.is_prepared(row) and (not row.next_refill_at or utc(row.next_refill_at) <= now):
+            release_id = prepared_editorial_stock.stage_or_observe(db, task, row, now)
+            db.commit()
+            return release_id
+        return None
+    if current_row and json.loads(current_task.task_config_json or "{}").get(prepared_editorial_stock.INTENT) is True:
+        return None
     if is_prepared(current_row):
         if refill_ticket_id is None:
             now = now or datetime.now(UTC)
@@ -232,7 +252,8 @@ def run_cycle(db, task_id, tenant_id, *, now=None, refill_ticket_id=None):
     now = now or datetime.now(UTC)
     task = _lock(db, task_id, tenant_id)
     row = buffer._buffer(db, task) if task else None
-    if not row or is_prepared(row) or has_mcp_refill(row) or (row.next_refill_at and utc(row.next_refill_at) > now):
+    if (not row or is_prepared(row) or prepared_editorial_stock.is_prepared(row)
+            or has_mcp_refill(row) or (row.next_refill_at and utc(row.next_refill_at) > now)):
         return
     settings = buffer.ReadyBufferSettings.model_validate(row.settings)
     try:

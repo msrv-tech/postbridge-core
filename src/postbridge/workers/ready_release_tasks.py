@@ -30,9 +30,14 @@ def refill_ready_buffer(task_id, tenant_id, refill_ticket_id=None):
             prepare_finished_drafts(db, task_id, tenant_id)
     with SESSION_LOCAL() as db:
         if refill_ticket_id is None:
-            run_cycle(db, task_id, tenant_id)
+            preparation_id = run_cycle(db, task_id, tenant_id)
         else:
             run_cycle(db, task_id, tenant_id, refill_ticket_id=refill_ticket_id)
+            return
+    if preparation_id:
+        from postbridge.workers.tasks import run_agent_task_task
+
+        run_agent_task_task.delay(task_id, tenant_id, preparation_id=preparation_id)
 
 
 @celery_app.task(name="postbridge.ready_buffer.request_admission", soft_time_limit=40, time_limit=50)

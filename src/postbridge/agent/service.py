@@ -104,6 +104,7 @@ class EditorialExecutionService:
         editorial_photo_policy=None,
         editorial_photo_slot=None,
         editorial_photo_publish: bool = False,
+        editorial_preparation=None,
     ) -> dict[str, Any]:
         record_editor_timeline = bool(mode == "post_copilot" and content_item_id)
         timeline_content_item_id = content_item_id
@@ -207,6 +208,12 @@ class EditorialExecutionService:
             started_at=run_started_at,
             completed_at=run_started_at,
         )
+        preparation_id = editorial_preparation.id if editorial_preparation is not None else None
+        if preparation_id:
+            from postbridge.services.prepared_editorial_stock import record_run
+
+            record_run(self._session, editorial_preparation, run.id,
+                       policy=policy_resolution, workspace_policy=workspace_policy_resolution)
         materialization_scope = None
         try:
             sdk_started_at = datetime.now(UTC)
@@ -453,6 +460,7 @@ class EditorialExecutionService:
                     review_created=True,
                     token_usage=tool_summary["usage_totals"],
                     schedule_claimed=bool(editorial_photo_policy),
+                    update_schedule=not preparation_id,
                 )
                 if mode == "post_copilot" and timeline_content_item_id:
                     append_agent_editor_run_completed(
@@ -481,6 +489,8 @@ class EditorialExecutionService:
                 materialization_scope.commit()
                 return result
             selected_candidates = state.get("selected_candidates") or []
+            if preparation_id:
+                selected_candidates = selected_candidates[:1]
             photo_embedding = photo_diagnostic = None
             photo_novelty = []
             if editorial_photo_policy and selected_candidates:
@@ -835,6 +845,7 @@ class EditorialExecutionService:
                             candidate=row,
                             policy=policy,
                             requester_user_id=agent_task.created_by if agent_task else None,
+                            **({"editorial_preparation_id": preparation_id} if preparation_id else {}),
                         )
                         auto_materialized.append({"candidate_id": row.id, **materialization})
                         append_run_step(
@@ -892,6 +903,7 @@ class EditorialExecutionService:
                 review_created=bool(review_items),
                 token_usage=tool_summary["usage_totals"],
                 schedule_claimed=bool(editorial_photo_policy),
+                update_schedule=not preparation_id,
             )
             if mode == "post_copilot" and timeline_content_item_id:
                 if not record_editor_timeline:
@@ -972,6 +984,8 @@ class EditorialExecutionService:
                 error_code=exc.code,
             )
             inc_agent_run_failed(mode)
+            if preparation_id:
+                return {"agent_run_id": run.id, "status": "failed", "error_code": exc.code}
             if editorial_photo_slot is not None:
                 from postbridge.services.editorial_album_index import AlbumScopeError
 
@@ -1021,6 +1035,8 @@ class EditorialExecutionService:
                 error_code="INTERNAL_AGENT_RUN_FAILED",
             )
             inc_agent_run_failed(mode)
+            if preparation_id:
+                return {"agent_run_id": run.id, "status": "failed", "error_code": "INTERNAL_AGENT_RUN_FAILED"}
             raise
 
     @staticmethod

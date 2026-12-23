@@ -13,7 +13,7 @@ from postbridge.api.service_auth import require_service_tenant
 from postbridge.config import get_settings
 from postbridge.db import get_db_session
 from postbridge.domain.errors import PostbridgeError, ValidationError
-from postbridge.services.ready_release_buffer import PreparedVideoSettings, ReadyBufferSettings, SourceProbe, configure_by_owner, status
+from postbridge.services.ready_release_buffer import PreparedEditorialSettings, PreparedVideoSettings, ReadyBufferSettings, SourceProbe, configure_by_owner, status
 from postbridge.services.ready_release_handoff import approve_video_claim, read_video_claim
 from postbridge.services.prepared_video_stock import StockReview, read_review, resolve_review
 
@@ -36,6 +36,11 @@ class BufferUpdate(BaseModel):
 
 
 class PreparedBufferUpdate(PreparedVideoSettings):
+    enabled: StrictBool
+    actor_user_id: str = Field(min_length=1, max_length=128)
+
+
+class PreparedEditorialBufferUpdate(PreparedEditorialSettings):
     enabled: StrictBool
     actor_user_id: str = Field(min_length=1, max_length=128)
 
@@ -73,17 +78,17 @@ def ready_buffer_status(task_id: UUID, request: Request, tenant_id: str = Depend
 
 
 @router.put(PATH, include_in_schema=False)
-def update_ready_buffer(task_id: UUID, body: PreparedBufferUpdate | BufferUpdate, request: Request,
+def update_ready_buffer(task_id: UUID, body: PreparedEditorialBufferUpdate | PreparedBufferUpdate | BufferUpdate, request: Request,
                         tenant_id: str = Depends(_authenticated_service_tenant), session: Session = Depends(get_db_session)):
     from postbridge.services.ready_release_buffer import _error
 
     settings = None
-    prepared = isinstance(body, PreparedBufferUpdate)
     try:
-        if prepared:
+        if isinstance(body, (PreparedBufferUpdate, PreparedEditorialBufferUpdate)):
             if not body.enabled:
                 raise _error("SETTINGS_REQUIRED", "Use the regular disabled form to turn off a buffer")
-            settings = PreparedVideoSettings(source_mode=body.source_mode, horizon=body.horizon)
+            settings_model = PreparedEditorialSettings if isinstance(body, PreparedEditorialBufferUpdate) else PreparedVideoSettings
+            settings = settings_model.model_validate(body.model_dump(exclude={"enabled", "actor_user_id"}))
         elif body.enabled:
             if body.horizon is None or body.max_attempts is None or not body.sources:
                 raise _error("SETTINGS_REQUIRED", "Choose a horizon and permitted source probes")

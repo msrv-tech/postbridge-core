@@ -314,22 +314,31 @@ def recover_stuck_jobs_task() -> int:
 
 
 @celery_app.task(name="postbridge.agent.run_task")
-def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None = None) -> dict:
+def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None = None,
+                        *, preparation_id: str | None = None) -> dict:
     session = SESSION_LOCAL()
     try:
         task = get_agent_task(session, tenant_id=tenant_id, task_id=task_id)
-        if task.mode == "video_autopilot":
+        from postbridge.services import prepared_editorial_stock
+
+        preparation = None
+        if preparation_id:
+            preparation = prepared_editorial_stock.acquire(session, task, preparation_id)
+            if preparation is None:
+                return {}
+        orchestrator = EditorialExecutionService(session)
+        task_config = orchestrator.parse_task_config(task.task_config_json)
+        original_editorial = task_config.get(prepared_editorial_stock.INTENT) is True
+        if task.mode == "video_autopilot" and not original_editorial:
             # Legacy broker messages also enter the durable occurrence path.
             from postbridge.services.video_schedules import enqueue_video_agent_run
             run = enqueue_video_agent_run(session, tenant_id=tenant_id, task_id=task_id, scheduled=True)
             session.commit()
             return {"agent_run_id": run.id} if run else {}
-        orchestrator = EditorialExecutionService(session)
-        task_config = orchestrator.parse_task_config(task.task_config_json)
-        if "editorial_media" in task_config:
+        if preparation is None and (original_editorial or "editorial_media" in task_config):
             from postbridge.services.editorial_media import schedule_ready_draft
             from postbridge.services.ready_release_buffer import enabled
-            if task.content_item_id or enabled(session, task):
+            if original_editorial or task.content_item_id or enabled(session, task):
                 return schedule_ready_draft(session, tenant_id=tenant_id, task_id=task_id, scheduled_for=scheduled_for)
         photo_policy = photo_slot = None
         if task_config.get("editorial_photo"):
@@ -370,7 +379,10 @@ def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None 
             editorial_photo_policy=photo_policy,
             editorial_photo_slot=photo_slot,
             editorial_photo_publish=bool(photo_policy),
+            **({"editorial_preparation": preparation} if preparation is not None else {}),
         )
+        if preparation is not None:
+            prepared_editorial_stock.bind_draft(session, task_id, preparation_id, result)
         usage_event_payload: dict | None = None
         run_id = str(result.get("agent_run_id") or "")
         if run_id:
@@ -383,7 +395,7 @@ def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None 
                 except (TypeError, ValueError):
                     total_tokens = 0
             usage_event_payload = {
-                "event_id": str(uuid4()),
+                "event_id": run.id if preparation_id else str(uuid4()),
                 "contract_version": "1.6",
                 "event_type": "agent.run.completed",
                 "occurred_at": datetime.now(UTC).isoformat(),
@@ -443,15 +455,20 @@ def process_due_agent_tasks_task() -> int:
         from postbridge.services.editorial_photo import PHOTO_STRATEGY
         from postbridge.services.reviewed_publication import STRATEGY as REVIEWED_STRATEGY
         from postbridge.services.material_selections import MATERIAL_GRAPHS, enqueue
+        from postbridge.services.prepared_editorial_stock import INTENT
         from postbridge.services.ready_release_buffer import enabled
         task_refs = []
         video_count = 0
         for row in due:
-            if row.mode == "video_autopilot":
+            config = EditorialExecutionService.parse_task_config(getattr(row, "task_config_json", None))
+            if config.get(INTENT) is True:
+                at = row.next_run_at
+                stamp = at.astimezone(UTC) if at.tzinfo else at.replace(tzinfo=UTC)
+                task_refs.append((row.id, row.tenant_id, stamp.isoformat()))
+            elif row.mode == "video_autopilot":
                 enqueue_video_agent_run(session, tenant_id=row.tenant_id, task_id=row.id, scheduled=True)
                 video_count += 1
             else:
-                config = EditorialExecutionService.parse_task_config(getattr(row, "task_config_json", None))
                 if config.get("materials"):
                     enqueue(session, row.id, row.tenant_id, scheduled=True)
                 elif config.get("editorial_photo") or ("editorial_media" in config and

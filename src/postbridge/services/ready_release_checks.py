@@ -160,7 +160,8 @@ def _video_snapshot(session, task, receipt, material, *, prepared=False):
 
 
 def _editorial_snapshot(session, task, receipt, material):
-    content = session.get(ContentItemOrm, receipt.get("content_item_id"), populate_existing=True)
+    content_id = receipt.get("content_item_id")
+    content = session.get(ContentItemOrm, content_id, populate_existing=True) if content_id else None
     if not content or content.tenant_id != task.tenant_id or content.source_type != SOURCE_TYPE or content.status != "draft":
         raise editorial_media._diagnostic("DRAFT_REQUIRED", "Wait for an unassigned draft from this workspace")
     consent, bridge, target = editorial_media._route(session, task)
@@ -176,12 +177,20 @@ def _editorial_snapshot(session, task, receipt, material):
     editorial_media._check_image(post)
     media_ids = material["asset_ids"]
     if job_id := receipt.get("media_job_id"):
-        job = session.get(MediaGenerationJobOrm, job_id)
+        job = session.get(MediaGenerationJobOrm, job_id, populate_existing=True)
         if (not job or job.tenant_id != task.tenant_id or job.content_item_id != content.id
                 or job.status != "completed" or not job.media_asset_id
-                or not (job.request_payload or {}).get("_editorial_image_billed")
-                or _load_extra(content.body_structured_json).get("material_selection_version") != material["evidence_id"]):
+                or not (job.request_payload or {}).get("_editorial_image_billed")):
             raise editorial_media._diagnostic("IMAGE_REQUIRED", "Wait for the generated image and its billing receipt")
+        if material.get("source_mode") == "prepared_editorial":
+            from postbridge.services.prepared_editorial_stock import editorial_policy_is_current, matches_draft
+
+            if (not receipt.get("release_id") or job.request_payload.get("ready_buffer_release_id") != receipt["release_id"]
+                    or not matches_draft(job, content, receipt)
+                    or not editorial_policy_is_current(session, task, receipt)):
+                raise editorial_media._diagnostic("REVIEW_REQUIRED", "The original editorial draft no longer matches")
+        elif _load_extra(content.body_structured_json).get("material_selection_version") != material["evidence_id"]:
+            raise editorial_media._diagnostic("IMAGE_REQUIRED", "The generated image belongs to a different source selection")
         media_ids = [job.media_asset_id]
     assets = [session.get(MediaAssetOrm, asset_id) for asset_id in media_ids]
     if (len(assets) != 1 or not assets[0] or assets[0].tenant_id != task.tenant_id

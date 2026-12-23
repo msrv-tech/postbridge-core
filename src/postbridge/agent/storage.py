@@ -408,6 +408,7 @@ def mark_run_completed(
     review_created: bool,
     token_usage: dict | None = None,
     schedule_claimed: bool = False,
+    update_schedule: bool = True,
 ) -> None:
     run.status = "awaiting_review" if review_created else "completed"
     run.completed_at = datetime.now(UTC)
@@ -422,7 +423,7 @@ def mark_run_completed(
         ensure_ascii=True,
     )
     run.token_usage_json = json.dumps(token_usage or {}, ensure_ascii=True)
-    if run.agent_task_id:
+    if run.agent_task_id and update_schedule:
         task = session.get(AgentTaskOrm, run.agent_task_id)
         if task is not None:
             task.last_run_at = run.completed_at
@@ -773,6 +774,7 @@ def materialize_candidate_on_approval(
     candidate: ContentCandidateOrm,
     policy: AutonomyPolicy | None = None,
     requester_user_id: str | None = None,
+    editorial_preparation_id: str | None = None,
 ) -> dict:
     resolved_policy = policy or get_autonomy_policy("plan_approval")
     persisted = session.execute(select(ContentCandidateOrm.content_item_id).where(
@@ -787,6 +789,8 @@ def materialize_candidate_on_approval(
     draft_only_editorial_context = bool(
         editorial_channel is not None and editorial_channel.platform == "postbridge"
     )
+    if editorial_preparation_id and (not draft_only_editorial_context or candidate.content_item_id):
+        raise ValidationError(code="EDITORIAL_MEDIA_DRAFT_REQUIRED", message="The preparation requires a new editorial draft")
     draft_payload = _load_json(candidate.draft_json)
     media_url = str(draft_payload.get("media_url") or "").strip() or None
     raw_media_urls = draft_payload.get("media_urls")
@@ -878,6 +882,7 @@ def materialize_candidate_on_approval(
                 candidate=candidate,
                 draft_payload=draft_payload,
                 requester_user_id=requester_user_id,
+                editorial_preparation_id=editorial_preparation_id,
             )
         )
         return result
@@ -941,6 +946,7 @@ def _maybe_queue_generated_media_job(
     candidate: ContentCandidateOrm,
     draft_payload: dict,
     requester_user_id: str | None,
+    editorial_preparation_id: str | None = None,
 ) -> dict[str, str]:
     request = draft_payload.get("image_generation_request")
     risk_flags = _load_json_list(candidate.risk_flags_json)
@@ -955,6 +961,8 @@ def _maybe_queue_generated_media_job(
     }
     if requester_user_id:
         payload["requester_user_id"] = requester_user_id
+    if editorial_preparation_id:
+        payload["ready_buffer_release_id"] = editorial_preparation_id
     # The materializer holds the candidate lock. Reuse older jobs from before
     # stable IDs were introduced.
     correlation = f"agent-candidate:{candidate.id}"

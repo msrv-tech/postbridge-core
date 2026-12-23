@@ -115,10 +115,18 @@ def schedule_ready_draft(session, *, tenant_id: str, task_id: str, scheduled_for
         return {}
     if occurrence != due:
         return {}
-    from postbridge.services import ready_release_buffer
+    from postbridge.services import prepared_editorial_stock, ready_release_buffer
+
     buffered = None
     content_id = task.content_item_id
-    if ready_release_buffer.enabled(session, task):
+    row = ready_release_buffer._buffer(session, task)
+    if _load_json(task.task_config_json).get(prepared_editorial_stock.INTENT) is True:
+        if not prepared_editorial_stock.is_prepared(row):
+            task.last_run_at = now
+            task.next_run_at = next_run_at_from_cron(task.schedule_cron, base=now, timezone=task.timezone)
+            session.commit()
+            return {"diagnostic": "READY_BUFFER_ORIGINAL_EDITORIAL_REQUIRED"}
+    if row is not None:
         deadline = next_run_at_from_cron(task.schedule_cron, base=due, timezone=task.timezone)
         if deadline is None:
             task.next_run_at = None
