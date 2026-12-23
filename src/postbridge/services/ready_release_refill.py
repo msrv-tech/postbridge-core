@@ -85,7 +85,19 @@ def material_snapshot(db, task, row, material):
     if (selection and selection.tenant_id == task.tenant_id and selection.source_task_id == source.id
             and selection.snapshot["source_revision"] == revision
             and {frame["asset_id"] for frame in selection.snapshot["frames"]} == set(material["asset_ids"])):
-        return selection.snapshot
+        snapshot = selection.snapshot
+        if origin := snapshot.get("source_search"):
+            from postbridge.services.material_stock import source_authorizes_stock
+
+            if (origin["actor_id"] != source.created_by or
+                    snapshot.get("buffer_search", {}).get("task_id") != task.id):
+                return None
+            try:
+                if not source_authorizes_stock(source, snapshot):
+                    return None
+            except (PostbridgeError, httpx.HTTPError):
+                return None
+        return snapshot
     return None
 
 
@@ -315,6 +327,8 @@ def run_cycle(db, task_id, tenant_id, *, now=None, refill_ticket_id=None):
         if row.last_shortage and row.last_shortage["stage"] == "materials":
             row.last_shortage = {**row.last_shortage, "attempts": attempts,
                                  "code": search_audit.get("reason", row.last_shortage["code"])}
+            if next_read := search_audit.get("next_read_at_ms"):
+                row.last_shortage = {**row.last_shortage, "next_read_at_ms": next_read}
     _start_one(db, task, row, settings, buffer._eligible(db, row, policy))
     _observe(db, task, row, buffer._eligible(db, row, policy), now=now)
     row.next_refill_at = now + REFILL_INTERVAL

@@ -21,6 +21,7 @@ from postbridge.integrations.material_catalog import (
 from postbridge.integrations.open_material_http import MAX_IMAGE_BYTES, MAX_METADATA_BYTES
 
 VERSION = "material_mcp_probe.v2"
+SOURCE_OVERLOADED = "MATERIAL_PROBE_SOURCE_OVERLOADED"
 OCCURRENCE_ERRORS = {
     "MATERIAL_PROBE_UNAUTHORIZED": 401, "MATERIAL_PROBE_INVALID_CONTEXT": 404,
     "MATERIAL_PROBE_STALE": 409, "MATERIAL_PROBE_EXPIRED": 409,
@@ -31,7 +32,7 @@ SOURCE_ERRORS = {
     "CUSTOM_MCP_REVIEW_REQUIRED": 409, "CUSTOM_MCP_REVISION_CONFLICT": 409,
     "CUSTOM_MCP_ARGUMENTS_INVALID": 422, "CUSTOM_MCP_UNSAFE_ADDRESS": 422,
     "CUSTOM_MCP_BUSY": 503, "CUSTOM_MCP_SOURCE_FAILED": 502,
-    "MATERIAL_PROBE_SOURCE_BACKOFF": 503, "MATERIAL_PROBE_SOURCE_TIMEOUT": 504,
+    SOURCE_OVERLOADED: 503, "MATERIAL_PROBE_SOURCE_BACKOFF": 503, "MATERIAL_PROBE_SOURCE_TIMEOUT": 504,
     "MATERIAL_PROBE_SOURCE_UNRESOLVED": 409, "MATERIAL_PROBE_EVIDENCE_INVALID": 422,
 }
 IMAGE_FORMATS = {
@@ -226,6 +227,8 @@ class McpCatalogue:
                             raise OccurrenceStopped("MATERIAL_PROBE_INVALID_CONTEXT")
                         code = error["code"]
                         if error["scope"] == "source" and SOURCE_ERRORS.get(code) == response.status_code:
+                            if code == SOURCE_OVERLOADED and op != "search":
+                                raise OccurrenceStopped("MATERIAL_PROBE_INVALID_CONTEXT")
                             raise CatalogError(code, "The selected source did not complete")
                         if error["scope"] == "occurrence" and OCCURRENCE_ERRORS.get(code) == response.status_code:
                             raise OccurrenceStopped(code)

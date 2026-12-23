@@ -6,15 +6,14 @@ from time import monotonic
 from types import SimpleNamespace
 
 import httpx
-from sqlalchemy import select
 
 from postbridge.config import get_settings
 from postbridge.domain.errors import PostbridgeError
 from postbridge.integrations.material_catalog import CatalogError, CatalogueScope
-from postbridge.integrations.material_mcp import McpCatalogue, OccurrenceStopped, SOURCE_ERRORS, is_mcp, probe_id
-from postbridge.models.ready_release import ReadyReleaseOrm
+from postbridge.integrations.material_mcp import McpCatalogue, OccurrenceStopped, SOURCE_ERRORS, SOURCE_OVERLOADED, is_mcp, probe_id
+from postbridge.integrations.open_material_http import CATALOGUE_BACKOFF
 from postbridge.services import material_selections as materials
-from postbridge.services import material_topic_index
+from postbridge.services import material_stock, material_topic_index
 from postbridge.services.material_history import FILE_REPEAT, MaterialHistory
 from postbridge.services import ready_release_buffer as buffer
 from postbridge.services import ready_release_refill as refill
@@ -41,11 +40,10 @@ def _ready_probe(search):
     return buffer.SourceProbe(source_id=search.source, query=search.queries[0])
 
 
-def _buffer_bind(db, consumer, snapshot, search, now):
+def _buffer_bind(db, consumer, snapshot, probe, now):
     selection = buffer.VerifiedMaterials(
         asset_ids=[frame["asset_id"] for frame in snapshot["frames"]],
         evidence_id=snapshot["version"], fingerprint=snapshot["edition_key"])
-    probe = _ready_probe(search)
     release_ids = buffer.refill(db, consumer.tenant_id, consumer.id,
                                 lambda current: [selection] if current == probe else [], now=now)
     return bool(release_ids)
@@ -67,30 +65,26 @@ def _prepared_stock(work):
         work.close(row, state, "stock_checked", now_ms())
         return True
 
-    used = set(db.scalars(select(ReadyReleaseOrm.material["evidence_id"].as_string()).where(
-        ReadyReleaseOrm.task_id == consumer.id)))
-    saved = {(item.snapshot["provider"], item.snapshot["buffer_search"]["query"]): item
-             for item in db.scalars(materials._ready(db, task.tenant_id, task.id))
-             if item.id not in used and item.snapshot["source_revision"] == materials._policy_revision(config)
-             and item.snapshot.get("buffer_search", {}).get("task_id") == consumer.id}
-    for planned in state["searches"] if saved else ():
-        search = Search(**planned)
-        item = saved.get((search.source, search.queries[0]))
-        if not item or not buffer._media_available(db, consumer, [frame["asset_id"] for frame in item.snapshot["frames"]]):
-            continue
-        lock_channel(db, task.tenant_id, task.channel_id)
-        decision = TopicHistory(db, task.tenant_id, task.channel_id, exclude_selection=item.id).compare(
-            selection_topic(item.snapshot))
-        if decision["decision"] != "fresh":
-            continue
-        work.current()
-        _authorize(task, consumer)
-        if _buffer_bind(db, consumer, item.snapshot, search, now):
+    probes = [_ready_probe(Search(**planned)) for planned in state["searches"]]
+    try:
+        with db.begin_nested():
+            reserved = material_stock.reserve_existing(db, task, row, probes,
+                revision=state["source_revision"], image_only=consumer.mode != "video_autopilot")
+            if not reserved:
+                raise material_stock.StockMiss
+            probe, snapshot = reserved
             work.current()
-            item.snapshot = {**item.snapshot, "topic_novelty": {**decision, "channel_id": task.channel_id,
-                             "policy_epoch": row.policy_epoch}}
+            _authorize(task, consumer)
+            if not _buffer_bind(db, consumer, snapshot, probe, now):
+                raise material_stock.StockMiss
             work.close(row, state, "ready", now_ms())
             return True
+    except material_stock.StockMiss:
+        pass
+    if material_stock.source_pending(db, task, now):
+        buffer.record_shortage(db, work.tenant, consumer.id, material_stock.SOURCE_PENDING, stage="materials", now=now)
+        work.close(row, state, material_stock.SOURCE_PENDING, now_ms())
+        return True
     return False
 
 
@@ -156,7 +150,7 @@ def _pick(work, policy, identity, deadline_ms, search, history, image_only, loca
                 result = choose(catalogue)
         attempt["status"] = "ready" if result else "insufficient"
     except CatalogError as exc:
-        attempt["status"] = exc.code
+        attempt.update(status=exc.code, **exc.backoff_evidence())
     if rejected:
         attempt["rejections"] = rejected
     if not result and novelty and attempt["status"] == "insufficient":
@@ -182,7 +176,7 @@ def _finalize(work, ordinal, identity, deadline_ms, search, result, attempt):
             or active.get("deadline_at_ms") != deadline_ms or deadline_ms <= now_ms()):
         raise OccurrenceStopped()
     lock_channel(db, work.tenant, task.channel_id)
-    edition, headline, photos = result
+    edition, headline, photos, queries = result
     decision = TopicHistory(db, work.tenant, task.channel_id).compare(
         _topic(headline, [item[0] for item in photos], with_urls=True))
     existing = list(db.scalars(materials._ready(db, task.tenant_id, task.id)))
@@ -202,7 +196,7 @@ def _finalize(work, ordinal, identity, deadline_ms, search, result, attempt):
     now = datetime.now(UTC)
     with db.begin_nested():
         run = materials._record_buffer_search(db, task, consumer.id, attempts) if consumer else owner
-        snapshot = materials._save_selection(db, task, run, config, search.source, *result)
+        snapshot = materials._save_selection(db, task, run, config, search.source, edition, headline, photos)
         if min(deadline_ms, state["worker_until_ms"]) <= now_ms():
             raise OccurrenceStopped("MATERIAL_PROBE_EXPIRED")
         snapshot["topic_novelty"] = {**decision, "channel_id": task.channel_id}
@@ -210,13 +204,15 @@ def _finalize(work, ordinal, identity, deadline_ms, search, result, attempt):
             snapshot["buffer_search"] = {"task_id": consumer.id, "query": search.queries[0]}
             snapshot["topic_novelty"]["policy_epoch"] = owner.policy_epoch
             db.flush()
-            if not _buffer_bind(db, consumer, snapshot, search, now):
+            if not _buffer_bind(db, consumer, snapshot, _ready_probe(search), now):
                 raise OccurrenceStopped("MATERIAL_PROBE_STALE")
             work.close(owner, {**state, "attempts": attempts}, "ready", now_ms())
         materials._finish(run)
         trace = json.loads(run.trace_json or "{}")
         outcome = {"result": {"catalogue_attempts": attempts, "material_selection": snapshot, "topic_novelty": decision}}
         if not consumer:
+            if not search.first and len(queries) == 1:
+                snapshot["source_search"] = {"query": queries[0], "actor_id": task.created_by}
             state.pop("active_topic_index", None)
             outcome["material_probe_state"] = {**state, "status": "closed", "result": "ready", "attempts": attempts}
         run.trace_json = json.dumps({**trace, **outcome})
@@ -238,6 +234,11 @@ def _stop(work, code):
         buffer.record_shortage(db, work.tenant, consumer.id, code, stage=stage, now=datetime.now(UTC))
         if owner.last_shortage:
             owner.last_shortage = {**owner.last_shortage, "attempts": len(state["attempts"])}
+            if code in {SOURCE_OVERLOADED, CATALOGUE_BACKOFF}:
+                next_reads = [attempt["next_read_at_ms"] for attempt in state["attempts"]
+                              if attempt["status"] == code and attempt.get("next_read_at_ms")]
+                if next_reads:
+                    owner.last_shortage = {**owner.last_shortage, "next_read_at_ms": min(next_reads)}
     work.close(owner, state, code, stamp)
     if not consumer:
         trace = json.loads(owner.trace_json)
@@ -271,7 +272,12 @@ def _run(work):
         for ordinal in range(state["ordinal"], len(state["searches"])):
             search = Search(**state["searches"][ordinal])
             _authorize(*actors)
-            identity, deadline_ms = work.begin(ordinal)
+            identity, gate = work.begin(ordinal)
+            if identity is None:
+                work.advance(ordinal, {"provider": search.source, "query": search.queries[0],
+                    "first_topic": search.first, "status": SOURCE_OVERLOADED, "skipped": True, **gate})
+                continue
+            deadline_ms = gate
             overall_deadline = monotonic() + (deadline_ms - now_ms()) / 1000
             limit = min(overall_deadline, monotonic() + 30)
             if not work.consumer_id and not is_mcp(search.source):
@@ -279,11 +285,13 @@ def _run(work):
             result, attempt = _pick(work, policy, identity, deadline_ms, search, history, image_only, limit)
             if result and _finalize(work, ordinal, identity, deadline_ms, search, result, attempt):
                 return
+            if attempt["status"] == SOURCE_OVERLOADED:
+                _authorize(*actors)
             work.advance(ordinal, attempt)
         _, _, _, state, _ = work.current()
         codes = [attempt["status"] for attempt in state["attempts"]]
         code = "MATERIAL_NO_VERIFIED_SELECTION"
-        if codes and all(status in SOURCE_ERRORS for status in codes):
+        if codes and all(status in SOURCE_ERRORS or status == CATALOGUE_BACKOFF for status in codes):
             code = codes[-1]
         if FILE_REPEAT in codes:
             code = FILE_REPEAT

@@ -113,7 +113,8 @@ class CommonsCatalogue:
         response = self.transport.json(API, params={"action": "query", "format": "json", "formatversion": 2,
             "maxlag": 5, "generator": "search", "gsrnamespace": 6, "gsrsearch": f"{phrase} filetype:bitmap",
             "gsrlimit": 8, "prop": "imageinfo|templates", "iiprop": "url|mime|mediatype|size|extmetadata",
-            "iiextmetadatafilter": EXT_METADATA, "tllimit": 50, "tltemplates": "|".join(PUBLIC_DOMAIN_TEMPLATES)})
+            "iiextmetadatafilter": EXT_METADATA, "tllimit": 50, "tltemplates": "|".join(PUBLIC_DOMAIN_TEMPLATES)},
+            extra_backoff_codes=("cirrussearch-too-busy-error",))
         pages = [page for page in response.get("query", {}).get("pages", []) if type(page.get("pageid")) is int]
         for page in pages:
             self.pages[str(page["pageid"])] = page

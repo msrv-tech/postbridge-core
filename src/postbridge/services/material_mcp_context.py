@@ -10,7 +10,7 @@ import json
 from sqlalchemy import select
 
 from postbridge.domain.errors import PostbridgeError
-from postbridge.integrations.material_mcp import VERSION, OccurrenceStopped, is_mcp, probe_id, schema_validator
+from postbridge.integrations.material_mcp import SOURCE_OVERLOADED, VERSION, OccurrenceStopped, is_mcp, probe_id, schema_validator
 from postbridge.models.domain import AgentRunOrm, AgentTaskOrm
 from postbridge.models.ready_release import ReadyReleaseBufferOrm
 from postbridge.services import ready_release_buffer as buffer
@@ -18,6 +18,7 @@ from postbridge.services import ready_release_buffer as buffer
 OCCURRENCE_MS = 76_000
 WORKER_MS = 34_000
 TICKET_MS = 240_000
+SOURCE_OVERLOAD_PAUSE_MS = 60_000
 
 
 def now_ms():
@@ -167,6 +168,7 @@ class ActiveOccurrence:
         from postbridge.services.material_selections import (
             SOURCE_GRAPH, SelectionPolicy, _policy_revision, _ready, validate_buffer_probes,
         )
+        from postbridge.services.material_stock import active_refill
         from postbridge.services.ready_release_refill import configured_source
 
         stamp = timestamp if timestamp is not None else now_ms()
@@ -179,6 +181,8 @@ class ActiveOccurrence:
                     or state.get("ticket_until_ms", 0) <= stamp or state.get("status") not in ("pending", "active")):
                 return None
         elif owner.status != "queued" or owner.graph_name != SOURCE_GRAPH or owner.agent_task_id != task.id:
+            return None
+        if active_refill(self.db, task, stamp, except_task=self.consumer_id):
             return None
         if state.get("worker_until_ms", 0) > stamp:
             return None
@@ -297,11 +301,24 @@ class ActiveOccurrence:
         config = self.validate(task, consumer, owner, state, stamp)
         return task, consumer, owner, state, config
 
+    @staticmethod
+    def _active_source_pause(task, state, source, stamp):
+        # Even if the timer expires during other work, an overloaded source
+        # gets no additional search in this occurrence.
+        for attempt in state["attempts"]:
+            if attempt["provider"] == source and attempt["status"] == SOURCE_OVERLOADED:
+                return {key: attempt[key] for key in ("probe_id", "next_read_at_ms")}
+        runtime = task.material_source_backoff or {}
+        pause = runtime.get(state["source_revision"], {}).get(source)
+        return pause if pause and pause["next_read_at_ms"] > stamp else None
+
     def begin(self, ordinal):
         task, consumer, owner, state, config = self.current()
         if ordinal != state["ordinal"]:
             raise OccurrenceStopped()
         search = Search(**state["searches"][ordinal])
+        if is_mcp(search.source) and (pause := self._active_source_pause(task, state, search.source, now_ms())):
+            return None, pause
         identity = {"version": VERSION, "tenant_id": self.tenant, "source_task_id": task.id,
                     "source_revision": state["source_revision"], "occurrence": state["occurrence"],
                     "source_id": search.source, "query_slot": {"phase": search.phase, "index": search.index}}
@@ -317,9 +334,25 @@ class ActiveOccurrence:
         return identity, active["deadline_at_ms"]
 
     def advance(self, ordinal, attempt):
-        _, _, owner, state, _ = self.current()
+        task, _, owner, state, _ = self.current()
         if state["ordinal"] != ordinal:
             raise OccurrenceStopped()
+        if attempt["status"] == SOURCE_OVERLOADED and not attempt.get("skipped"):
+            search = Search(**state["searches"][ordinal])
+            probe = state.get("active_probe") or {}
+            if not is_mcp(search.source) or attempt["provider"] != search.source or probe.get("ordinal") != ordinal:
+                raise OccurrenceStopped("MATERIAL_PROBE_INVALID_CONTEXT")
+            stamp = now_ms()
+            pause = {"probe_id": probe["probe_id"], "next_read_at_ms": stamp + SOURCE_OVERLOAD_PAUSE_MS}
+            runtime = task.material_source_backoff or {}
+            active = {}
+            for revision, sources in runtime.items():
+                current = {source: saved for source, saved in sources.items() if saved["next_read_at_ms"] > stamp}
+                if current:
+                    active[revision] = current
+            active.setdefault(state["source_revision"], {})[search.source] = pause
+            task.material_source_backoff = active
+            attempt = {**attempt, **pause}
         state.pop("active_topic_index", None)
         self.write(owner, {**state, "ordinal": ordinal + 1, "active_probe": None,
                            "attempts": [*state["attempts"], attempt]})

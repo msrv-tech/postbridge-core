@@ -22,6 +22,7 @@ from postbridge.config import get_settings
 from postbridge.domain.errors import PostbridgeError, ValidationError
 from postbridge.infrastructure.media_storage import managed_media_url
 from postbridge.integrations.material_catalog import CatalogError, CatalogItemRejected, CatalogueScope, mentions, normalize_text
+from postbridge.integrations.open_material_http import CATALOGUE_BACKOFF
 from postbridge.integrations.material_catalogues import CATALOGUES, open_catalogue
 from postbridge.integrations.material_mcp import compact, is_mcp, schema_validator, valid_source_id
 from postbridge.models.domain import (
@@ -297,11 +298,12 @@ def claim(db, tenant_id, source_task_id, task_id, run_id):
         raise material_error("MATERIAL_SOURCE_INVALID", "The selection does not belong to this run")
     source = source_task(db, tenant_id, source_task_id)
     revision = _policy_revision(json.loads(source.task_config_json)["materials"]["source"])
+    lock_channel(db, tenant_id, source.channel_id)
     seen = select(MaterialSelectionUseOrm.selection_id).where(MaterialSelectionUseOrm.task_id == task_id)
     ready = db.scalars(_ready(db, tenant_id, source_task_id).where(MaterialSelectionOrm.id.not_in(seen))
-                       .order_by(AgentRunOrm.completed_at, MaterialSelectionOrm.id))
+                       .order_by(AgentRunOrm.completed_at, MaterialSelectionOrm.id).execution_options(populate_existing=True))
     for selection in ready:
-        if selection.snapshot.get("source_revision") != revision:
+        if selection.snapshot.get("source_revision") != revision or selection.snapshot.get("buffer_search"):
             continue
         frames = selection.snapshot["frames"]
         ids = {frame["asset_id"] for frame in frames}
@@ -424,7 +426,7 @@ def _choose(catalog, policy, ready, *, provider, material_history, first, deadli
                 photos.append((record, data, mime, digest))
                 digests.add(digest)
             if len(photos) >= policy.min_frames:
-                return topic_key, policy.first_topic if first else photos[0][0].title, photos
+                return topic_key, policy.first_topic if first else photos[0][0].title, photos, phrases
     return None
 
 
@@ -444,6 +446,7 @@ def find_selection(policy, ready, material_history=None):
                 continue
             result = None
             rejected = {}
+            evidence = {}
             try:
                 if not supports_material_type(catalogue_id, policy.rules.material_type):
                     raise CatalogError("MATERIAL_CATALOG_UNAVAILABLE", "Catalogue is unavailable")
@@ -455,15 +458,20 @@ def find_selection(policy, ready, material_history=None):
             except CatalogError as exc:
                 unavailable.add(catalogue_id)
                 status = exc.code
-            attempt = {"provider": catalogue_id, "status": status, "first_topic": first}
+                evidence = exc.backoff_evidence()
+            attempt = {"provider": catalogue_id, "status": status, "first_topic": first, **evidence}
             if rejected:
                 attempt["rejections"] = rejected
             attempts.append(attempt)
             if result:
-                return catalogue_id, *result, attempts
+                edition, topic, photos, queries = result
+                attempt["queries"] = queries
+                return catalogue_id, edition, topic, photos, attempts
     detail = ", ".join(f"{item['provider']} ({item['status']})" for item in attempts)
     code = "MATERIAL_NO_VERIFIED_SELECTION"
-    if len(unavailable) == len(policy.providers):
+    if attempts and all(attempt["status"] == CATALOGUE_BACKOFF for attempt in attempts):
+        code = CATALOGUE_BACKOFF
+    elif len(unavailable) == len(policy.providers):
         code = "MATERIAL_CATALOG_UNAVAILABLE"
     elif attempts and all(attempt["status"] == FILE_REPEAT for attempt in attempts):
         code = FILE_REPEAT
@@ -488,6 +496,9 @@ def _prepare(db, task, run, config):
         attempts[-1]["status"] = FILE_REPEAT
         raise CatalogError(FILE_REPEAT, "The selected file is already reserved on this source", attempts=attempts)
     snapshot = _save_selection(db, task, run, config, provider, edition_key, topic, photos)
+    winner = attempts[-1]
+    if not winner["first_topic"] and len(winner["queries"]) == 1:
+        snapshot["source_search"] = {"query": winner["queries"][0], "actor_id": task.created_by}
     return {"material_selection": snapshot, "catalogue_attempts": attempts}
 
 
@@ -541,6 +552,7 @@ def verify_for_buffer(db, tenant_id, source_task_id, probes, *, consumer_id, use
                       search_audit=None):
     """Run the ordinary catalogue verification within the configured probe budget."""
     from postbridge.models.ready_release import ReadyReleaseBufferOrm
+    from postbridge.services import material_stock
     from postbridge.services.topic_novelty import INDEX_PENDING, Topic, TopicHistory, lock_channel, selection_topic
 
     task = db.scalar(select(AgentTaskOrm).where(AgentTaskOrm.id == source_task_id,
@@ -561,29 +573,23 @@ def verify_for_buffer(db, tenant_id, source_task_id, probes, *, consumer_id, use
         raise material_error("MATERIAL_SOURCE_INVALID", "An editorial cover needs a source policy that permits one image")
     history = db.scalars(_ready(db, tenant_id, task.id)).all()
     revision = _policy_revision(config)
-    reusable = {(row.snapshot["provider"], row.snapshot["buffer_search"]["query"]): row.snapshot
-                for row in history if row.id not in used_selection_ids and row.snapshot["source_revision"] == revision
-                and row.snapshot.get("buffer_search", {}).get("task_id") == consumer_id}
     attempts = []
     blocked = []
-    if reusable:
-        from postbridge.services.ready_release_buffer import _media_available
-        for probe in probes:
-            snapshot = reusable.get((probe.source_id, probe.query))
-            if snapshot and _media_available(db, task, [frame["asset_id"] for frame in snapshot["frames"]]):
-                try:
-                    with db.begin_nested():
-                        lock_channel(db, tenant_id, task.channel_id)
-                        decision = TopicHistory(db, tenant_id, task.channel_id, exclude_selection=snapshot["version"]).compare(
-                            selection_topic(snapshot))
-                        if decision["decision"] != "fresh":
-                            raise _TopicBlocked(decision)
-                        row = db.get(MaterialSelectionOrm, snapshot["version"])
-                        row.snapshot = {**snapshot, "topic_novelty": {**decision, "channel_id": task.channel_id,
-                                        "policy_epoch": ready_buffer.policy_epoch}}
-                        return (probe, row.snapshot), 0
-                except _TopicBlocked as exc:
-                    blocked.append(exc.decision)
+    # Roll back the short savepoint on a miss so no channel lock is held during search.
+    try:
+        with db.begin_nested():
+            reserved = material_stock.reserve_existing(db, task, ready_buffer, probes, revision=revision,
+                image_only=image_only, used=used_selection_ids, blocked=blocked)
+            if reserved:
+                return reserved, 0
+            raise material_stock.StockMiss
+    except material_stock.StockMiss:
+        pass
+    if material_stock.source_pending(db, task, datetime.now(UTC)) or material_stock.active_refill(
+            db, task, int(datetime.now(UTC).timestamp() * 1000), except_task=consumer_id):
+        if search_audit is not None:
+            search_audit["reason"] = material_stock.SOURCE_PENDING
+        return None, 0
     deadline = monotonic() + 76
     comparison = TopicHistory(db, tenant_id, task.channel_id)
     file_history = MaterialHistory.for_channel(db, tenant_id, task.channel_id, task.id)
@@ -610,9 +616,11 @@ def verify_for_buffer(db, tenant_id, source_task_id, probes, *, consumer_id, use
                 result = _choose(catalogue, candidate, history, provider=probe.source_id, material_history=file_history,
                                  first=False, deadline=local_deadline, check_topic=check_topic, rejected=rejected)
             code = "ready" if result else FILE_REPEAT if FILE_REPEAT in rejected else "insufficient"
+            evidence = {}
         except CatalogError as exc:
             result, code = None, exc.code
-        attempt = {"provider": probe.source_id, "query": probe.query, "status": code}
+            evidence = exc.backoff_evidence()
+        attempt = {"provider": probe.source_id, "query": probe.query, "status": code, **evidence}
         if rejected:
             attempt["rejections"] = rejected
         attempts.append(attempt)
@@ -623,7 +631,7 @@ def verify_for_buffer(db, tenant_id, source_task_id, probes, *, consumer_id, use
                 attempt["status"] = "topic_index_pending" if rejection["decision"] == "pending" else "topic_repeat"
             attempt["topic_novelty"] = rejection
         if result:
-            _, headline, photos = result
+            edition, headline, photos, _ = result
             record = photos[0][0]
             subject = record.subject
             topic = Topic(subject.title if subject else headline, place=record.place or "", year=record.year,
@@ -640,7 +648,7 @@ def verify_for_buffer(db, tenant_id, source_task_id, probes, *, consumer_id, use
                         attempt["status"] = FILE_REPEAT
                         continue
                     run = _record_buffer_search(db, task, consumer_id, attempts)
-                    snapshot = _save_selection(db, task, run, config, probe.source_id, *result)
+                    snapshot = _save_selection(db, task, run, config, probe.source_id, edition, headline, photos)
                     snapshot["buffer_search"] = {"task_id": consumer_id, "query": probe.query}
                     snapshot["topic_novelty"] = {**decision, "channel_id": task.channel_id, "policy_epoch": ready_buffer.policy_epoch}
                     _finish(run)
@@ -672,6 +680,14 @@ def verify_for_buffer(db, tenant_id, source_task_id, probes, *, consumer_id, use
                 material_error(code, "Catalogue evidence or file rights could not be verified"))
         if search_audit is not None:
             search_audit["reason"] = code
+    elif pauses := [attempt for attempt in attempts if attempt["status"] == CATALOGUE_BACKOFF]:
+        _finish(_record_buffer_search(db, task, consumer_id, attempts, code=CATALOGUE_BACKOFF),
+                material_error(CATALOGUE_BACKOFF, "Catalogue requested a pause before retrying"))
+        if search_audit is not None:
+            stamps = [pause["next_read_at_ms"] for pause in pauses if pause.get("next_read_at_ms")]
+            search_audit["reason"] = CATALOGUE_BACKOFF
+            if stamps:
+                search_audit["next_read_at_ms"] = min(stamps)
     return None, len(attempts)
 
 

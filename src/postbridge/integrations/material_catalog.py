@@ -91,10 +91,14 @@ class MaterialRecord(BaseModel):
 
 
 class CatalogError(ValueError):
-    def __init__(self, code: str, message: str, *, attempts=None):
+    def __init__(self, code: str, message: str, *, attempts=None, next_read_at_ms: int | None = None):
         super().__init__(message)
         self.code = code
         self.attempts = attempts
+        self.next_read_at_ms = next_read_at_ms
+
+    def backoff_evidence(self):
+        return {"next_read_at_ms": self.next_read_at_ms} if self.next_read_at_ms is not None else {}
 
 
 @dataclass(frozen=True)

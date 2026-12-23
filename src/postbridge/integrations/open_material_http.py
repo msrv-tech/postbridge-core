@@ -2,6 +2,7 @@
 from email.utils import parsedate_to_datetime
 from fcntl import LOCK_EX, LOCK_NB, flock
 import json
+from math import isfinite
 from pathlib import Path
 from tempfile import gettempdir
 from time import monotonic, sleep, time
@@ -14,6 +15,7 @@ from postbridge.integrations.material_catalog import CatalogError
 USER_AGENT = "PostbridgeMaterialScout/1.0 (https://postbridge.io/)"
 MAX_IMAGE_BYTES = 8_000_000
 MAX_METADATA_BYTES = 1_000_000
+CATALOGUE_BACKOFF = "MATERIAL_CATALOG_BACKOFF"
 
 
 def official_url(value, host, prefix):
@@ -54,7 +56,12 @@ class PublicCatalogueHTTP:
             raise CatalogError("MATERIAL_CATALOG_UNAVAILABLE", "Catalogue request budget elapsed")
         return remaining
 
-    def get(self, url, *, maximum, params=None, api=False):
+    @staticmethod
+    def _pause(next_read):
+        return CatalogError(CATALOGUE_BACKOFF, "Catalogue requested a pause before retrying",
+                            next_read_at_ms=int(next_read * 1000))
+
+    def get(self, url, *, maximum, params=None, api=False, extra_backoff_codes=()):
         # One in-flight request across worker processes in this Core runtime.
         with self.state_path.open("a+") as state:
             while True:
@@ -69,9 +76,11 @@ class PublicCatalogueHTTP:
                 next_request = float(state.read() or "0")
             except ValueError:
                 next_request = 0
+            if not isfinite(next_request):
+                next_request = 0
             delay = next_request - time()
             if delay > self.interval + .05:
-                raise CatalogError("MATERIAL_CATALOG_BACKOFF", "Catalogue requested a pause before retrying")
+                raise self._pause(next_request)
             if delay > 0:
                 if delay >= self._remaining():
                     raise CatalogError("MATERIAL_CATALOG_UNAVAILABLE", "Catalogue request budget elapsed")
@@ -82,7 +91,7 @@ class PublicCatalogueHTTP:
                                         timeout=min(7, self._remaining())) as response:
                     if response.status_code in {429, 503}:
                         next_request = time() + retry_seconds(response.headers.get("Retry-After"), self.backoff)
-                        raise CatalogError("MATERIAL_CATALOG_BACKOFF", "Catalogue requested a pause before retrying")
+                        raise self._pause(next_request)
                     if response.status_code in {404, 410} and not api:
                         return None, None
                     response.raise_for_status()
@@ -95,9 +104,11 @@ class PublicCatalogueHTTP:
                     if api:
                         body = json.loads(content)
                         api_error = body.get("error", {}) if isinstance(body, dict) else {}
-                        if isinstance(api_error, dict) and api_error.get("code") in {"maxlag", "ratelimited", "readonly"}:
+                        if isinstance(api_error, dict) and api_error.get("code") in (
+                            "maxlag", "ratelimited", "readonly", *extra_backoff_codes
+                        ):
                             next_request = time() + retry_seconds(response.headers.get("Retry-After"), self.backoff)
-                            raise CatalogError("MATERIAL_CATALOG_BACKOFF", "Catalogue requested a pause before retrying")
+                            raise self._pause(next_request)
                         return body
                     mime = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
                     return bytes(content), mime
@@ -115,8 +126,8 @@ class PublicCatalogueHTTP:
                 state.write(str(next_request))
                 state.flush()
 
-    def json(self, url, *, params=None):
-        body = self.get(url, maximum=MAX_METADATA_BYTES, params=params, api=True)
+    def json(self, url, *, params=None, extra_backoff_codes=()):
+        body = self.get(url, maximum=MAX_METADATA_BYTES, params=params, api=True, extra_backoff_codes=extra_backoff_codes)
         if not isinstance(body, dict) or "error" in body:
             raise CatalogError("MATERIAL_CATALOG_UNAVAILABLE", "Catalogue returned no usable API response")
         return body

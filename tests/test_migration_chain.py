@@ -187,3 +187,30 @@ def test_material_mcp_refill_adds_nullable_json_to_existing_buffers(migration_da
     command.upgrade(config, "head")
     column = next(item for item in inspect(engine).get_columns("ready_release_buffers") if item["name"] == "material_refill")
     assert column["nullable"] and str(column["type"]) == "JSON"
+
+
+def test_material_source_pause_adds_nullable_json_without_rewriting_task_configuration(migration_database):
+    config, engine = migration_database
+    command.upgrade(config, "20261217_reviewed_publications")
+    with engine.begin() as connection:
+        connection.exec_driver_sql("ALTER TABLE agent_tasks DROP COLUMN IF EXISTS material_source_backoff")
+        connection.exec_driver_sql("INSERT INTO tenants (id, name, image_style_prompt, created_at, updated_at) VALUES "
+                                   "('migration-pause-tenant', 'Pause migration', '', now(), now())")
+        connection.exec_driver_sql("""
+            INSERT INTO channels (id, tenant_id, platform, kind, title, external_id, status, created_at, updated_at)
+            VALUES ('migration-pause-source', 'migration-pause-tenant', 'postbridge', 'source',
+                    'Archive', 'archive', 'connected', now(), now())
+        """)
+        connection.exec_driver_sql("""
+            INSERT INTO agent_tasks (id, tenant_id, channel_id, mode, status, goal_text,
+                                     max_candidates_per_run, autonomy_mode, task_config_json, created_at, updated_at)
+            VALUES ('migration-pause-task', 'migration-pause-tenant', 'migration-pause-source', 'topic_scout',
+                    'active', 'Archive', 1, 'draft_approval', '{"original":true}', now(), now())
+        """)
+    command.upgrade(config, "head")
+    column = next(item for item in inspect(engine).get_columns("agent_tasks") if item["name"] == "material_source_backoff")
+    assert column["nullable"] and str(column["type"]) == "JSON"
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql(
+            "SELECT task_config_json, material_source_backoff FROM agent_tasks WHERE id = 'migration-pause-task'"
+        ).one() == ('{"original":true}', None)

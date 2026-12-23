@@ -553,6 +553,7 @@ class AgentTaskOrm(Base):
         String(36), ForeignKey("content_items.id", ondelete="SET NULL"), nullable=True
     )
     task_config_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    material_source_backoff: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
     last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
