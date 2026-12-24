@@ -27,6 +27,8 @@ export function createGa4Frame(id, ready) {
       ad_user_data: 'denied',
       ad_personalization: 'denied',
     })
+    // The SDK can emit its startup view before destination-level config is applied.
+    target.gtag('set', { send_page_view: false })
     target.gtag('js', new Date())
     target.gtag('config', id, {
       send_page_view: false,
