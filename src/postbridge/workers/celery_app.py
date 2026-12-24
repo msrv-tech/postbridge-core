@@ -76,6 +76,10 @@ def create_celery_app() -> Celery:
                 "task": "postbridge.agent.process_due_tasks",
                 "schedule": 60.0,
             },
+            "purge-first-delivery-observations": {
+                "task": "postbridge.publication.purge_first_delivery_observations",
+                "schedule": 3600.0,
+            },
             "cleanup-agent-runtime": {
                 "task": "postbridge.agent.cleanup_runtime",
                 "schedule": 3600.0,

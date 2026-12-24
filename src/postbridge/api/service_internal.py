@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -73,7 +73,7 @@ from postbridge.services.postbridge_workspace_content import (
     update_postbridge_content_item,
 )
 from postbridge.services.media_assets import delete_media_asset, store_media_asset
-from postbridge.services import reviewed_publication
+from postbridge.services import first_publication_delivery, reviewed_publication
 from postbridge.services.publication_planning import create_content_with_plan_and_targets
 from postbridge.storage.batch_import_run_store import BatchImportRunStore
 from postbridge.workers.tasks import process_batch_import_run_task, process_publication_target_task
@@ -123,6 +123,7 @@ def _build_batch_import_run_response(
 
 class TenantEnsureBody(BaseModel):
     name: str | None = Field(default=None, max_length=256)
+    observe_first_delivery: StrictBool = False
 
 
 class TenantSettingsBody(BaseModel):
@@ -153,15 +154,13 @@ def ensure_tenant(
     tenant_id: str = Depends(require_service_tenant),
     session: Session = Depends(get_db_session),
 ) -> dict[str, str]:
-    now = datetime.now(UTC)
-    row = session.get(TenantOrm, tenant_id)
-    if row is None:
-        session.add(TenantOrm(id=tenant_id, name=body.name))
-    elif body.name is not None:
-        row.name = body.name
-        row.updated_at = now
+    if body.observe_first_delivery and not get_settings().core_service_token:
+        raise ValidationError(code="AUTH_UNAUTHORIZED", message="Core service token is required")
+    result = first_publication_delivery.ensure_tenant(
+        session, tenant_id, name=body.name, observe_first_delivery=body.observe_first_delivery,
+    )
     session.commit()
-    return {"tenant_id": tenant_id, "status": "ok"}
+    return result
 
 
 @router.get(
@@ -562,6 +561,32 @@ def create_service_publication(
         "publication_target_ids": result.publication_target_ids,
         "dispatched_target_ids": dispatched,
     }
+
+
+def require_first_delivery_tenant(tenant_id: str = Depends(require_service_tenant)) -> str:
+    if not get_settings().core_service_token:
+        raise ValidationError(code="AUTH_UNAUTHORIZED", message="Core service token is required")
+    return tenant_id
+
+
+@router.get("/internal/service/publication-deliveries/first", include_in_schema=False)
+def get_first_publication_delivery(
+    response: Response,
+    tenant_id: str = Depends(require_first_delivery_tenant),
+    session: Session = Depends(get_db_session),
+) -> dict[str, str]:
+    response.headers["Cache-Control"] = "no-store"
+    return first_publication_delivery.read_first_delivery(session, tenant_id)
+
+
+@router.delete("/internal/service/publication-deliveries/first", status_code=204, include_in_schema=False)
+def delete_first_publication_delivery(
+    tenant_id: str = Depends(require_first_delivery_tenant),
+    session: Session = Depends(get_db_session),
+) -> Response:
+    first_publication_delivery.purge_first_delivery_observation(session, tenant_id)
+    session.commit()
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/internal/service/publication-targets/{target_id}", include_in_schema=False)

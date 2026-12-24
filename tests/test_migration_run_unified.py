@@ -93,6 +93,7 @@ def test_unified_path_enqueues_targets_and_reconcile_completes(monkeypatch: pyte
         tid = tids[0]
         tgt = session.get(PublicationTargetOrm, tid)
         assert tgt is not None
+        assert tgt.is_batch_import is True
         tgt.status = "published"
         session.commit()
 

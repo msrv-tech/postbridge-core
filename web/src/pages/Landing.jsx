@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { listAuthProviders, requestMagicLink, reviewLogin, verifyMagicLink } from '../adapters/authFlows'
+import { pendingOutcomeConsent } from '../ga4/outcomeConsent'
 import { setToken } from '../adapters/sessionToken'
 import { consumeAuthReturnTo, markOAuthCallbackExpected, normalizeAuthReturnTo, rememberAuthReturnTo } from '../adapters/authReturnTo'
 import { clearConnectorIntent, consumeConnectorIntent, normalizeConnectorId, rememberConnectorIntent } from '../adapters/connectorIntent'
@@ -111,6 +112,15 @@ export default function Landing() {
   const beginOAuthProvider = (method) => {
     markOAuthCallbackExpected()
     reachMetrikaGoal('auth_started', { method })
+  }
+
+  const beginGoogleOAuth = (event) => {
+    beginOAuthProvider('google')
+    const pending = pendingOutcomeConsent()
+    if (!pending || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+    event.preventDefault()
+    const destination = event.currentTarget.href
+    pending.then(() => window.location.assign(destination))
   }
 
   const beginTelegramLogin = async () => {
@@ -327,7 +337,7 @@ export default function Landing() {
               <a
                 href="/auth/google/start"
                 className="btn btn-outline btn-block auth-provider-button auth-provider-button-spaced"
-                onClick={() => beginOAuthProvider('google')}
+                onClick={beginGoogleOAuth}
               >
                 <AuthProviderLogo provider="google" />
                 {t('login.google')}

@@ -1,6 +1,6 @@
 import { ga4Labels } from '../i18n/ga4Catalog.js'
 
-export function renderGa4Settings(container, { locale, show, elevated, choice, saveError, choose, open, close }) {
+export function renderGa4Settings(container, { locale, show, elevated, choice, saveError, choose, open, close, outcomes }) {
   const labels = ga4Labels[locale] || ga4Labels.en
   container.className = elevated ? 'postbridge-ga4-settings postbridge-ga4-settings-open' : 'postbridge-ga4-settings'
   if (!show) {
@@ -37,6 +37,34 @@ export function renderGa4Settings(container, { locale, show, elevated, choice, s
     button.textContent = labels[key]
     button.addEventListener('click', () => choose(value))
     section.append(button)
+  }
+  if (outcomes) {
+    const group = document.createElement('fieldset')
+    const legend = document.createElement('legend')
+    legend.textContent = labels.outcomeSettings
+    group.append(legend)
+    const outcomePrompt = document.createElement('p')
+    outcomePrompt.textContent = labels.outcomePrompt
+    group.append(outcomePrompt)
+    if (outcomes.error) {
+      const error = document.createElement('p')
+      error.setAttribute('role', 'alert')
+      error.textContent = labels.outcomeError
+      group.append(error)
+    }
+    const accepted = outcomes.choice === 'accepted'
+    for (const [value, label] of [
+      [true, labels.outcomeAccept],
+      [false, accepted ? labels.outcomeWithdraw : labels.outcomeDecline],
+    ]) {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.textContent = label
+      button.disabled = outcomes.busy
+      button.addEventListener('click', () => outcomes.choose(value))
+      group.append(button)
+    }
+    section.append(group)
   }
   if (elevated || (choice && !saveError)) {
     const dismiss = document.createElement('button')

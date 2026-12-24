@@ -209,6 +209,7 @@ class SyncService:
                     plan_strategy="immediate",
                     plan_status="scheduled",
                     target_status="pending",
+                    is_batch_import=True,
                 )
                 session.commit()
                 target_id = result.publication_target_ids[0]

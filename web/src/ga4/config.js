@@ -18,7 +18,11 @@ export function loadPublicGa4Config() {
     const data = await response.json()
     if (typeof data?.measurement_id !== 'string' || !/^G-[A-Z0-9]{6,20}$/.test(data.measurement_id)) return null
     const campaigns = Array.isArray(data.campaigns) ? data.campaigns : []
-    return { measurementId: data.measurement_id, campaigns: new Set(campaigns) }
+    const expectedFrame = new URL('/outcome-frame.html', 'https://www.' + site.hostname)
+    const outcomesFrame = data.outcomes_enabled === true && data.outcomes_frame_url === expectedFrame.href
+      ? expectedFrame
+      : null
+    return { measurementId: data.measurement_id, campaigns: new Set(campaigns), outcomesFrame }
   }).catch(() => null)
   return configuration
 }

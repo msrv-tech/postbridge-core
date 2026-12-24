@@ -1,10 +1,13 @@
 import { api } from './apiClient'
+import { pendingOutcomeConsent } from '../ga4/outcomeConsent'
 
 export function listAuthProviders() {
   return api('/auth/providers')
 }
 
-export function requestMagicLink(payload) {
+export async function requestMagicLink(payload) {
+  const pending = pendingOutcomeConsent()
+  if (pending) await pending
   return api('/auth/magic-link/request', {
     method: 'POST',
     body: JSON.stringify(payload),

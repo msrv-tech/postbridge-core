@@ -20,7 +20,7 @@ function pageFor(path, search, { article, loading, user }) {
   return casePages.has(path) ? '/cases/detail' : null
 }
 
-function Ga4Region({ config, page, pathname, search, settings }) {
+function Ga4Region({ config, page, pathname, search, settings, login }) {
   const { locale } = useI18n()
   const container = useRef(null)
   const tracker = useRef(null)
@@ -37,8 +37,9 @@ function Ga4Region({ config, page, pathname, search, settings }) {
       page,
       locale,
       settings,
+      login,
     })
-  }, [pathname, page, locale, search, settings, config])
+  }, [pathname, page, locale, search, settings, login, config])
   return <div id={page ? 'postbridge-ga4' : undefined} ref={container} />
 }
 
@@ -53,16 +54,17 @@ export default function PublicGa4({ article = false }) {
   const [config, setConfig] = useState(null)
   const [pendingSettings, setPendingSettings] = useState(pathname === '/' && requestsSettings(search))
   const page = pageFor(pathname, search, { article, loading, user })
-  const showSettings = Boolean(page || pathname === '/') && requestsSettings(search)
+  const login = pathname === '/login'
+  const showSettings = Boolean(page || pathname === '/' || login) && requestsSettings(search)
 
   useEffect(() => {
-    if (!page && !showSettings && !pendingSettings) return undefined
+    if (!page && !showSettings && !pendingSettings && !login) return undefined
     let current = true
     loadPublicGa4Config().then(value => {
       if (current) setConfig(value)
     })
     return () => { current = false }
-  }, [page, showSettings, pendingSettings])
+  }, [page, showSettings, pendingSettings, login])
 
   useEffect(() => {
     if (config && pendingSettings) setPendingSettings(false)
@@ -75,6 +77,7 @@ export default function PublicGa4({ article = false }) {
       pathname={pathname}
       search={search}
       settings={showSettings || pendingSettings}
+      login={login}
     />
   ) : null
 }

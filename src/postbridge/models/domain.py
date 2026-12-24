@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, UTC
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -14,6 +15,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -35,6 +37,23 @@ class TenantOrm(Base):
         default=lambda: datetime.now(UTC),
         onupdate=lambda: datetime.now(UTC),
     )
+
+
+class FirstDeliveryObservationOrm(Base):
+    """Bounded witness that begins with the creation of a Core tenant."""
+
+    __tablename__ = "first_delivery_observations"
+    __table_args__ = (
+        Index("ix_first_delivery_observations_expires_at", "expires_at"),
+    )
+
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), primary_key=True
+    )
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    deleted_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deleted_unresolved_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class ChannelOrm(Base):
@@ -274,6 +293,7 @@ class PublicationTargetOrm(Base):
     error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    is_batch_import: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=false())
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )

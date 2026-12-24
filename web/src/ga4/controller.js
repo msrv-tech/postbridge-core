@@ -1,6 +1,8 @@
 import { GA4_CONSENT_KEY, readGa4Consent, saveGa4Consent } from './consent.js'
 import { renderGa4Settings } from './settings.js'
+import { OUTCOME_CONSENT_CHANGED, outcomeConsent, outcomeConsentStorage, revokeOutcomeConsentIfPresent, setOutcomeConsent } from './outcomeConsent.js'
 import { publicPageView } from './payload.js'
+import { createPublicRelay } from './outcomeFrame.js'
 import { createGa4Frame } from './tagFrame.js'
 
 export function createPublicGa4(container, config) {
@@ -9,9 +11,12 @@ export function createPublicGa4(container, config) {
   let frame
   let queue = []
   let blocked = false
+  let inactive = false
   let expanded = false
   let requestedSettings = false
   let saveError = false
+  let outcomeBusy = false
+  let outcomeError = false
 
   function stop() {
     frame?.close()
@@ -20,7 +25,7 @@ export function createPublicGa4(container, config) {
   }
 
   function flush() {
-    if (blocked || !visit || readGa4Consent() !== 'accepted') {
+    if (inactive || blocked || !visit || readGa4Consent() !== 'accepted') {
       stop()
       return
     }
@@ -28,20 +33,24 @@ export function createPublicGa4(container, config) {
   }
 
   function sync() {
-    if (blocked || !visit || readGa4Consent() !== 'accepted') {
+    if (inactive || blocked || !visit || readGa4Consent() !== 'accepted') {
       stop()
       return
     }
     if (!visit.requested) {
       visit.requested = true
       queue.push(visit.payload)
-      frame ||= createGa4Frame(config.measurementId, flush)
+      frame ||= config.outcomesFrame
+        ? createPublicRelay(config.outcomesFrame, config.measurementId, flush)
+        : createGa4Frame(config.measurementId, flush)
       flush()
     }
   }
 
   function render() {
-    if (!visit && !requestedSettings) {
+    if (inactive) return
+    const loginSettings = display?.login && config.outcomesFrame
+    if (!display || (!visit && !requestedSettings && !loginSettings)) {
       container.className = ''
       container.replaceChildren()
       return
@@ -54,9 +63,16 @@ export function createPublicGa4(container, config) {
       document.head.append(style)
     }
     const choice = readGa4Consent()
+    const outcomes = config.outcomesFrame ? {
+      choice: outcomeConsent(),
+      busy: outcomeBusy,
+      error: outcomeError,
+      choose: chooseOutcome,
+    } : null
     renderGa4Settings(container, {
       locale: display.locale,
-      show: expanded || requestedSettings || !choice,
+      show: expanded || requestedSettings || !choice || Boolean(outcomes && !outcomes.choice),
+      outcomes,
       elevated: expanded || requestedSettings,
       choice,
       saveError,
@@ -73,7 +89,24 @@ export function createPublicGa4(container, config) {
     })
   }
 
+  async function chooseOutcome(accepted) {
+    if (outcomeBusy) return
+    outcomeBusy = true
+    outcomeError = false
+    render()
+    const saved = await setOutcomeConsent(accepted)
+    outcomeBusy = false
+    outcomeError = !saved
+    if (accepted && saved && outcomeConsent() === 'accepted') {
+      if (inactive) saveGa4Consent('accepted')
+      else choose('accepted')
+    } else {
+      render()
+    }
+  }
+
   function choose(value) {
+    if (value === 'rejected') revokeOutcomeConsentIfPresent()
     saveError = !saveGa4Consent(value)
     blocked = saveError || value === 'rejected'
     expanded = saveError
@@ -106,6 +139,7 @@ export function createPublicGa4(container, config) {
   }
 
   function onStorage(event) {
+    if (outcomeConsentStorage(event)) render()
     if (event.key !== GA4_CONSENT_KEY && event.key !== null) return
     blocked = false
     saveError = false
@@ -113,23 +147,31 @@ export function createPublicGa4(container, config) {
     render()
   }
 
+  function onHide() {
+    inactive = true
+    visit = undefined
+    stop()
+  }
+
   function onShow(event) {
     if (event.persisted && display) {
-      visit = undefined
+      inactive = false
       update(display)
     }
   }
 
   window.addEventListener('storage', onStorage)
-  window.addEventListener('pagehide', stop)
+  window.addEventListener(OUTCOME_CONSENT_CHANGED, render)
+  window.addEventListener('pagehide', onHide)
   window.addEventListener('pageshow', onShow)
   return {
     update,
     dispose() {
-      stop()
+      onHide()
       container.replaceChildren()
       window.removeEventListener('storage', onStorage)
-      window.removeEventListener('pagehide', stop)
+      window.removeEventListener(OUTCOME_CONSENT_CHANGED, render)
+      window.removeEventListener('pagehide', onHide)
       window.removeEventListener('pageshow', onShow)
     },
   }

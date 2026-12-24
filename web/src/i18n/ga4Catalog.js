@@ -1,6 +1,12 @@
 export const ga4Labels = {
   ru: {
     title: 'Настройки Google Analytics',
+    outcomeSettings: 'Регистрация и первая доставка',
+    outcomePrompt: 'Разрешить Google Analytics учитывать просмотры публичных страниц, завершение регистрации и первую подтверждённую доставку публикации?',
+    outcomeAccept: 'Разрешить просмотры и события',
+    outcomeDecline: 'Не учитывать регистрацию и доставку',
+    outcomeWithdraw: 'Отозвать согласие на учёт регистрации и доставки',
+    outcomeError: 'Не удалось сохранить отдельный выбор для регистрации и доставки.',
     prompt: 'Разрешить Google Analytics учитывать просмотры публичных страниц?',
     privacy: 'Политика конфиденциальности',
     accept: 'Разрешить Google Analytics',
@@ -11,6 +17,12 @@ export const ga4Labels = {
   },
   en: {
     title: 'Google Analytics settings',
+    outcomeSettings: 'Sign-up and first delivery',
+    outcomePrompt: 'Allow Google Analytics to measure public page views, completed sign-ups and the first confirmed delivery of a post?',
+    outcomeAccept: 'Allow page views and outcomes',
+    outcomeDecline: 'Decline sign-up and delivery measurement',
+    outcomeWithdraw: 'Withdraw sign-up and delivery consent',
+    outcomeError: 'Your separate sign-up and delivery choice could not be saved.',
     prompt: 'Allow Google Analytics to measure views of public pages?',
     privacy: 'Privacy policy',
     accept: 'Allow Google Analytics',

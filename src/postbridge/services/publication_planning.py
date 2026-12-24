@@ -53,6 +53,7 @@ def create_content_with_plan_and_targets(
     plan_strategy: str = "immediate",
     plan_status: str = "draft",
     target_status: str = "pending",
+    is_batch_import: bool = False,
 ) -> PublicationChainResult:
     """
     Создаёт контент, по одному render_variant на канал, план и target на каждый канал.
@@ -138,6 +139,7 @@ def create_content_with_plan_and_targets(
                 platform=ch.platform,
                 render_variant_id=rv_id,
                 status=target_status,
+                is_batch_import=is_batch_import,
                 retry_count=0,
             )
         )

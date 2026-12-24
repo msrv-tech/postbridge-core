@@ -12,6 +12,7 @@ import { useAuth } from './useAuth'
 import LoadingSkeleton from './components/LoadingSkeleton'
 import CookieConsent from './components/CookieConsent'
 import PublicGa4 from './components/PublicGa4'
+import AnalyticsOutcomes from './components/AnalyticsOutcomes'
 import MiniAppAuthGate from './components/MiniAppAuthGate'
 import { setToken } from './adapters/sessionToken'
 import { consumeAuthReturnTo, consumeOAuthCallbackExpected, normalizeAuthReturnTo } from './adapters/authReturnTo'
@@ -404,6 +405,7 @@ export default function App() {
         </Routes>
       </Suspense>
       <PublicGa4 />
+      <AnalyticsOutcomes />
     </MiniAppAuthGate>
     </OAuthTokenHandler>
     </AppErrorBoundary>
