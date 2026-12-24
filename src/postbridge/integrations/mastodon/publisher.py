@@ -19,6 +19,9 @@ from postbridge.integrations.text_rule.publish_text import MASTODON_LIMIT, MASTO
 _VALID_VISIBILITY = {"public", "unlisted", "private", "direct"}
 MASTODON_MAX_MEDIA_BYTES = 100 * 1024 * 1024
 MASTODON_MAX_MEDIA_ITEMS = 4
+_VIDEO_PROCESSING_WINDOW = 60.0
+_MEDIA_POLL_INTERVAL = 2.0
+_MEDIA_READ_TIMEOUT = 5.0
 
 
 class MastodonPublisher:
@@ -134,19 +137,47 @@ class MastodonPublisher:
                 raise article_media_error("mastodon", "UPLOAD_ERROR", "Mastodon did not acknowledge the attachment")
             if media_id is not None:
                 if response.status_code == 202:
-                    self._wait_for_media(client, instance_url, auth, str(media_id))
+                    self._wait_for_media(
+                        client, instance_url, auth, str(media_id),
+                        video=(media.content_type or "").startswith("video/"),
+                    )
                 ids.append(str(media_id))
         return ids
 
-    def _wait_for_media(self, client, instance_url, auth, media_id):
+    def _wait_for_media(self, client, instance_url, auth, media_id, *, video: bool):
         url = f"{instance_url}/api/v1/media/{quote(media_id, safe='')}"
-        for attempt in range(6):
-            response = client.get(url, headers=auth, timeout=5.0)
-            response.raise_for_status()
-            if response.status_code == 200:
-                return
-            if attempt < 5:
-                time.sleep(2)
+        deadline = time.monotonic() + _VIDEO_PROCESSING_WINDOW if video else None
+        poll_limit = 1 + int(_VIDEO_PROCESSING_WINDOW / _MEDIA_POLL_INTERVAL) if video else 6
+        for attempt in range(poll_limit):
+            timeout = _MEDIA_READ_TIMEOUT
+            if deadline is not None:
+                timeout = min(timeout, deadline - time.monotonic())
+                if timeout <= 0:
+                    break
+            try:
+                response = client.get(url, headers=auth, timeout=timeout)
+            except httpx.RequestError:
+                if not video:
+                    raise
+            else:
+                status = response.status_code
+                if status == 200:
+                    if deadline is None or time.monotonic() <= deadline:
+                        return
+                    break
+                if video and status == 429:
+                    raise article_media_error(
+                        "mastodon", "UPLOAD_ERROR", "Mastodon rate limited the attachment readiness check (HTTP 429)",
+                    )
+                # Once the upload is accepted, retry transient reads on this ID only.
+                # A task retry would submit a new attachment.
+                if not video or status < 500:
+                    response.raise_for_status()
+            if attempt + 1 < poll_limit:
+                delay = _MEDIA_POLL_INTERVAL
+                if deadline is not None:
+                    delay = min(delay, max(0.0, deadline - time.monotonic()))
+                time.sleep(delay)
         raise article_media_error("mastodon", "NOT_READY", "Mastodon did not finish processing the attachment")
 
 

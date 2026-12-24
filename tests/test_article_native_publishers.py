@@ -197,6 +197,96 @@ def test_mastodon_waits_or_reports_missing_media_scope(monkeypatch, payload, sta
     assert reads == [("video", len(MP4))]
 
 
+@pytest.mark.parametrize("case", ["slow_ready", "transient", "expired", "provider_rejected", "rate_limit", "status_ack_lost"])
+def test_mastodon_video_reuses_one_attachment_during_bounded_processing(monkeypatch, payload, case):
+    from types import SimpleNamespace
+    from postbridge.services.publication_delivery_state import text_failure_outcome
+
+    make, reads = payload
+    calls = []
+    poll_times = []
+    now = 0.0
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def handle(request):
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/api/v2/media":
+            assert b"video/mp4" in request.content
+            return httpx.Response(202, json={"id": "m-original"})
+        if request.url.path == "/api/v1/media/m-original":
+            poll_times.append(now)
+            poll = len(poll_times)
+            if case == "transient" and poll == 7:
+                return httpx.Response(503)
+            if case == "transient" and poll == 8:
+                raise httpx.ReadTimeout("synthetic readiness timeout", request=request)
+            if case == "provider_rejected" and poll == 7:
+                return httpx.Response(422)
+            if case == "rate_limit" and poll == 7:
+                return httpx.Response(429)
+            if case != "expired" and poll > 6:
+                return httpx.Response(200, json={"id": "m-original", "type": "video"})
+            return httpx.Response(206)
+        assert request.url.path == "/api/v1/statuses"
+        assert b"media_ids%5B%5D=m-original" in request.content
+        if case == "status_ack_lost":
+            raise httpx.ReadTimeout("synthetic status acknowledgement lost", request=request)
+        return httpx.Response(200, json={"id": "one-status"})
+
+    mock_httpx(monkeypatch, "mastodon", handle)
+    monkeypatch.setattr("postbridge.integrations.mastodon.publisher.time",
+                        SimpleNamespace(sleep=sleep, monotonic=lambda: now))
+    creds = MastodonCredentials(access_token="test-token", instance_url="https://mastodon.example.test")
+    publisher = MastodonPublisher()
+    if case in {"slow_ready", "transient"}:
+        assert publisher.publish_post("mastodon", make("video"), creds) == "one-status"
+        assert calls.count(("POST", "/api/v1/statuses")) == 1
+        assert len(poll_times) == (9 if case == "transient" else 7)
+    else:
+        with pytest.raises(ExternalApiError) as error:
+            publisher.publish_post("mastodon", make("video"), creds)
+        if case == "status_ack_lost":
+            assert calls.count(("POST", "/api/v1/statuses")) == 1
+            assert text_failure_outcome(error.value) == "unknown"
+        else:
+            assert ("POST", "/api/v1/statuses") not in calls
+            assert text_failure_outcome(error.value) == "not_sent"
+            assert not error.value.retryable
+            expected = "NOT_READY" if case == "expired" else "UPLOAD_ERROR"
+            assert error.value.code == f"EXTERNAL_API_MASTODON_MEDIA_{expected}"
+    assert calls.count(("POST", "/api/v2/media")) == 1
+    assert reads == [("video", len(MP4))]
+    if case in {"provider_rejected", "rate_limit"}:
+        assert len(poll_times) == 7
+    if case == "expired":
+        assert len(poll_times) > 6
+        assert poll_times[-1] < 60
+        assert now == 60
+
+
+def test_mastodon_async_photo_keeps_existing_six_read_budget(monkeypatch, payload):
+    make, reads = payload
+    calls = []
+
+    def handle(request):
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/api/v2/media":
+            return httpx.Response(202, json={"id": "photo"})
+        assert request.url.path == "/api/v1/media/photo"
+        return httpx.Response(206)
+
+    mock_httpx(monkeypatch, "mastodon", handle)
+    creds = MastodonCredentials(access_token="test-token", instance_url="https://mastodon.example.test")
+    with pytest.raises(ExternalApiError) as error:
+        MastodonPublisher().publish_post("mastodon", make("cover"), creds)
+    assert error.value.code == "EXTERNAL_API_MASTODON_MEDIA_NOT_READY"
+    assert calls == [("POST", "/api/v2/media")] + [("GET", "/api/v1/media/photo")] * 6
+    assert reads == [("cover", len(JPEG))]
+
+
 @pytest.mark.parametrize("kind", ["cover", "video"])
 def test_max_native_attachment_and_bounded_not_ready_retry(monkeypatch, payload, kind):
     make, reads = payload
