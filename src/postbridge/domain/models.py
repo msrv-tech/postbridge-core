@@ -20,6 +20,7 @@ class ManagedPostMedia:
     object_key: str
     content_type: str
     byte_size: int
+    asset_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

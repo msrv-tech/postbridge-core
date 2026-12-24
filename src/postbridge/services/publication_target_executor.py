@@ -320,7 +320,7 @@ def _set_article_media(session: Session, content: ContentItemOrm, post: PostPayl
             continue
         if (asset and asset.tenant_id == content.tenant_id and asset.byte_size > 0
                 and url == managed_media_url(asset.id, asset.object_key)):
-            post.article_media[url] = ManagedPostMedia(asset.object_key, asset.content_type, asset.byte_size)
+            post.article_media[url] = ManagedPostMedia(asset.object_key, asset.content_type, asset.byte_size, asset.id)
 
 
 class PublicationTargetExecutor:
@@ -366,12 +366,16 @@ class PublicationTargetExecutor:
         if target is None:
             return 0
 
+        manages_prepared_media = False
+        prepared_media = None
+
         def pre_dispatch_failed(error):
             if video_approval:
                 mark_publication_target_failed(self.session, target_id, error, correlation_id=correlation_id)
             else:
                 mark_text_failure(self.session, target_id, text_attempt_id, error,
-                                  outcome="not_sent", correlation_id=correlation_id)
+                                  outcome="not_sent", correlation_id=correlation_id,
+                                  manages_prepared_media=manages_prepared_media)
 
         channel = self.session.get(ChannelOrm, target.channel_id)
         if channel is None:
@@ -446,6 +450,15 @@ class PublicationTargetExecutor:
                     and content is not None and content.tenant_id == target.tenant_id):
                 from postbridge.integrations.instagram.photo_preparation import prepare_managed_feed_photo
                 prepare_managed_feed_photo(self.session, target.tenant_id, post)
+                if any(asset.content_type == "video/mp4" for asset in post.article_media.values()):
+                    from postbridge.integrations.instagram.reel_preparation import prepare_managed_article_reel
+
+                    manages_prepared_media = True
+                    asset_id = prepare_managed_article_reel(
+                        self.session, target.tenant_id, post, target_id=target_id, attempt_id=text_attempt_id,
+                    )
+                    if asset_id is not None:
+                        prepared_media = (target.tenant_id, asset_id)
         except PostbridgeError as exc:
             pre_dispatch_failed(exc)
             raise
@@ -465,7 +478,15 @@ class PublicationTargetExecutor:
         from postbridge.services.video_delivery_state import DeliveryPending, VideoDeliveryContext
         receipt = None
         if not video_approval:
-            begin_text_dispatch(self.session, target_id, text_attempt_id)
+            try:
+                if prepared_media is None:
+                    begin_text_dispatch(self.session, target_id, text_attempt_id)
+                else:
+                    begin_text_dispatch(self.session, target_id, text_attempt_id, prepared_media=prepared_media)
+            except PostbridgeError as exc:
+                if manages_prepared_media:
+                    pre_dispatch_failed(exc)
+                raise
             if target.platform == "facebook" and post.article_media is not None:
                 post.on_provider_acceptance = lambda external_id: checkpoint_provider_acceptance(
                     self.session, target_id, text_attempt_id, external_id)
@@ -490,8 +511,14 @@ class PublicationTargetExecutor:
             return 0
         except PostbridgeError as exc:
             if not video_approval:
-                mark_text_failure(self.session, target_id, text_attempt_id, exc,
-                                  outcome=text_failure_outcome(exc), correlation_id=correlation_id)
+                outcome = text_failure_outcome(exc)
+                if prepared_media is not None:
+                    from postbridge.services.publication_media_lifecycle import is_terminal_media_container
+
+                    if not is_terminal_media_container(exc.details.get("provider_media_terminal")):
+                        outcome = "unknown"
+                mark_text_failure(self.session, target_id, text_attempt_id, exc, outcome=outcome,
+                                  correlation_id=correlation_id, manages_prepared_media=manages_prepared_media)
                 raise
             if video_approval and (exc.retryable or isinstance(exc, InternalError)):
                 unknown(exc)
@@ -512,7 +539,8 @@ class PublicationTargetExecutor:
                 unknown(internal)
             else:
                 mark_text_failure(self.session, target_id, text_attempt_id, internal,
-                                  outcome="unknown", correlation_id=correlation_id)
+                                  outcome="unknown", correlation_id=correlation_id,
+                                  manages_prepared_media=manages_prepared_media)
             raise internal from exc
 
         now = datetime.now(UTC)
@@ -521,6 +549,10 @@ class PublicationTargetExecutor:
             if not video_approval:
                 write_text_delivery(self.session, target_id, "sent", attempt_id=text_attempt_id,
                                     telegram_album=post.telegram_album_receipt)
+                if prepared_media is not None:
+                    from postbridge.services.publication_media_lifecycle import finish_publication_media
+
+                    finish_publication_media(self.session, target_id, text_attempt_id, sent=True)
             target.status = PUBLICATION_TARGET_PUBLISHED
             target.published_at = now
             target.external_post_id = str(external_id) if external_id else None

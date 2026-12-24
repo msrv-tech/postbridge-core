@@ -735,6 +735,14 @@ def purge_first_delivery_observations_task() -> int:
         return deleted
 
 
+@celery_app.task(name="postbridge.publication.cleanup_managed_media")
+def cleanup_publication_media_task() -> int:
+    from postbridge.services.publication_media_lifecycle import cleanup_publication_media
+
+    with SESSION_LOCAL() as session:
+        return cleanup_publication_media(session)
+
+
 @celery_app.task(name="postbridge.publication.recover_stuck_targets")
 def recover_stuck_publication_targets_task() -> int:
     """Celery Beat: сбрасывает зависшие publishing targets в pending и ставит их в очередь."""

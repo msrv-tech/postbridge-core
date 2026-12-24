@@ -153,6 +153,10 @@ def _media_asset_referenced_by_content(
 
 
 def delete_media_asset(session: Session, *, tenant_id: str, media_asset_id: str) -> None:
+    from postbridge.services.publication_media_lifecycle import (
+        assert_publication_asset_deletable, tombstone_publication_asset,
+    )
+
     session.scalar(select(TenantOrm).where(TenantOrm.id == tenant_id).with_for_update())
     row = session.get(MediaAssetOrm, media_asset_id)
     if row is None or row.tenant_id != tenant_id:
@@ -162,6 +166,7 @@ def delete_media_asset(session: Session, *, tenant_id: str, media_asset_id: str)
             message_key="error.validation.media_asset_not_found",
             details={"media_asset_id": media_asset_id},
         )
+    assert_publication_asset_deletable(session, tenant_id, media_asset_id)
     video_reference = session.scalar(select(VideoRevisionOrm.id).where(
         VideoRevisionOrm.tenant_id == tenant_id, cast(VideoRevisionOrm.scenes, String).contains(media_asset_id)
     ).limit(1))
@@ -197,6 +202,9 @@ def delete_media_asset(session: Session, *, tenant_id: str, media_asset_id: str)
             message_key="error.validation.media_asset_in_use",
             details={"media_asset_id": media_asset_id},
         )
+    if tombstone_publication_asset(session, row):
+        session.commit()
+        return
     object_key = row.object_key
     session.delete(row)
     session.commit()

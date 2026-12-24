@@ -11,6 +11,7 @@ from postbridge.api.schemas import InstagramCredentials
 from postbridge.config import Settings, get_settings
 from postbridge.domain.errors import ConfigurationError, ExternalApiError
 from postbridge.domain.models import PostPayload
+from postbridge.infrastructure.media_storage import instagram_reel_key_identity
 from postbridge.integrations.instagram.rule_post_text import INSTAGRAM_CAPTION_LIMIT
 from postbridge.integrations.media_download import article_media_error, article_media_type, media_urls
 
@@ -37,6 +38,14 @@ def _instagram_user_id(target_channel: str, credentials: InstagramCredentials) -
             "Instagram target_channel or credentials.instagram_user_id is required."
         )
     return raw
+
+
+def _uncertain_reel_container() -> ExternalApiError:
+    return ExternalApiError(
+        code="EXTERNAL_API_INSTAGRAM_CONTAINER_UNKNOWN",
+        message="Instagram Reel container status is unknown; reconcile before sending again.",
+        source="instagram", retryable=False, details={"publication_outcome": "unknown"},
+    )
 
 
 class InstagramPublisher:
@@ -134,6 +143,9 @@ class InstagramPublisher:
                   if article else _is_video_url(url))}
         if article and videos and len(urls) != 1:
             raise article_media_error("instagram", "UNSUPPORTED", "Send one MP4 for an Instagram Reel")
+        managed_video = payload.article_media[urls[0]] if article and videos else None
+        leased_reel = managed_video is not None and instagram_reel_key_identity(managed_video.object_key) is not None
+        creation_id = None
         dispatching = False
         try:
             with httpx.Client(timeout=httpx.Timeout(90.0, connect=15.0)) as client:
@@ -147,12 +159,15 @@ class InstagramPublisher:
                     token=creds.access_token,
                     target_channel=target_channel,
                 )
+                if leased_reel and not creation_id.isdigit():
+                    raise _uncertain_reel_container()
                 self._wait_for_container(
                     client=client,
                     version=version,
                     creation_id=creation_id,
                     token=creds.access_token,
                     target_channel=target_channel,
+                    leased_reel=leased_reel,
                 )
                 dispatching = True
                 publish = client.post(
@@ -163,10 +178,18 @@ class InstagramPublisher:
         except httpx.HTTPStatusError as exc:
             if article and not dispatching:
                 status = exc.response.status_code
+                if leased_reel:
+                    if creation_id is not None or not 400 <= status < 500 or status in {408, 409, 425, 429}:
+                        raise _uncertain_reel_container() from exc
+                    raise article_media_error(
+                        "instagram", "PREPARE_ERROR", f"Instagram Reel container creation was rejected (HTTP {status})",
+                    ) from exc
                 raise article_media_error("instagram", "PREPARE_ERROR", f"Instagram media preparation failed (HTTP {status})",
                                           retryable=status == 429 or status >= 500) from exc
             raise _instagram_error(exc, target_channel) from exc
         except httpx.RequestError as exc:
+            if leased_reel and not dispatching:
+                raise _uncertain_reel_container() from exc
             if article and not dispatching:
                 raise article_media_error("instagram", "PREPARE_ERROR", "Could not prepare Instagram media", retryable=True) from exc
             raise ExternalApiError(
@@ -176,6 +199,14 @@ class InstagramPublisher:
                 retryable=True,
                 details={"target_channel": target_channel},
             ) from exc
+        except ExternalApiError as exc:
+            if leased_reel and exc.code == "EXTERNAL_API_INSTAGRAM_CREATE_ERROR":
+                raise _uncertain_reel_container() from exc
+            raise
+        except ValueError as exc:
+            if leased_reel and not dispatching:
+                raise _uncertain_reel_container() from exc
+            raise
         data_obj = publish.json()
         post_id = data_obj.get("id") if isinstance(data_obj, dict) else None
         return str(post_id) if post_id is not None else None
@@ -281,6 +312,7 @@ class InstagramPublisher:
         creation_id: str,
         token: str,
         target_channel: str,
+        leased_reel: bool = False,
     ) -> None:
         for attempt in range(INSTAGRAM_CONTAINER_POLL_ATTEMPTS):
             response = client.get(
@@ -299,15 +331,20 @@ class InstagramPublisher:
                     source="instagram", retryable=False, details={"target_channel": target_channel},
                 )
             if status in {"ERROR", "EXPIRED"}:
+                details = {"target_channel": target_channel, "creation_id": creation_id, "publication_outcome": "not_sent"}
+                if leased_reel:
+                    details["provider_media_terminal"] = True
                 raise ExternalApiError(
                     code="EXTERNAL_API_INSTAGRAM_CONTAINER_ERROR",
                     message="Instagram media container processing failed.",
                     source="instagram",
                     retryable=False,
-                    details={"target_channel": target_channel, "creation_id": creation_id, "publication_outcome": "not_sent"},
+                    details=details,
                 )
             if attempt + 1 < INSTAGRAM_CONTAINER_POLL_ATTEMPTS:
                 time.sleep(INSTAGRAM_CONTAINER_POLL_DELAY_SECONDS)
+        if leased_reel:
+            raise _uncertain_reel_container()
         raise ExternalApiError(
             code="EXTERNAL_API_INSTAGRAM_CONTAINER_TIMEOUT",
             message="Instagram media container was not ready before the publish timeout.",

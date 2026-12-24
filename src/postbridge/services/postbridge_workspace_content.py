@@ -396,10 +396,12 @@ def update_postbridge_content_item(
 
 
 def delete_postbridge_content_item(session: Session, *, row: ContentItemOrm) -> None:
+    from postbridge.services.publication_media_lifecycle import assert_publication_content_deletable
     from postbridge.services.video_publication import approval_for_content
     session.scalar(select(ContentItemOrm).where(ContentItemOrm.id == row.id).with_for_update().execution_options(populate_existing=True))
     if approval_for_content(session, row.id):
         raise ValidationError(code="VIDEO_PUBLICATION_LOCKED", message="Approved video posts retain their delivery history", details={})
+    assert_publication_content_deletable(session, row)
     session.execute(
         delete(RssFeedItemOrm).where(RssFeedItemOrm.source_post_id == row.id)
     )

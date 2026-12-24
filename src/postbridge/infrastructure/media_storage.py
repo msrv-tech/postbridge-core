@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import logging
+import os
 import shutil
 from pathlib import Path
 from urllib.parse import quote, urljoin
@@ -12,9 +14,17 @@ from postbridge.config import get_settings
 
 logger = logging.getLogger(__name__)
 
+MEDIA_READ_CHUNK_BYTES = 256 * 1024
 
-def copy_media_object_to_file(object_key: str, destination: Path) -> None:
+
+def copy_media_object_to_file(object_key: str, destination: Path, *, expected_bytes: int | None = None) -> None:
     """Stream a managed object to a worker's private temporary directory."""
+    if expected_bytes is not None:
+        with open_sized_media_object(object_key, expected_bytes=expected_bytes) as chunks:
+            with destination.open("wb") as target:
+                for chunk in chunks:
+                    target.write(chunk)
+        return
     settings = get_settings()
     if settings.media_storage_type == "local":
         root = Path(settings.media_storage_path or "/var/postbridge/media").resolve()
@@ -25,6 +35,45 @@ def copy_media_object_to_file(object_key: str, destination: Path) -> None:
         _s3_client(settings).download_file(settings.s3_bucket, object_key, str(destination))
     else:
         raise RuntimeError("Media storage is not configured")
+
+
+@contextmanager
+def open_sized_media_object(object_key: str, *, expected_bytes: int):
+    """Open one managed object and yield verified-length chunks within the context."""
+    if type(expected_bytes) is not int or expected_bytes <= 0:
+        raise ValueError("Expected a positive managed media byte size")
+    settings = get_settings()
+    if settings.media_storage_type == "local":
+        root = Path(settings.media_storage_path or "/var/postbridge/media").resolve()
+        source = (root / object_key).resolve()
+        source.relative_to(root)
+        with source.open("rb") as body:
+            if os.fstat(body.fileno()).st_size != expected_bytes:
+                raise RuntimeError("Managed media size does not match the stored asset")
+            yield _sized_chunks(body, expected_bytes)
+    elif settings.media_storage_type == "s3":
+        response = _get_s3_media_object(object_key, settings)
+        body = response["Body"]
+        try:
+            if response.get("ContentLength") != expected_bytes:
+                raise RuntimeError("Managed media size does not match the stored asset")
+            yield _sized_chunks(body, expected_bytes)
+        finally:
+            body.close()
+    else:
+        raise RuntimeError("Media storage is not configured")
+
+
+def _sized_chunks(body, remaining: int):
+    while remaining:
+        requested = min(MEDIA_READ_CHUNK_BYTES, remaining)
+        chunk = body.read(requested)
+        if not isinstance(chunk, bytes) or not 0 < len(chunk) <= requested:
+            raise RuntimeError("Managed media body does not match the stored asset")
+        remaining -= len(chunk)
+        yield chunk
+    if body.read(1):
+        raise RuntimeError("Managed media body exceeds the stored asset size")
 
 
 def upload_media_file(object_key: str, source: Path, content_type: str) -> None:
@@ -51,6 +100,25 @@ def managed_media_url(asset_id: str, object_key: str) -> str:
     settings = get_settings()
     base = _managed_media_base_url(settings)
     return f"{base}/{asset_id}" if settings.media_storage_type == "s3" else f"{base}/{quote(object_key)}"
+
+
+def instagram_reel_object_key(tenant_id: str, asset_id: str) -> str:
+    """Keep transient Reel derivatives identifiable without inspecting caller input."""
+    return f"tenants/{tenant_id}/media/instagram-reel/{asset_id}.mp4"
+
+
+def instagram_reel_key_identity(object_key: str) -> tuple[str, str] | None:
+    parts = object_key.split("/")
+    if len(parts) != 5:
+        return None
+    tenant_id, asset_filename = parts[1], parts[4]
+    asset_id = asset_filename.removesuffix(".mp4")
+    try:
+        if str(UUID(tenant_id)) != tenant_id or str(UUID(asset_id)) != asset_id:
+            return None
+    except ValueError:
+        return None
+    return (tenant_id, asset_id) if object_key == instagram_reel_object_key(tenant_id, asset_id) else None
 
 
 def managed_s3_media_asset_id(url: str) -> str | None:
@@ -205,7 +273,7 @@ def read_bounded_s3_media_object(object_key: str, *, max_bytes: int) -> bytes:
     return _read_s3(object_key, settings, max_bytes=max_bytes)
 
 
-def _read_s3(object_key: str, settings, *, max_bytes: int | None = None) -> bytes:
+def _get_s3_media_object(object_key: str, settings) -> dict:
     from botocore.exceptions import BotoCoreError, ClientError
 
     client = _s3_client(settings)
@@ -222,6 +290,14 @@ def _read_s3(object_key: str, settings, *, max_bytes: int | None = None) -> byte
     body = response.get("Body") if isinstance(response, dict) else None
     if body is None or not hasattr(body, "read"):
         raise RuntimeError("s3 media response body is missing")
+    return response
+
+
+def _read_s3(object_key: str, settings, *, max_bytes: int | None = None) -> bytes:
+    from botocore.exceptions import BotoCoreError
+
+    response = _get_s3_media_object(object_key, settings)
+    body = response["Body"]
     try:
         if max_bytes is None:
             data = body.read()

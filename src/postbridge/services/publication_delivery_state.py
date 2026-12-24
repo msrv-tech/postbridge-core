@@ -80,7 +80,12 @@ def retry_is_proven_safe(session, target):
     return text_delivery_state(session, target.id).get("outcome") in SAFE_OUTCOMES
 
 
-def begin_text_dispatch(session, target_id, attempt_id):
+def begin_text_dispatch(session, target_id, attempt_id, *, prepared_media: tuple[str, str] | None = None):
+    if prepared_media is not None:
+        from postbridge.services.publication_media_lifecycle import lock_publication_media_scope, start_provider_media_lease
+
+        tenant_id, asset_id = prepared_media
+        lock_publication_media_scope(session, tenant_id)
     target = session.scalar(select(PublicationTargetOrm).where(PublicationTargetOrm.id == target_id)
                             .with_for_update().execution_options(populate_existing=True))
     state = text_delivery_state(session, target_id)
@@ -89,6 +94,12 @@ def begin_text_dispatch(session, target_id, attempt_id):
         session.rollback()
         raise ValidationError(code="VALIDATION_PUBLICATION_CLAIM_LOST",
                               message="Publication claim changed before dispatch", details={"target_id": target_id})
+    if prepared_media is not None:
+        if target.tenant_id != tenant_id:
+            session.rollback()
+            raise ValidationError(code="VALIDATION_PUBLICATION_CLAIM_LOST", message="Publication scope changed")
+        start_provider_media_lease(session, tenant_id=tenant_id, target_id=target_id,
+                                   attempt_id=attempt_id, asset_id=asset_id)
     write_text_delivery(session, target_id, "dispatching", attempt_id=attempt_id)
     session.commit()
 
@@ -116,7 +127,9 @@ def text_failure_outcome(error):
     return "unknown"
 
 
-def mark_text_failure(session, target_id, attempt_id, error, *, outcome, correlation_id=None):
+def mark_text_failure(
+    session, target_id, attempt_id, error, *, outcome, correlation_id=None, manages_prepared_media=False,
+):
     from postbridge.observability.failure_class import classify_publication_failure
     from postbridge.observability.metrics import inc_publication_failure
     from postbridge.storage.publication_status_event_outbox import enqueue_publication_target_status_changed
@@ -130,6 +143,11 @@ def mark_text_failure(session, target_id, attempt_id, error, *, outcome, correla
         session, target_id, outcome, attempt_id=attempt_id, error_code=error.code,
         provider_trace_id=error.details.get("provider_trace_id"),
     )
+    if manages_prepared_media:
+        from postbridge.services.publication_media_lifecycle import finish_publication_media
+
+        finish_publication_media(session, target_id, attempt_id,
+                                 terminal=error.details.get("provider_media_terminal"))
     inc_publication_failure(classify_publication_failure(error))
     target.status = "failed" if outcome in SAFE_OUTCOMES else "unknown"
     target.error_code = error.code if outcome in SAFE_OUTCOMES else UNKNOWN_CODE

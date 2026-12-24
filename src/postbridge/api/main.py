@@ -10,7 +10,9 @@ from uuid import uuid4
 import sentry_sdk
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
+from fastapi.responses import (
+    FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse,
+)
 from postbridge.api.app_public import public_router as app_public_public_router
 from postbridge.api.app_public import router as app_public_router
 from postbridge.api.live_sync import router as live_sync_router
@@ -24,7 +26,7 @@ from sqlalchemy import func, select
 from postbridge.db import RssFeedItemOrm, SESSION_LOCAL, init_db
 from postbridge.domain.errors import InternalError, PostbridgeError, ValidationError
 from postbridge.i18n import get_i18n
-from postbridge.infrastructure.media_storage import read_media_object
+from postbridge.infrastructure.media_storage import instagram_reel_key_identity, open_sized_media_object, read_media_object
 from postbridge.models.domain import MediaAssetOrm, TenantOrm
 from postbridge.observability.metrics import export_prometheus
 from sentry_sdk.integrations.fastapi import FastApiIntegration
@@ -66,6 +68,49 @@ def _media_storage_dir() -> Path:
     return Path(raw)
 
 
+class _ManagedMediaStream(StreamingResponse):
+    def __init__(self, chunks, *, storage_reader, headers: dict[str, str]):
+        super().__init__(chunks, media_type="video/mp4", headers=headers)
+        self.storage_reader = storage_reader
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.storage_reader.__exit__(None, None, None)
+
+
+def _read_reel_for_delivery(asset_id: str, *, local_key: str | None = None) -> tuple[str, int] | None:
+    from postbridge.services.publication_media_lifecycle import can_serve_publication_media
+
+    with SESSION_LOCAL() as session:
+        asset = session.get(MediaAssetOrm, asset_id)
+        if (asset is None or asset.content_type != "video/mp4"
+                or instagram_reel_key_identity(asset.object_key) != (asset.tenant_id, asset.id)
+                or (local_key is not None and asset.object_key != local_key)
+                or not can_serve_publication_media(session, tenant_id=asset.tenant_id, asset_id=asset.id)):
+            return None
+        return asset.object_key, asset.byte_size
+
+
+def _serve_reel(asset_id: str, *, download: bool, local_key: str | None = None) -> Response:
+    reel = _read_reel_for_delivery(asset_id, local_key=local_key)
+    if reel is None:
+        raise HTTPException(status_code=404, detail="error.http.not_found")
+    object_key, byte_size = reel
+    storage_reader = open_sized_media_object(object_key, expected_bytes=byte_size)
+    headers = {"Cache-Control": "no-store", "Content-Length": str(byte_size)}
+    if download:
+        headers["Content-Disposition"] = 'attachment; filename="postbridge-video.mp4"'
+    try:
+        chunks = storage_reader.__enter__()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="error.http.not_found") from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail="error.http.media_unavailable") from exc
+    return _ManagedMediaStream(chunks, storage_reader=storage_reader, headers=headers)
+
+
 @app.get("/media/{path:path}", include_in_schema=False)
 def serve_media(path: str, download: bool = False) -> Response:
     """Serve local media or proxy a managed S3 asset through Core."""
@@ -82,12 +127,8 @@ def serve_media(path: str, download: bool = False) -> Response:
             content_type = asset.content_type
         finally:
             session.close()
-        try:
-            content = read_media_object(object_key)
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail="error.http.not_found") from exc
-        except RuntimeError as exc:
-            raise HTTPException(status_code=502, detail="error.http.media_unavailable") from exc
+        if instagram_reel_key_identity(object_key) is not None:
+            return _serve_reel(path, download=download)
         headers = {"Cache-Control": "public, max-age=31536000, immutable"}
         if download:
             filename = {
@@ -96,6 +137,12 @@ def serve_media(path: str, download: bool = False) -> Response:
                 "image/jpg": "postbridge-image.jpg",
             }.get(content_type, "postbridge-media")
             headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+        try:
+            content = read_media_object(object_key)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="error.http.not_found") from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail="error.http.media_unavailable") from exc
         return Response(
             content=content,
             media_type=content_type,
@@ -105,6 +152,10 @@ def serve_media(path: str, download: bool = False) -> Response:
     full = (media_root / path).resolve()
     if not full.is_relative_to(media_root.resolve()):
         raise HTTPException(status_code=403, detail="error.http.invalid_path")
+    local_key = full.relative_to(media_root.resolve()).as_posix()
+    reel_identity = instagram_reel_key_identity(local_key)
+    if reel_identity is not None:
+        return _serve_reel(reel_identity[1], download=download, local_key=local_key)
     if not full.is_file():
         raise HTTPException(status_code=404, detail="error.http.not_found")
     return FileResponse(full, filename="postbridge-video.mp4" if download and full.suffix == ".mp4" else full.name if download else None)

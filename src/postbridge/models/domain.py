@@ -16,6 +16,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     false,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -355,6 +356,47 @@ class MediaAssetOrm(Base):
         default=lambda: datetime.now(UTC),
         onupdate=lambda: datetime.now(UTC),
     )
+
+
+class PublicationMediaDerivativeOrm(Base):
+    """Object lifecycle survives removal of a post, target or source asset."""
+
+    __tablename__ = "publication_media_derivatives"
+    __table_args__ = (
+        CheckConstraint("state IN ('pending', 'ready', 'deleting')", name="ck_pub_media_derivative_state"),
+        Index("ux_pub_media_live_identity", "tenant_id", "source_asset_id", "digest", unique=True,
+              postgresql_where=text("state <> 'deleting'")),
+        Index("ix_pub_media_derivative_cleanup", "state", "touched_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    source_asset_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    object_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    byte_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    touched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class PublicationMediaLeaseOrm(Base):
+    """One preparation or provider-fetch hold per fenced text attempt."""
+
+    __tablename__ = "publication_media_leases"
+    __table_args__ = (
+        Index("ix_pub_media_lease_asset", "derivative_id", "expires_at"),
+        Index("ix_pub_media_lease_content", "content_id", "expires_at"),
+        Index("ix_pub_media_lease_expiry", "expires_at"),
+    )
+
+    target_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    attempt_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    derivative_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("publication_media_derivatives.id", ondelete="CASCADE"), nullable=False,
+    )
+    content_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    provider_started: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class MediaGenerationJobOrm(Base):
