@@ -4,6 +4,7 @@ import path from 'node:path'
 const root = path.resolve(import.meta.dirname, '..', 'src')
 const allowed = new Set([
   path.join(root, 'i18n', 'catalogs.js'),
+  path.join(root, 'i18n', 'ga4Catalog.js'),
 ])
 const extensions = new Set(['.js', '.jsx'])
 const cyrillic = /[А-Яа-яЁё]/
@@ -36,7 +37,7 @@ for (const file of walk(root)) {
 }
 
 if (violations.length) {
-  console.error('Cyrillic UI strings must live in src/i18n/catalogs.js:')
+  console.error('Cyrillic UI strings must live in an approved src/i18n catalog:')
   for (const violation of violations) console.error(`- ${violation}`)
   process.exit(1)
 }

@@ -1,0 +1,43 @@
+.postbridge-ga4-settings {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 0.75rem 1.5rem;
+  font-size: 0.875rem;
+}
+.postbridge-ga4-settings section {
+  border: 1px solid var(--border, #334155);
+  border-radius: 0.5rem;
+  padding: 0.75rem;
+}
+.postbridge-ga4-settings p { margin: 0 0 0.6rem; }
+.postbridge-ga4-settings button {
+  min-height: 36px;
+  margin: 0.15rem 0.4rem 0.15rem 0;
+  padding: 0.25rem 0.6rem;
+  background: transparent;
+  color: inherit;
+  border: 1px solid var(--border, #64748b);
+  border-radius: 0.35rem;
+  font: inherit;
+  cursor: pointer;
+}
+
+body:has(.cookie-banner) .postbridge-ga4-settings:not(.postbridge-ga4-settings-open) {
+  padding-bottom: clamp(10rem, 40vh, 18rem);
+}
+.postbridge-ga4-settings-open {
+  padding: 0;
+}
+.postbridge-ga4-settings-open section {
+  position: fixed;
+  inset: clamp(100px, 15dvh, 140px) 12px auto;
+  z-index: 10001;
+  max-width: 34rem;
+  max-height: 65dvh;
+  overflow: auto;
+  box-sizing: border-box;
+  margin: 0 auto;
+  background: var(--surface, #162033);
+  color: #eef2ff;
+  box-shadow: 0 8px 26px #00000030;
+}

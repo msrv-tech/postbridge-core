@@ -135,6 +135,27 @@ const ioDocuments = {
   },
 }
 
+function LegalSection({ section, nested = false }) {
+  const Heading = nested ? 'h3' : 'h2'
+  return (
+    <section>
+      <Heading>{section.title}</Heading>
+      {section.body.map((item) => <p key={item}>{item}</p>)}
+      {section.rich_body?.map((paragraph) => (
+        <p key={paragraph[0]}>
+          {paragraph.map((part) => typeof part === 'string'
+            ? part
+            : <a key={part.path} href={part.path}>{part.label}</a>)}
+        </p>
+      ))}
+      {section.links?.map((link) => (
+        <p key={link.path}><a href={link.path}>{link.label}</a></p>
+      ))}
+      {section.subsections?.map((child) => <LegalSection key={child.title} section={child} nested />)}
+    </section>
+  )
+}
+
 export default function LegalPage() {
   const { pathname } = useLocation()
   const { t } = useI18n()
@@ -201,15 +222,7 @@ export default function LegalPage() {
 
           <div className="legal-sections">
             {legalDocument.sections.map((section) => (
-              <section key={section.title}>
-                <h2>{section.title}</h2>
-                {section.body.map((item) => (
-                  <p key={item}>{item}</p>
-                ))}
-                {section.links?.map((link) => (
-                  <p key={link.path}><a href={link.path}>{link.label}</a></p>
-                ))}
-              </section>
+              <LegalSection key={section.title} section={section} />
             ))}
           </div>
 

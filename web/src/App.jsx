@@ -11,6 +11,7 @@ function LegacyDeliveryStatusRedirect() {
 import { useAuth } from './useAuth'
 import LoadingSkeleton from './components/LoadingSkeleton'
 import CookieConsent from './components/CookieConsent'
+import PublicGa4 from './components/PublicGa4'
 import MiniAppAuthGate from './components/MiniAppAuthGate'
 import { setToken } from './adapters/sessionToken'
 import { consumeAuthReturnTo, consumeOAuthCallbackExpected, normalizeAuthReturnTo } from './adapters/authReturnTo'
@@ -402,6 +403,7 @@ export default function App() {
           <Route path="*" element={<NotFound />} />
         </Routes>
       </Suspense>
+      <PublicGa4 />
     </MiniAppAuthGate>
     </OAuthTokenHandler>
     </AppErrorBoundary>

@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
@@ -47,9 +48,22 @@ const publicBaseUrlPlugin = {
   },
 }
 
+const publicGa4Entry = {
+  name: 'postbridge-public-ga4',
+  apply: 'build',
+  buildStart() {
+    if (process.env.VITE_POSTBRIDGE_APP_MODE !== 'saas' || base !== '/') return
+    this.emitFile({
+      type: 'chunk',
+      id: fileURLToPath(new URL('./src/ga4/ssr.js', import.meta.url)),
+      fileName: 'assets/postbridge-public-ga4.js',
+    })
+  },
+}
+
 export default defineConfig({
   base,
-  plugins: [publicBaseUrlPlugin, react()],
+  plugins: [publicBaseUrlPlugin, publicGa4Entry, react()],
   build: {
     rollupOptions: {
       output: {

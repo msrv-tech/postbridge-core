@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import PublicLayout from '../components/PublicLayout'
+import PublicGa4 from '../components/PublicGa4'
 import { NewsBody, NewsMedia } from '../components/NewsContent'
 import { newsMedia, newsText } from '../adapters/newsPresentation'
 import { getNewsItem } from '../adapters/news'
@@ -28,6 +29,7 @@ export default function NewsDetail() {
   const { locale, t } = useI18n()
   const { slug } = useParams()
   const [item, setItem] = useState(null)
+  const [loadedSlug, setLoadedSlug] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
 
@@ -37,6 +39,7 @@ export default function NewsDetail() {
     getNewsItem(slug)
       .then((data) => {
         setItem(data?.item || null)
+        setLoadedSlug(slug)
       })
       .catch((err) => {
         setItem(null)
@@ -81,6 +84,7 @@ export default function NewsDetail() {
           )}
         </div>
       </section>
+      {!loading && !error && item && loadedSlug === slug && <PublicGa4 article />}
     </PublicLayout>
   )
 }
