@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import PurePosixPath
 from urllib.parse import urlparse
 
@@ -84,7 +85,8 @@ def read_article_media(
         ),
         "video/mp4": lambda: len(data) >= 16 and data[4:8] == b"ftyp" and 16 <= int.from_bytes(data[:4]) <= len(data),
     }
-    if len(data) != asset.byte_size or not valid[content_type]():
+    if (len(data) != asset.byte_size or not valid[content_type]()
+            or asset.approved_sha256 is not None and sha256(data).hexdigest() != asset.approved_sha256):
         raise article_media_error(source, "INVALID", "The attachment bytes do not match its stored type and size")
     return DownloadedMedia(url, data, content_type, "postbridge-media" + _ARTICLE_MEDIA_EXTENSIONS[content_type])
 

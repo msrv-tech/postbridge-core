@@ -16,6 +16,7 @@ from postbridge.domain.errors import PostbridgeError, ValidationError
 from postbridge.services.ready_release_buffer import PreparedEditorialSettings, PreparedVideoSettings, ReadyBufferSettings, SourceProbe, configure_by_owner, status
 from postbridge.services.ready_release_handoff import approve_video_claim, read_video_claim
 from postbridge.services.prepared_video_stock import StockReview, read_review, resolve_review
+from postbridge.services import managed_editorial_output
 
 router = APIRouter()
 PATH = "/internal/service/agent/tasks/{task_id}/ready-buffer"
@@ -106,7 +107,9 @@ def read_ready_review(task_id: UUID, run_id: UUID, request: Request,
                       tenant_id: str = Depends(_authenticated_service_tenant),
                       session: Session = Depends(get_db_session)):
     try:
-        result = read_review(session, tenant_id, str(task_id), str(run_id))
+        read = (managed_editorial_output.read_review if managed_editorial_output.is_preparation(
+            session, str(task_id), str(run_id)) else read_review)
+        result = read(session, tenant_id, str(task_id), str(run_id))
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
     except PostbridgeError as exc:
         return _failure(request, exc, claim=True)
@@ -117,7 +120,9 @@ def update_ready_review(task_id: UUID, run_id: UUID, body: StockReview, request:
                         tenant_id: str = Depends(_authenticated_service_tenant),
                         session: Session = Depends(get_db_session)):
     try:
-        result = resolve_review(session, tenant_id, str(task_id), str(run_id), body)
+        resolve = (managed_editorial_output.resolve_review if managed_editorial_output.is_preparation(
+            session, str(task_id), str(run_id)) else resolve_review)
+        result = resolve(session, tenant_id, str(task_id), str(run_id), body)
         session.commit()
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
     except PostbridgeError as exc:

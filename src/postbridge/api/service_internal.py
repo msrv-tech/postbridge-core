@@ -1264,6 +1264,7 @@ class PostbridgeContentCreateBody(BaseModel):
     author: str | None = Field(default=None, max_length=255)
     cover_image_url: str | None = None
     status: str = Field(default="draft", pattern="^(draft|published)$")
+    language: str | None = Field(default=None, min_length=1, max_length=36)
     author_user_id: str | None = Field(default=None, max_length=64)
     scheduled_publish_at: datetime | None = None
     live_sync_source_core_channel_id: str | None = Field(default=None, max_length=36)
@@ -1339,6 +1340,7 @@ def create_postbridge_content(
         author=body.author,
         cover_image_url=body.cover_image_url,
         status=body.status,
+        language=body.language,
         scheduled_publish_at=body.scheduled_publish_at,
         live_sync_source_core_channel_id=body.live_sync_source_core_channel_id,
         saas_workspace_id=body.saas_workspace_id,

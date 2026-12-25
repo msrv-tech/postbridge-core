@@ -21,6 +21,7 @@ class ManagedPostMedia:
     content_type: str
     byte_size: int
     asset_id: str | None = None
+    approved_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -216,6 +216,10 @@ def _editorial_snapshot(session, task, receipt, material):
 
 def inspect_existing_issue(session, task, receipt, material):
     """Call before readiness and again before binding, using Core's existing checks."""
+    if material.get("managed_output") is True:
+        from postbridge.services.managed_editorial_output import approved_snapshot
+
+        return approved_snapshot(session, task, receipt, material)
     if material.get("source_mode") == "prepared_video":
         from postbridge.services.prepared_video_stock import approved_snapshot
         from postbridge.models.ready_release import ReadyReleaseOrm

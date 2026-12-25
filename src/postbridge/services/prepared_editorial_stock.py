@@ -22,7 +22,7 @@ def is_prepared(row):
     return row is not None and row.settings.get("source_mode") == MODE
 
 
-def validate_schedule(db, task):
+def validate_schedule(db, task, *, managed_output=None):
     config = json.loads(task.task_config_json or "{}")
     if (get_settings().postbridge_app_mode != "saas" or task.mode != "topic_scout" or task.content_item_id
             or task.max_candidates_per_run != 1 or config.get(INTENT) is not True
@@ -31,6 +31,12 @@ def validate_schedule(db, task):
     _, _, target = editorial_media._route(db, task)
     from postbridge.services import editorial_fiction
 
+    if managed_output:
+        from postbridge.integrations.telegram.publisher import MAX_NATIVE_ARTICLE_ATTACHMENTS
+
+        if (editorial_fiction.KEY in config or target.platform != "telegram"
+                or managed_output.max_images > MAX_NATIVE_ARTICLE_ATTACHMENTS):
+            raise buffer._error("CONSENT_REQUIRED", "Choose an image count supported by the reviewed native bridge")
     if editorial_fiction.KEY in config:
         editorial_fiction.from_config(config)
         if (target.platform not in editorial_fiction.PUBLISHERS_WITH_EXACT_CAPTIONS
@@ -72,7 +78,7 @@ def stage_or_observe(db, task, row, now):
         db.add(item)
         buffer._update_status(db, row, "READY_BUFFER_PRODUCTION_PENDING", stage="production",
                               attempts=0, slots_missing=1, now=now)
-        return item.id
+        return None if row.settings.get("managed_output") else item.id
     if item.policy_hash != policy or item.status not in {"preparing", "ready"}:
         buffer._update_status(db, row, "READY_BUFFER_POLICY_CHANGED", stage="approval",
                               attempts=0, slots_missing=1, now=now)
@@ -81,6 +87,8 @@ def stage_or_observe(db, task, row, now):
         row.next_refill_at = due
         return None
     receipt = item.issue["production_receipt"]
+    if row.settings.get("managed_output"):
+        return None
     if not receipt.get("run_id"):
         return item.id
     if (receipt.get("media_job_id") or receipt.get("fiction")) and buffer.register_ready(
@@ -96,7 +104,7 @@ def acquire(db, task, release_id):
     """Repeated queue messages may claim an unstarted occurrence, never resume its inference."""
     item = db.get(ReadyReleaseOrm, release_id)
     row = buffer._buffer(db, task) if task.status == "active" else None
-    if not is_prepared(row) or not item or item.task_id != task.id:
+    if not is_prepared(row) or row.settings.get("managed_output") or not item or item.task_id != task.id:
         return None
     policy = buffer._policy(task, row)
     try:

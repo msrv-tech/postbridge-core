@@ -157,10 +157,18 @@ def create_postbridge_content_item(
     author: str | None,
     cover_image_url: str | None,
     status: str,
+    language: str | None = None,
     scheduled_publish_at: datetime | None = None,
     live_sync_source_core_channel_id: str | None = None,
     saas_workspace_id: str | None = None,
 ) -> ContentItemOrm:
+    if language is not None:
+        from postbridge.i18n.service import get_i18n
+
+        locale = get_i18n().resolve_locale(explicit=language)
+        if locale.source != "explicit":
+            raise ValidationError(code="VALIDATION_POST_LANGUAGE_UNSUPPORTED", message="Choose a supported post language")
+        language = locale.locale
     if status == "published" or scheduled_publish_at is not None:
         from postbridge.services.video_publication import reject_unapproved_route
         reject_unapproved_route(session, tenant_id, urls=[media_url, cover_image_url, *(media_urls or [])])
@@ -232,7 +240,7 @@ def create_postbridge_content_item(
         title=title,
         body_markdown=content_md,
         body_structured_json=structured,
-        language=None,
+        language=language,
         status=status,
         media_url=media_url,
         media_urls=media_urls,

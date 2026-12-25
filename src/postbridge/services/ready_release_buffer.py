@@ -3,10 +3,10 @@
 from datetime import UTC, datetime
 from itertools import islice
 import json
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -39,12 +39,40 @@ class PreparedVideoSettings(BaseModel):
     horizon: int = Field(ge=1, le=12, strict=True)
 
 
+class ManagedOutputPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    min_images: int = Field(default=1, ge=1, strict=True)
+    max_images: int = Field(ge=1, strict=True)
+    disclosure_by_language: dict[str, Annotated[str, Field(
+        min_length=1, max_length=120, pattern=r"^[^\r\n]+$")]] = Field(default_factory=dict)
+
+    @field_validator("disclosure_by_language")
+    @classmethod
+    def resolved_disclosures(cls, labels):
+        from postbridge.i18n.service import get_i18n
+
+        normalized = {}
+        for language, label in labels.items():
+            locale = get_i18n().resolve_locale(explicit=language)
+            if locale.source != "explicit" or locale.locale in normalized or label != label.strip():
+                raise ValueError("Choose distinct supported locales and nonempty disclosure labels")
+            normalized[locale.locale] = label
+        return normalized
+
+    @model_validator(mode="after")
+    def ordered_limits(self):
+        if self.min_images > self.max_images:
+            raise ValueError("The minimum number of images exceeds the maximum")
+        return self
+
+
 class PreparedEditorialSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     source_mode: Literal["prepared_editorial"]
     horizon: int = Field(ge=1, le=1, strict=True)
     lead_minutes: int = Field(ge=5, le=1440, strict=True)
     expected_fiction_review_hash: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    managed_output: ManagedOutputPolicy | None = None
 
 
 class VerifiedMaterials(BaseModel):
@@ -92,8 +120,11 @@ def configure(session: Session, tenant_id: str, task_id: str, settings: ReadyBuf
         raise _error("CONSENT_REQUIRED", "Choose an authorized workspace schedule")
     row = session.get(ReadyReleaseBufferOrm, task.id)
     payload = settings.model_dump(mode="json")
-    if isinstance(settings, PreparedEditorialSettings) and settings.expected_fiction_review_hash is None:
-        payload.pop("expected_fiction_review_hash")
+    if isinstance(settings, PreparedEditorialSettings):
+        if settings.expected_fiction_review_hash is None:
+            payload.pop("expected_fiction_review_hash")
+        if settings.managed_output is None:
+            payload.pop("managed_output")
     if row and row.active and row.channel_id == task.channel_id and row.settings == payload:
         return
     if row is None:
@@ -149,7 +180,7 @@ def configure_by_owner(session, tenant_id, task_id, actor, settings):
         elif isinstance(settings, PreparedEditorialSettings):
             from postbridge.services import editorial_fiction
 
-            prepared_editorial_stock.validate_schedule(session, task)
+            prepared_editorial_stock.validate_schedule(session, task, managed_output=settings.managed_output)
             expected = editorial_fiction.readback(task).get("fiction_review_hash")
             if expected != settings.expected_fiction_review_hash:
                 raise editorial_fiction.failure("REVIEW_REQUIRED", "Review the exact scenes, image and bridge")
@@ -195,6 +226,9 @@ def status(session: Session, tenant_id: str, task_id: str, *, include_outcome=Tr
         "last_shortage": row.last_shortage if task.status == "active" else None, "updated_at": row.updated_at}
     if row.settings.get("source_mode") == "prepared_editorial":
         result["materials_ready"] = result["issues_ready"]
+        if row.settings.get("managed_output"):
+            result["awaiting_review"] = sum(
+                item.status == "preparing" and item.material.get("managed_output") is True for item in eligible)
     if row.settings.get("source_mode") == "prepared_video":
         result["awaiting_review"] = sum(item.status == "preparing" and
             (run := session.get(AgentRunOrm, item.material["run_id"])) is not None
@@ -430,7 +464,14 @@ def permits_editorial_delivery(session, task, *, release_id, content_id, target_
     # SQLite represents timezone-aware timestamps as naive UTC.
     assigned = item.slot_at if item.slot_at.tzinfo else item.slot_at.replace(tzinfo=UTC)
     deadline = item.slot_deadline if item.slot_deadline.tzinfo else item.slot_deadline.replace(tzinfo=UTC)
-    if item.material.get("source_mode") == "prepared_editorial":
+    if item.material.get("managed_output") is True:
+        from postbridge.services.managed_editorial_output import approved_snapshot
+
+        try:
+            approved_snapshot(session, task, item.issue["production_receipt"], item.material, dispatch=True)
+        except PostbridgeError:
+            return False
+    elif item.material.get("source_mode") == "prepared_editorial":
         from postbridge.services.prepared_editorial_stock import editorial_policy_is_current
 
         if not editorial_policy_is_current(session, task, item.issue["production_receipt"]):

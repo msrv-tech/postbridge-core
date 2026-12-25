@@ -53,6 +53,7 @@ from postbridge.services.ai_editor_chat import list_ai_chat_events, require_cont
 from postbridge.services.postbridge_workspace_content import content_item_to_api_dict
 from postbridge.workers.tasks import reindex_channel_embeddings_task, reindex_content_item_embedding_task
 from postbridge.config import get_settings
+from postbridge.services.managed_editorial_output import ManagedOutputPreparation
 
 router = APIRouter()
 
@@ -731,7 +732,7 @@ class PrepareStockRun(BaseModel):
 def prepare_service_agent_task(
     task_id: str,
     request: Request,
-    body: PrepareStockRun,
+    body: PrepareStockRun | ManagedOutputPreparation,
     tenant_id: str = Depends(require_service_tenant),
     session: Session = Depends(get_db_session),
 ):
@@ -740,6 +741,16 @@ def prepare_service_agent_task(
     if not get_settings().core_service_token:
         return JSONResponse({"code": "AUTH_UNAUTHORIZED"}, status_code=401)
     try:
+        if isinstance(body, ManagedOutputPreparation):
+            from postbridge.services.managed_editorial_output import stage
+            from postbridge.api.ready_release import _failure
+
+            try:
+                result = stage(session, tenant_id, task_id, body)
+                session.commit()
+                return JSONResponse(result, headers={"Cache-Control": "no-store"})
+            except PostbridgeError as exc:
+                return _failure(request, exc, claim=True)
         run = enqueue_video_agent_run(session, tenant_id=tenant_id, task_id=task_id,
             occurrence_key=request.headers.get("Idempotency-Key"), prepared_actor=body.actor_user_id)
         session.commit()

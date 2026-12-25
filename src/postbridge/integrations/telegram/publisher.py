@@ -61,9 +61,12 @@ def _caption(text: str, link_url: str | None) -> str:
     return "\n\n".join(part for part in (prefix, link) if part)
 
 
+MAX_NATIVE_ARTICLE_ATTACHMENTS = 2
+
+
 def validate_article_media(payload: PostPayload, urls: list[str]) -> tuple[list[str], str]:
     """Check article layout and trusted metadata without reading attachment bytes."""
-    if len(urls) > 2:
+    if len(urls) > MAX_NATIVE_ARTICLE_ATTACHMENTS:
         raise article_media_error("telegram", "UNSUPPORTED", "Use one native attachment or a two-photo album")
     types = [article_media_type(payload, url, source="telegram", allow_webp=True) for url in urls]
     if "video/mp4" in types and len(types) != 1:

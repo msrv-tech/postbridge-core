@@ -98,7 +98,14 @@ def _channel_content(db, tenant_id, channel_id):
     # after the SQL prefilter so strings in summaries cannot establish channel ownership.
     workspace_origin = and_(ContentItemOrm.body_structured_json.contains('"live_sync_source_core_channel_id"'),
                             ContentItemOrm.body_structured_json.contains(channel_id, autoescape=True))
-    linked_origin = or_(target_origin, run_origin, draft_origin, video_origin, direct_video_draft, batch_video_draft)
+    ready_editorial_origin = select(ReadyReleaseOrm.id).join(ReadyReleaseBufferOrm,
+        ReadyReleaseBufferOrm.task_id == ReadyReleaseOrm.task_id).where(
+        ReadyReleaseBufferOrm.tenant_id == tenant_id, ReadyReleaseBufferOrm.channel_id == channel_id,
+        ReadyReleaseOrm.material["managed_output"].as_boolean().is_(True),
+        ReadyReleaseOrm.status.in_(("ready", "claimed")),
+        ReadyReleaseOrm.issue["production_receipt"]["content_item_id"].as_string() == ContentItemOrm.id).exists()
+    linked_origin = or_(target_origin, run_origin, draft_origin, video_origin, direct_video_draft, batch_video_draft,
+                        ready_editorial_origin)
     rows = db.execute(select(ContentItemOrm, linked_origin).where(
         ContentItemOrm.tenant_id == tenant_id, ContentItemOrm.status.in_(("draft", "published")),
         or_(linked_origin, workspace_origin)))

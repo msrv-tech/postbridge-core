@@ -180,13 +180,15 @@ def schedule_ready_draft(session, *, tenant_id: str, task_id: str, scheduled_for
     post = PostPayload(content.id, content.body_markdown or "", content.media_url, content.media_urls)
     _set_article_media(session, content, post)
     extra = _load_extra(content.body_structured_json)
+    managed = buffered["issue"].get("managed_output") if buffered else None
     try:
         if extra.get("scheduled_publish_at"):
             raise _diagnostic("REVIEW_REQUIRED", "The draft already has a separate publication schedule")
         consent, bridge, target = _route(session, task)
         if not post.text.strip():
             raise _diagnostic("DRAFT_REQUIRED", "The draft needs publishable text")
-        _check_image(post)
+        if not managed:
+            _check_image(post)
         if buffered and (
             buffered["issue"]["content_hash"] != _content_fingerprint(content, post)
             or buffered["issue"]["target_channel_id"] != target.id
@@ -194,17 +196,20 @@ def schedule_ready_draft(session, *, tenant_id: str, task_id: str, scheduled_for
         ):
             raise _diagnostic("REVIEW_REQUIRED", "The ready draft changed before publication")
         fiction = editorial_fiction.profile_for(task) is not None
+        exact_caption = fiction or bool(managed)
         with session.begin_nested():
             adaptation = adapt_post_for_bridge(session, tenant_id=tenant_id,
-                post={"text": post.text, "title": None if fiction else content.title,
-                      "summary": None if fiction else extra.get("summary"),
-                      "cta": None if fiction else extra.get("cta"), "link_url": post.link_url},
+                post={"text": post.text, "title": None if exact_caption else content.title,
+                      "summary": None if exact_caption else extra.get("summary"),
+                      "cta": None if exact_caption else extra.get("cta"), "link_url": post.link_url},
                 platform=target.platform, bridge_settings=bridge.settings_json, target_channel_id=target.id,
                 content_item_id=content.id)
             if adaptation.status != "ready" or not adaptation.text.strip():
                 raise _diagnostic("REVIEW_REQUIRED", "The bridge text needs review")
-            if fiction and (adaptation.text != post.text or post.link_url):
-                raise editorial_fiction.failure("REVIEW_REQUIRED", "The final bridge caption would change the reviewed scene")
+            if exact_caption and (adaptation.text != post.text or post.link_url):
+                if fiction:
+                    raise editorial_fiction.failure("REVIEW_REQUIRED", "The final bridge caption would change the reviewed scene")
+                raise _diagnostic("REVIEW_REQUIRED", "The bridge would change the reviewed caption")
             chain = create_plan_and_targets_for_content_item(session, tenant_id=tenant_id, content_item=content,
                 channel_ids=[target.id], plan_strategy=STRATEGY)
             from postbridge.models.domain import RenderVariantOrm
@@ -219,7 +224,10 @@ def schedule_ready_draft(session, *, tenant_id: str, task_id: str, scheduled_for
                 "scheduled_for": due.astimezone(UTC).isoformat(), "content_hash": _content_fingerprint(content, post),
                 "render_hash": fingerprint(render.body_text),
                 **({"ready_release_id": buffered["release_id"]} if buffered else {}),
+                **({"managed_output": managed} if managed else {}),
             }
+            if managed:
+                extra["live_sync_source_core_channel_id"] = task.channel_id
         extra.pop("editorial_media_diagnostic", None)
         result = {"content_item_id": content.id, "publication_target_id": chain.publication_target_ids[0], "status": "pending"}
     except PostbridgeError as exc:
@@ -261,5 +269,18 @@ def verify_scheduled_target(session, target, content, post) -> bool:
     if editorial_fiction.profile_for(task) is not None and (not release_id or
             post.text != content.body_markdown or post.link_url):
         raise editorial_fiction.failure("REVIEW_REQUIRED", "The outgoing caption differs from the reviewed scene")
-    _check_image(post)
+    if managed := snapshot.get("managed_output"):
+        from postbridge.models.ready_release import ReadyReleaseOrm
+
+        item = session.get(ReadyReleaseOrm, release_id) if release_id else None
+        assets = [post.article_media.get(url) for url in media_urls(post, limit=len(managed) + 1)]
+        if (not item or (item.issue.get("snapshot") or {}).get("managed_output") != managed
+                or len(assets) != len(managed) or any(
+                    not asset or asset.asset_id != proof["asset_id"] or asset.content_type != proof["content_type"]
+                    for asset, proof in zip(assets, managed, strict=True))):
+            raise _diagnostic("REVIEW_REQUIRED", "The approved attachment order or types changed")
+        for asset, proof in zip(assets, managed, strict=True):
+            asset.approved_sha256 = proof["sha256"]
+    else:
+        _check_image(post)
     return True
