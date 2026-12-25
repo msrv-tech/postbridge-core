@@ -4705,7 +4705,11 @@ def list_agent_tasks_app(
 ) -> list[dict[str, Any]]:
     """List self-host agent tasks."""
     tenant = _require_selfhost_tenant(session)
-    return list_service_agent_tasks(tenant_id=tenant.id, session=session)
+    tasks = list_service_agent_tasks(tenant_id=tenant.id, session=session)
+    return [
+        {key: value for key, value in task.items() if key != "material_owner_actor_id"}
+        for task in tasks
+    ]
 
 
 @router.post("/agent/tasks", include_in_schema=False)

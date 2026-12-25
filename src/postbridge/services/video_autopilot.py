@@ -348,6 +348,16 @@ class VideoAutopilot:
         from postbridge.infrastructure.media_storage import copy_media_object_to_file
         context = []
         selection = self.progress.get("material_selection")
+        from postbridge.services.verified_materials import is_verified, verified_copy
+
+        if is_verified(selection):
+            on_stage("storyboard")
+            timeline = compose_verified_stills(
+                [frame["asset_id"] for frame in selection["frames"]], allowed, options["duration_seconds"],
+                scene_count=scene_count,
+            )
+            scenes, self.progress["publication"] = verified_copy(selection, options["language"], timeline)
+            return self.materialize(scenes, options=options, directory=directory, on_stage=on_stage)
         if selection and (subject := selection.get("subject")):
             from postbridge.services.material_object_copy import (
                 localized_object_scenes, object_publication, verified_object_still_ids,

@@ -111,7 +111,11 @@ def produce_speech(engine, *, scenes: list[dict], options: dict, directory: Path
     publication = options.get("source_publication")
     selection = engine.progress.get("material_selection")
     subject = selection.get("subject") if selection else None
-    if subject and options.get("translate_from"):
+    from postbridge.services.verified_materials import is_verified, verified_copy
+
+    if options.get("translate_from") and is_verified(selection):
+        scenes, publication = verified_copy(selection, options["language"], scenes)
+    elif subject and options.get("translate_from"):
         from postbridge.services.material_object_copy import localized_object_scenes, object_publication
 
         scenes = localized_object_scenes(subject, options["language"], scenes)

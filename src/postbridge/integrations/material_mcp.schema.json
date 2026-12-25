@@ -755,6 +755,16 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 128
+        },
+        "verified_fact_fields": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 17,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^(?:record\\.identity|title|creator|object_type|date\\.(?:text|year)|place\\.label|facts\\.[a-z][a-z0-9_]{0,47})$"
+          }
         }
       },
       "required": [

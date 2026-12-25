@@ -12,6 +12,7 @@ from postbridge.domain.errors import PostbridgeError
 from postbridge.models.domain import AgentRunOrm, AgentTaskOrm, MaterialSelectionOrm, MediaGenerationJobOrm
 from postbridge.models.ready_release import ReadyReleaseBufferOrm, ReadyReleaseOrm
 from postbridge.services import editorial_media, material_selections, ready_release_buffer as buffer
+from postbridge.services.verified_materials import is_verified
 from postbridge.services.ready_release_checks import assert_material_input, assert_production_route, shortage_stage
 from postbridge.services.topic_novelty import INDEX_PENDING, TopicHistory, lock_channel, selection_topic
 from postbridge.services.video_schedules import enqueue_video_agent_run, utc, validate_template
@@ -86,11 +87,16 @@ def material_snapshot(db, task, row, material):
             and selection.snapshot["source_revision"] == revision
             and {frame["asset_id"] for frame in selection.snapshot["frames"]} == set(material["asset_ids"])):
         snapshot = selection.snapshot
-        if origin := snapshot.get("source_search"):
+        verified = is_verified(snapshot)
+        origin = snapshot.get("source_search")
+        if verified and ([frame["asset_id"] for frame in snapshot["frames"]] != material["asset_ids"]
+                         or snapshot.get("buffer_search", {}).get("task_id") != task.id):
+            return None
+        if origin or verified:
             from postbridge.services.material_stock import source_authorizes_stock
 
-            if (origin["actor_id"] != source.created_by or
-                    snapshot.get("buffer_search", {}).get("task_id") != task.id):
+            if origin and (origin["actor_id"] != source.created_by or
+                           snapshot.get("buffer_search", {}).get("task_id") != task.id):
                 return None
             try:
                 if not source_authorizes_stock(source, snapshot):

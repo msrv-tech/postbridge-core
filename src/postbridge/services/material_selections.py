@@ -31,6 +31,7 @@ from postbridge.models.domain import (
 from postbridge.services.media_assets import store_media_asset
 from postbridge.services.material_history import FILE_REPEAT, MaterialHistory
 from postbridge.services.topic_novelty import lock_channel
+from postbridge.services import verified_materials
 from postbridge.services.video_media import inspect_media
 from postbridge.services.postbridge_workspace_content import _dump_extra, _load_extra, create_postbridge_content_item
 
@@ -81,7 +82,7 @@ class SelectionPolicy(BaseModel):
 
     providers: list[str] = Field(min_length=1, max_length=4)
     mcp_sources: dict[str, dict] | None = None
-    rules: MaterialRules = LEGACY_RULES
+    rules: MaterialRules | verified_materials.VerifiedMaterialRules = LEGACY_RULES
     queries: list[Query] = Field(min_length=1, max_length=8)
     places: list[Query] = Field(default_factory=list, max_length=12)
     year_from: int = Field(default=1, ge=1, le=9999)
@@ -123,12 +124,30 @@ class SelectionPolicy(BaseModel):
             if search["constants"].keys() & search["bindings"].keys() or (
                     record and record["id_argument"] in record["constants"]):
                 raise ValueError("An approved binding cannot override a stored constant")
+        if self.verified_rules:
+            if len(providers) != len(self.providers):
+                raise ValueError("Verified rules require reviewed evidence for every material source")
+            for descriptor in descriptors.values():
+                if not self.verified_rules.fact_fields.issubset(descriptor.get("verified_fact_fields", ())):
+                    raise ValueError("A material source does not support all verified fields")
         return self
+
+    @property
+    def verified_rules(self):
+        return self.rules if isinstance(self.rules, verified_materials.VerifiedMaterialRules) else None
+
+    @property
+    def catalogue_type(self):
+        return "verified" if self.verified_rules else self.rules.material_type
+
+    @property
+    def exact_year(self):
+        return self.verified_rules.exact_year if self.verified_rules else self.rules.date_policy == "exact_year"
 
     def supports_source(self, provider):
         if is_mcp(provider):
             return bool(self.mcp_sources and provider in self.mcp_sources and get_settings().postbridge_app_mode == "saas")
-        return supports_material_type(provider, self.rules.material_type)
+        return supports_material_type(provider, self.catalogue_type)
 
 
 class DraftPolicy(BaseModel):
@@ -188,7 +207,7 @@ def save_task(db, *, tenant_id, channel_id, goal_text, editorial_instructions, s
                     or len(source.providers) != len(set(source.providers)) or source.year_from > source.year_to or source.min_frames > source.max_frames
                     or (source.first_queries or source.first_place or source.first_year) and not source.first_topic
                     or source.first_year is not None and not source.year_from <= source.first_year <= source.year_to
-                    or source.rules.date_policy == "catalogue_text" and (
+                    or not source.exact_year and (
                         source.first_year is not None or (source.year_from, source.year_to) != (1, 9999))):
                 raise ValueError
         if bool(settings.replace_task_id) != bool(settings.expected_hash) or settings.replace_task_id and not settings.source:
@@ -297,12 +316,30 @@ def claim(db, tenant_id, source_task_id, task_id, run_id):
             return selected.snapshot
         raise material_error("MATERIAL_SOURCE_INVALID", "The selection does not belong to this run")
     source = source_task(db, tenant_id, source_task_id)
-    revision = _policy_revision(json.loads(source.task_config_json)["materials"]["source"])
-    lock_channel(db, tenant_id, source.channel_id)
+    source_config = json.loads(source.task_config_json)["materials"]["source"]
+    revision = _policy_revision(source_config)
     seen = select(MaterialSelectionUseOrm.selection_id).where(MaterialSelectionUseOrm.task_id == task_id)
-    ready = db.scalars(_ready(db, tenant_id, source_task_id).where(MaterialSelectionOrm.id.not_in(seen))
-                       .order_by(AgentRunOrm.completed_at, MaterialSelectionOrm.id).execution_options(populate_existing=True))
-    for selection in ready:
+    ready = _ready(db, tenant_id, source_task_id).where(MaterialSelectionOrm.id.not_in(seen))
+    authorized = {}
+    verified_policy = (source_config.get("rules") or {}).get("version") == "material_rules.v2"
+    if verified_policy:
+        from postbridge.services.material_stock import source_authorizes_stock
+
+        for provider in db.scalars(ready.with_only_columns(MaterialSelectionOrm.snapshot["provider"].as_string())
+                                   .where(MaterialSelectionOrm.snapshot["source_revision"].as_string() == revision)
+                                   .distinct()):
+            try:
+                authorized[provider] = source_authorizes_stock(source, {"provider": provider})
+            except httpx.HTTPError:
+                authorized[provider] = False
+    lock_channel(db, tenant_id, source.channel_id)
+    if verified_policy:
+        db.refresh(source)
+        current = (json.loads(source.task_config_json).get("materials") or {}).get("source")
+        if source.status == "archived" or not current or _policy_revision(current) != revision:
+            raise material_error("MATERIAL_NOT_READY", "The material selection settings changed")
+    for selection in db.scalars(ready.order_by(AgentRunOrm.completed_at, MaterialSelectionOrm.id)
+                                .execution_options(populate_existing=True)):
         if selection.snapshot.get("source_revision") != revision or selection.snapshot.get("buffer_search"):
             continue
         frames = selection.snapshot["frames"]
@@ -310,6 +347,8 @@ def claim(db, tenant_id, source_task_id, task_id, run_id):
         managed = set(db.scalars(select(MediaAssetOrm.id).where(MediaAssetOrm.tenant_id == tenant_id,
                                                                   MediaAssetOrm.id.in_(ids))))
         if ids == managed and frames:
+            if verified_materials.is_verified(selection.snapshot) and not authorized.get(selection.snapshot["provider"]):
+                raise material_error("MATERIAL_ACTOR_REVOKED", "The verified material source is not authorized")
             db.add(MaterialSelectionUseOrm(run_id=run_id, task_id=task_id, selection_id=selection.id))
             db.flush()
             return selection.snapshot
@@ -317,10 +356,24 @@ def claim(db, tenant_id, source_task_id, task_id, run_id):
 
 
 def _rejection(record, policy, *, first=False):
-    if record.license.rstrip("/") not in REUSABLE_LICENSES or record.subject and not record.rights_evidence:
+    if (record.license.rstrip("/") not in REUSABLE_LICENSES
+            or (record.subject or policy.verified_rules) and not record.rights_evidence):
         return "MATERIAL_IMAGE_RIGHTS_UNVERIFIED"
     rules = policy.rules
-    if rules.material_type == "catalogued_object":
+    if policy.verified_rules:
+        evidence = record.verified_evidence or {}
+        rights = evidence.get("rights") or {}
+        if rights.get("value") != record.license or (rights.get("url") or "")[:240] != record.rights_evidence:
+            return "MATERIAL_IMAGE_RIGHTS_UNVERIFIED"
+        facts = verified_materials.evidence_facts(record)
+        year = facts.get("date.year")
+        if (not rules.fact_fields.issubset(facts)
+                or rules.date_precision and (evidence.get("date") or {}).get("precision") not in rules.date_precision
+                or rules.exact_year and (policy.year_from, policy.year_to) != (1, 9999)
+                and not policy.year_from <= year <= policy.year_to
+                or first and policy.first_year is not None and policy.first_year != year):
+            return "MATERIAL_FACTS_UNVERIFIED"
+    elif rules.material_type == "catalogued_object":
         if not record.subject or record.record_url != record.subject.record_url or (
                 record.record_url != record.subject.fact_source_url):
             return "MATERIAL_FACTS_UNVERIFIED"
@@ -333,9 +386,9 @@ def _rejection(record, policy, *, first=False):
 
 
 def _first_year(policy):
-    if policy.rules.date_policy != "exact_year":
+    if not policy.exact_year:
         return None
-    if policy.first_year:
+    if policy.first_year or policy.verified_rules:
         return policy.first_year
     dates = set(re.findall(r"\b[1-9]\d{3}\b", policy.first_topic or ""))
     return int(dates.pop()) if len(dates) == 1 else None
@@ -359,10 +412,12 @@ def _verified_image(data, mime):
 def _choose(catalog, policy, ready, *, provider, material_history, first, deadline, check_topic=None, rejected=None):
     used_digests = material_history.digests
     used_topics = {row.snapshot["edition_key"] for row in ready}
+    if policy.verified_rules:
+        used_topics.update(material_history.editions)
     searches = [tuple(policy.first_queries or [policy.first_topic])] if first else [(query,) for query in policy.queries]
     first_year = _first_year(policy) if first else None
     lookup_cache = {}
-    object_mode = policy.rules.group_by == "object"
+    object_mode = not policy.verified_rules and policy.rules.group_by == "object"
     rejected = {} if rejected is None else rejected
 
     def reject(code):
@@ -374,6 +429,7 @@ def _choose(catalog, policy, ready, *, provider, material_history, first, deadli
         candidates = (item for phrase in phrases for item in catalog.search(phrase)[:18])
         matches = list(dict.fromkeys(candidates))[:36]
         groups = defaultdict(dict)
+        theme = policy.first_topic if first else phrases[0]
         for item in matches:
             if monotonic() >= deadline:
                 break
@@ -387,7 +443,7 @@ def _choose(catalog, policy, ready, *, provider, material_history, first, deadli
             if not record:
                 continue
             code = _rejection(record, policy, first=first)
-            if code or (first_year and record.year != first_year):
+            if code or (first_year and not policy.verified_rules and record.year != first_year):
                 reject(code or "MATERIAL_FACTS_UNVERIFIED")
                 continue
             if material_history.known_source(provider, record):
@@ -395,17 +451,28 @@ def _choose(catalog, policy, ready, *, provider, material_history, first, deadli
                 if check_topic:
                     check_topic(record.title, [record], match_sources=True)
                 continue
-            group = (record.subject.id,) if object_mode else (normalize_text(record.place), record.year)
+            if policy.verified_rules:
+                facts = verified_materials.evidence_facts(record)
+                group = verified_materials.grouping(policy.verified_rules, facts, theme)
+                if used_topics.intersection(verified_materials.legacy_editions(record, facts, theme)):
+                    reject("MATERIAL_TOPIC_REPEAT")
+                    continue
+            else:
+                group = (record.subject.id,) if object_mode else (normalize_text(record.place), record.year)
             groups[group][record.reference] = record
         for group, records in sorted(groups.items(), key=lambda pair: (-len(pair[1]), pair[0])):
             if len(records) < policy.min_frames or monotonic() >= deadline:
                 continue
-            if object_mode:
+            if policy.verified_rules:
+                topic_key = verified_materials.edition_key(group[1])
+            elif object_mode:
                 topic_key = sha256(f"object:{group[0]}".encode()).hexdigest()
             else:
                 place, year = group
                 topic_key = sha256(f"{normalize_text(policy.first_topic if first else phrases[0])}:{place}:{year}".encode()).hexdigest()
             if topic_key in used_topics:
+                if policy.verified_rules:
+                    reject("MATERIAL_TOPIC_REPEAT")
                 continue
             ordered = sorted(records.values(), key=lambda item: item.reference)
             if check_topic and not check_topic(policy.first_topic if first else ordered[0].title, ordered):
@@ -440,7 +507,7 @@ def find_selection(policy, ready, material_history=None):
     for first in phases:
         first_year = _first_year(policy) if first else None
         places = (policy.first_place,) if first and policy.first_place else tuple(policy.places)
-        scope = CatalogueScope(places, first_year or policy.year_from, first_year or policy.year_to, policy.rules.material_type)
+        scope = CatalogueScope(places, first_year or policy.year_from, first_year or policy.year_to, policy.catalogue_type)
         for catalogue_id in policy.providers:
             if catalogue_id in unavailable:
                 continue
@@ -448,7 +515,7 @@ def find_selection(policy, ready, material_history=None):
             rejected = {}
             evidence = {}
             try:
-                if not supports_material_type(catalogue_id, policy.rules.material_type):
+                if not supports_material_type(catalogue_id, policy.catalogue_type):
                     raise CatalogError("MATERIAL_CATALOG_UNAVAILABLE", "Catalogue is unavailable")
                 local_deadline = min(deadline, monotonic() + 30)
                 with open_catalogue(catalogue_id, scope, local_deadline) as catalogue:
@@ -502,7 +569,7 @@ def _prepare(db, task, run, config):
     return {"material_selection": snapshot, "catalogue_attempts": attempts}
 
 
-def _save_selection(db, task, run, config, provider, edition_key, topic, photos):
+def _save_selection(db, task, run, config, provider, edition_key, topic, photos, *, theme=None):
     policy = SelectionPolicy.model_validate(config)
     subject = photos[0][0].subject
     frames = []
@@ -517,6 +584,9 @@ def _save_selection(db, task, run, config, provider, edition_key, topic, photos)
                 "source_revision": _policy_revision(config),
                 "topic": subject.title if subject else topic, "place": frames[0].get("place"), "year": frames[0].get("year"),
                 "frames": frames}
+    if policy.verified_rules:
+        snapshot["verified_materials"] = verified_materials.snapshot_data(policy.verified_rules, frames, photos, theme)
+        snapshot["year"] = verified_materials.evidence_facts(photos[0][0]).get("date.year")
     if subject:
         snapshot.update(rules=policy.rules.model_dump(), subject=subject.model_dump())
     db.add(MaterialSelectionOrm(id=run.id, tenant_id=task.tenant_id, source_task_id=task.id,
@@ -596,7 +666,7 @@ def verify_for_buffer(db, tenant_id, source_task_id, probes, *, consumer_id, use
     for probe in probes:
         if monotonic() >= deadline:
             break
-        scope = CatalogueScope(tuple(policy.places), policy.year_from, policy.year_to, policy.rules.material_type)
+        scope = CatalogueScope(tuple(policy.places), policy.year_from, policy.year_to, policy.catalogue_type)
         candidate = policy.model_copy(update={"queries": [probe.query], **({"max_frames": 1} if image_only else {})})
         local_deadline = min(deadline, monotonic() + 30)
         rejections = []
@@ -699,6 +769,8 @@ def source_lines(bundle, language):
 
 
 def publication_caption(bundle, language, description, addition=""):
+    if verified_materials.is_verified(bundle):
+        return "\n\n".join(part for part in (description, addition, source_lines(bundle, language)) if part)
     labels = {"ru": "Сделано в Postbridge", "en": "Made with Postbridge"}
     attribution = labels.get(language, labels["en"])
     if addition in labels.values():
@@ -722,7 +794,11 @@ def create_verified_draft(db, task, bundle, language):
             raise material_error("MATERIAL_NOT_READY", "A verified attachment is no longer available")
         urls.append(managed_media_url(asset.id, asset.object_key))
     subject = bundle.get("subject")
-    if subject:
+    if verified_materials.is_verified(bundle):
+        _, publication = verified_materials.verified_copy(bundle, language)
+        title = publication["title"]
+        body = "\n\n".join((publication["description"], source_lines(bundle, language)))
+    elif subject:
         from postbridge.services.material_object_copy import object_publication
 
         publication = object_publication(subject, language)

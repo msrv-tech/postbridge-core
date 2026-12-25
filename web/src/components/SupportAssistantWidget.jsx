@@ -1,5 +1,6 @@
 import PlatformLogo from './PlatformLogo'
 import MaterialSelectionRules from './MaterialSelectionRules'
+import { MATERIAL_RULES_VERSION } from '../materialSchedule'
 import MaterialScheduleSources, { hasScheduledMcp, unavailableMaterialSourceCount } from './MaterialScheduleSources'
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
@@ -388,7 +389,7 @@ export default function SupportAssistantWidget({ workspaceId }) {
   const videoEditPreview = isVideoEditPreviewCard(answer?.video_action)
   const materialSummary = answer?.video_action?.summary
   const materialSettings = materialSummary?.material_settings
-  const materialRules = materialSummary?.effective_material_rules
+  const materialRules = materialSummary?.effective_material_rules || materialSettings?.rules
   const scheduledMcp = materialSummary?.material_schedule && hasScheduledMcp(materialSettings)
   const materialCardId = scheduledMcp ? answer.video_action.id : null
 
@@ -499,7 +500,7 @@ export default function SupportAssistantWidget({ workspaceId }) {
                 <MaterialScheduleSources source={materialSettings} labels={materialSummary.material_providers}
                   workspaceId={workspaceId} actorId={actorId} />
                 <p>{[...(materialSettings.queries || []), ...(materialSettings.places || [])].join(' · ')}</p>
-                {materialRules?.material_type !== 'catalogued_object' &&
+                {(materialRules?.version === MATERIAL_RULES_VERSION || materialRules?.material_type !== 'catalogued_object') &&
                   (materialSettings.year_from > 1 || materialSettings.year_to < 9999) &&
                   <p>{materialSettings.year_from}–{materialSettings.year_to}</p>}
                 {materialSettings.first_topic && <p>{materialSettings.first_topic}</p>}

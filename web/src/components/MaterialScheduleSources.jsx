@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useId, useState } from 'react'
 import { customMcpSourcesUpdatedEvent, listCustomMcpSources } from '../adapters/customMcp'
 import { useI18n } from '../i18n'
+import { MATERIAL_RULES_VERSION, materialSourceIds } from '../materialSchedule'
 import './MaterialSelectionRules.css'
 
 const builtInNames = {
@@ -10,19 +11,18 @@ const builtInNames = {
 }
 const bindingFields = new Set(['query', 'places', 'year_from', 'year_to', 'first_place', 'first_year', 'limit'])
 const isMcp = (id) => typeof id === 'string' && id.startsWith('mcp:')
-const providerIds = (source) => (Array.isArray(source?.providers) ? source.providers : [source?.provider]).filter(Boolean)
 
 export const unavailableMaterialSourceCount = (source) =>
   Number.isInteger(source?.unavailable_mcp_sources) ? Math.max(0, source.unavailable_mcp_sources) : 0
 
 export function hasScheduledMcp(source) {
-  return providerIds(source).some(isMcp) || unavailableMaterialSourceCount(source) > 0
+  return materialSourceIds(source).some(isMcp) || unavailableMaterialSourceCount(source) > 0
 }
 
-export default function MaterialScheduleSources({ source, labels, workspaceId, actorId }) {
+export default function MaterialScheduleSources({ source, labels, catalogues, workspaceId, actorId }) {
   const { t } = useI18n()
   const titleId = useId()
-  const providers = providerIds(source)
+  const providers = materialSourceIds(source)
   const hasMcp = providers.some(isMcp)
   const [checked, setChecked] = useState(null)
 
@@ -58,18 +58,26 @@ export default function MaterialScheduleSources({ source, labels, workspaceId, a
 
   if (!source) return null
   const usableLabels = Array.isArray(labels) && labels.length === providers.length
-  if (!hasScheduledMcp(source)) {
+  const v2 = source.rules?.version === MATERIAL_RULES_VERSION
+  if (!v2 && !hasScheduledMcp(source)) {
     const names = usableLabels ? labels : providers
     return names.length ? <p>{t('materialSelection.catalogue', { provider: names.join(' → ') })}</p> : null
   }
 
   const allowed = checked?.workspaceId === workspaceId && checked?.actorId === actorId ? checked.names : null
+  const catalogueNames = new Map((catalogues || []).map(({ id, name }) => [id, name]))
   const rows = providers.flatMap((id, index) => {
-    if (!isMcp(id)) return [{ id, name: (usableLabels && labels[index]) || builtInNames[id] || id }]
+    const currentName = catalogueNames.get(id)
+    if (!isMcp(id)) {
+      if (v2) return currentName ? [{ id, name: currentName }] : []
+      return [{ id, name: (usableLabels && labels[index]) || builtInNames[id] || id }]
+    }
     const descriptor = source.mcp_sources?.[id]
-    return allowed?.get(id) && descriptor?.search ? [{ id, name: allowed.get(id), descriptor }] : []
+    const name = (v2 && (currentName || (usableLabels && labels[index]))) || allowed?.get(id)
+    return allowed?.has(id) && name && descriptor?.search ? [{ id, name, descriptor }] : []
   })
-  const unavailable = unavailableMaterialSourceCount(source) + (allowed ? providers.length - rows.length : 0)
+  const unavailable = unavailableMaterialSourceCount(source) +
+    (!hasMcp || allowed ? providers.length - rows.length : 0)
 
   return <section className="material-schedule-sources" aria-labelledby={titleId}>
     <h4 id={titleId}>{t('materialSelection.mcp.order')}</h4>

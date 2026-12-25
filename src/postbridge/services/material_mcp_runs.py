@@ -13,7 +13,7 @@ from postbridge.integrations.material_catalog import CatalogError, CatalogueScop
 from postbridge.integrations.material_mcp import McpCatalogue, OccurrenceStopped, SOURCE_ERRORS, SOURCE_OVERLOADED, is_mcp, probe_id
 from postbridge.integrations.open_material_http import CATALOGUE_BACKOFF
 from postbridge.services import material_selections as materials
-from postbridge.services import material_stock, material_topic_index
+from postbridge.services import material_stock, material_topic_index, verified_materials
 from postbridge.services.material_history import FILE_REPEAT, MaterialHistory
 from postbridge.services import ready_release_buffer as buffer
 from postbridge.services import ready_release_refill as refill
@@ -91,7 +91,9 @@ def _prepared_stock(work):
 def _topic(headline, records, *, with_urls):
     record = records[0]
     subject = record.subject
-    return Topic(subject.title if subject else headline, place=record.place or "", year=record.year,
+    year = verified_materials.evidence_facts(record).get("date.year") if (
+        record.verified_evidence and "object_type" in record.verified_evidence) else record.year
+    return Topic(subject.title if subject else headline, place=record.place or "", year=year,
                  object_id=subject.id if subject else None,
                  urls=tuple(item.record_url for item in records) if with_urls else ())
 
@@ -100,7 +102,7 @@ def _pick(work, policy, identity, deadline_ms, search, history, image_only, loca
     first_year = materials._first_year(policy) if search.first else None
     places = [policy.first_place] if search.first and policy.first_place else policy.places
     scope = CatalogueScope(tuple(places), first_year or policy.year_from, first_year or policy.year_to,
-                           policy.rules.material_type)
+                           policy.catalogue_type)
     policy_values = {"first_queries" if search.first else "queries": list(search.queries),
                      "max_frames": 1 if image_only else policy.max_frames}
     if is_mcp(search.source) and search.first:
@@ -156,6 +158,8 @@ def _pick(work, policy, identity, deadline_ms, search, history, image_only, loca
     if not result and novelty and attempt["status"] == "insufficient":
         decision = next((item for item in novelty if item["decision"] == "pending"), novelty[0])
         _record_novelty(attempt, decision)
+    if not result and attempt["status"] == "insufficient" and "MATERIAL_TOPIC_REPEAT" in rejected:
+        attempt["status"] = "topic_repeat"
     if not result and attempt["status"] == "insufficient" and FILE_REPEAT in rejected:
         attempt["status"] = FILE_REPEAT
     return result, attempt
@@ -181,13 +185,18 @@ def _finalize(work, ordinal, identity, deadline_ms, search, result, attempt):
         _topic(headline, [item[0] for item in photos], with_urls=True))
     existing = list(db.scalars(materials._ready(db, task.tenant_id, task.id)))
     known_editions = {item.edition_key for item in existing}
-    if edition in known_editions:
+    file_history = MaterialHistory.for_channel(db, work.tenant, task.channel_id, task.id)
+    policy = materials.SelectionPolicy.model_validate(config)
+    theme = policy.first_topic if search.first else queries[0]
+    if (edition in known_editions or policy.verified_rules and (edition in file_history.editions
+            or any(file_history.editions.intersection(verified_materials.legacy_editions(
+                record, verified_materials.evidence_facts(record), theme)) for record, _, _, _ in photos))):
         attempt["status"] = "topic_repeat"
         return False
     if decision["decision"] != "fresh":
         _record_novelty(attempt, decision)
         return False
-    if MaterialHistory.for_channel(db, work.tenant, task.channel_id, task.id).repeats(search.source, photos):
+    if file_history.repeats(search.source, photos):
         attempt["status"] = FILE_REPEAT
         return False
     # Actor readback and novelty may take time. Recheck the fence before storage.
@@ -196,7 +205,7 @@ def _finalize(work, ordinal, identity, deadline_ms, search, result, attempt):
     now = datetime.now(UTC)
     with db.begin_nested():
         run = materials._record_buffer_search(db, task, consumer.id, attempts) if consumer else owner
-        snapshot = materials._save_selection(db, task, run, config, search.source, edition, headline, photos)
+        snapshot = materials._save_selection(db, task, run, config, search.source, edition, headline, photos, theme=theme)
         if min(deadline_ms, state["worker_until_ms"]) <= now_ms():
             raise OccurrenceStopped("MATERIAL_PROBE_EXPIRED")
         snapshot["topic_novelty"] = {**decision, "channel_id": task.channel_id}

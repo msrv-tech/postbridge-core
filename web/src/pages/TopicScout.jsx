@@ -18,7 +18,9 @@ import AppShell from '../components/AppShell'
 import { useWorkspaceSwitchGuard } from '../components/WorkspaceNavigation'
 import AgentSectionLayout from '../components/AgentSectionLayout'
 import MaterialSelectionRules from '../components/MaterialSelectionRules'
-import MaterialScheduleSources from '../components/MaterialScheduleSources'
+import MaterialScheduleSources, { unavailableMaterialSourceCount } from '../components/MaterialScheduleSources'
+import MaterialScheduleEditor from '../components/MaterialScheduleEditor'
+import { MATERIAL_RULES_VERSION, materialEditorCapabilities } from '../materialSchedule'
 import { customMcpSourcesUpdatedEvent } from '../adapters/customMcp'
 import ReadyReleaseBuffer, { supportsReadyReleaseBuffer } from '../components/ReadyReleaseBuffer'
 import { isBillingEnabled } from '../adapters/billing'
@@ -159,6 +161,10 @@ export default function TopicScout() {
   const location = useLocation()
   const navigate = useNavigate()
   const { user } = useAuth()
+  const actorId = user?.user_id || user?.id
+  const materialScope = JSON.stringify([workspaceId, actorId])
+  const activeMaterialScope = useRef(materialScope)
+  activeMaterialScope.current = materialScope
   const resultsRef = useRef(null)
   const createPanelInitializedRef = useRef(false)
   const loadVersion = useRef(0)
@@ -189,6 +195,8 @@ export default function TopicScout() {
   const [seedUrls, setSeedUrls] = useState('')
   const [isCreateTaskExpanded, setIsCreateTaskExpanded] = useState(true)
   const [selectedTaskId, setSelectedTaskId] = useState('')
+  const [materialDiscovery, setMaterialDiscovery] = useState(null)
+  const [editingMaterial, setEditingMaterial] = useState(null)
   const statusLabels = {
     pending: t('review.status.pending'),
     awaiting_review: t('review.status.awaitingReview'),
@@ -239,6 +247,7 @@ export default function TopicScout() {
           return editorialChannels[0]?.id || ''
         })
         setTasks((tasksResponse.items || []).filter((item) => item.mode === 'topic_scout'))
+        setMaterialDiscovery({ scope: materialScope, capabilities: tasksResponse.material_capabilities })
         setRuns((runsResponse.items || []).filter((item) => item.graph_name === 'topic_scout'))
         setReviewItems(
           (reviewResponse.items || []).filter(
@@ -249,7 +258,11 @@ export default function TopicScout() {
           )
         )
       })
-      .catch((err) => { if (version === loadVersion.current) setError(err.message) })
+      .catch((err) => {
+        if (version !== loadVersion.current) return
+        setMaterialDiscovery(null)
+        setError(err.message)
+      })
       .finally(() => { if (version === loadVersion.current) setLoading(false) })
   }
 
@@ -268,7 +281,7 @@ export default function TopicScout() {
       window.removeEventListener(customMcpSourcesUpdatedEvent, afterApply)
       window.removeEventListener('focus', afterFocus)
     }
-  }, [workspaceId])
+  }, [workspaceId, actorId])
 
   useEffect(() => {
     if (loading || createPanelInitializedRef.current) return
@@ -287,6 +300,33 @@ export default function TopicScout() {
   }, [tasks, location.search])
 
   const selectedTask = useMemo(() => tasks.find((task) => task.id === selectedTaskId) || null, [tasks, selectedTaskId])
+  const materialSource = selectedTask?.task_config?.materials?.source
+  const materialRules = selectedTask?.effective_material_rules || materialSource?.rules
+  const materialCapabilities = materialDiscovery?.scope === materialScope && actorId
+    ? materialEditorCapabilities(materialDiscovery.capabilities)
+    : null
+  const materialIdentity = JSON.stringify([materialScope, selectedTask?.id])
+  const canEditMaterial = materialCapabilities && selectedTask?.material_can_edit === true &&
+    materialRules?.version === MATERIAL_RULES_VERSION &&
+    Boolean(materialSource && typeof selectedTask.template_hash === 'string' &&
+      /^[a-f0-9]{64}$/.test(selectedTask.template_hash)) &&
+    unavailableMaterialSourceCount(materialSource) === 0
+
+  function openMaterialEditor() {
+    setEditingMaterial(materialIdentity)
+    if (window.matchMedia('(max-width: 720px)').matches) {
+      window.dispatchEvent(new CustomEvent('postbridge-assistant-collapse', {
+        detail: { workspaceId, route: location.pathname },
+      }))
+    }
+  }
+
+  async function saveMaterialSettings(payload) {
+    const receipt = await createAgentTask(workspaceId, payload)
+    if (receipt?.id !== selectedTask.id) throw Object.assign(new Error(), { status: 409 })
+    if (activeMaterialScope.current === materialScope) await loadData()
+  }
+
   const latestRuns = useMemo(
     () => runs.filter((run) => run.agent_task_id === selectedTaskId).slice(0, 5),
     [runs, selectedTaskId]
@@ -827,10 +867,22 @@ export default function TopicScout() {
                   <div className="muted">{t('common.topic')}</div>
                   <strong>{selectedTask.goal_text}</strong>
                 </div>
-                <MaterialScheduleSources source={selectedTask.task_config?.materials?.source}
-                  workspaceId={workspaceId} actorId={user?.user_id || user?.id} />
-                <MaterialSelectionRules rules={selectedTask.effective_material_rules}
-                  source={selectedTask.task_config?.materials?.source} />
+                <MaterialScheduleSources source={materialSource} catalogues={materialCapabilities?.sources}
+                  workspaceId={workspaceId} actorId={actorId} />
+                <MaterialSelectionRules rules={materialRules}
+                  source={materialSource} fieldLabels={materialCapabilities?.field_labels} />
+                {canEditMaterial && editingMaterial !== materialIdentity && (
+                  <button type="button" className="btn btn-small btn-secondary" disabled={loading}
+                    onClick={openMaterialEditor}>
+                    {t('materialSelection.editor.title')}
+                  </button>
+                )}
+                {canEditMaterial && editingMaterial === materialIdentity && (
+                  <MaterialScheduleEditor key={JSON.stringify([materialIdentity, selectedTask.template_hash])}
+                    task={selectedTask} capabilities={materialCapabilities} refreshing={loading}
+                    save={saveMaterialSettings} close={() => setEditingMaterial(current => current === materialIdentity ? null : current)}
+                    reload={() => { setEditingMaterial(null); void loadData() }} />
+                )}
                 {selectedTask.task_config?.materials?.draft && <p>{t('videoSchedule.draftOnly')}</p>}
                 {selectedTask.editorial_instructions ? (
                   <div>

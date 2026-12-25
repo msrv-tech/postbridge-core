@@ -63,7 +63,7 @@ def prepare_post_draft(session: Session, tenant_id: str, project_id: str, payloa
         from postbridge.services.material_selections import publication_caption
         publication = progress.get("publication") or {}
         automatic_title = publication.get("title")
-        caption = publication_caption({"frames": frames}, (revision.production_options or {}).get("language"),
+        caption = publication_caption({**selection, "frames": frames}, (revision.production_options or {}).get("language"),
                                       caption or publication.get("description", ""))
     # The production brief can contain private instructions. Only the explicit caption
     # becomes publishable text. A later video revision never rewrites this post.

@@ -515,25 +515,31 @@ def list_service_agent_tasks(
     session: Session = Depends(get_db_session),
 ) -> list[dict[str, Any]]:
     from postbridge.services.material_selections import task_hash
-    rows = list_agent_tasks(session, tenant_id=tenant_id)
-    return [
-        {
+    items = []
+    for row in list_agent_tasks(session, tenant_id=tenant_id):
+        config = EditorialExecutionService.parse_task_config(row.task_config_json)
+        materials = config.get("materials")
+        material_readback = {}
+        if isinstance(materials, dict):
+            material_readback["template_hash"] = task_hash(row)
+            if isinstance(materials.get("source"), dict):
+                material_readback["material_owner_actor_id"] = row.created_by
+        items.append({
             "id": row.id,
             "channel_id": row.channel_id,
             "mode": row.mode,
             "status": row.status,
             "goal_text": row.goal_text,
             "editorial_instructions": row.editorial_instructions,
-            "task_config": EditorialExecutionService.parse_task_config(row.task_config_json),
-            **({"template_hash": task_hash(row)} if '"materials"' in row.task_config_json else {}),
+            "task_config": config,
+            **material_readback,
             "next_run_at": row.next_run_at, "last_run_at": row.last_run_at,
             "schedule_cron": row.schedule_cron,
             "timezone": row.timezone,
             "autonomy_mode": row.autonomy_mode,
             "created_at": row.created_at,
-        }
-        for row in rows
-    ]
+        })
+    return items
 
 
 @router.post("/internal/service/agent/tasks/{task_id}/pause", include_in_schema=False)

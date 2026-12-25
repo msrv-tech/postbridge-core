@@ -24,8 +24,11 @@ class MaterialHistory:
         self.references = set()
         self.urls = set()
         self.digests = set()
+        self.editions = set()
         for row in selections:
             snapshot = row.snapshot
+            if edition := snapshot.get("edition_key"):
+                self.editions.add(edition)
             for frame in snapshot.get("frames", []):
                 provider = frame.get("provider") or snapshot.get("provider")
                 if provider and (reference := frame.get("reference")):

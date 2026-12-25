@@ -141,13 +141,16 @@ def _candidate_records(source, candidate, scope, rejected):
             raise ValueError("Unmatched date or place")
         dating = CatalogueDate.model_validate({key: value for key, value in date.items() if key != "evidence"})
         archive = scope.material_type == "archival_photo"
+        generic = scope.material_type == "verified"
+        if generic and len({fact["kind"] for fact in candidate["facts"]}) != len(candidate["facts"]):
+            raise ValueError("Verified facts must be unambiguous")
         if archive:
             exact_year = re.fullmatch(r"\s*([0-9]{1,4})(?:\s*(?:CE|AD))?\s*", dating.text, re.IGNORECASE)
             if (not place or not exact_year or not dating.start_year or dating.start_year < 1
                     or int(exact_year[1]) != dating.start_year or dating.start_year != dating.end_year
                     or dating.precision != "exact"):
                 raise ValueError("An archival record needs verified place and exact CE year")
-        subject = None if archive else CatalogueSubject(
+        subject = None if archive or generic else CatalogueSubject(
             id=record_ref, record_url=candidate["record_url"], fact_source_url=candidate["record_url"],
             title=candidate["title"], creator=candidate["creator"], object_type=candidate["object_type"], date=dating)
     except (ValueError, ValidationError):
@@ -168,7 +171,8 @@ def _candidate_records(source, candidate, scope, rejected):
                 catalog_date=dating.text, subject=subject, origin_url=candidate["record_url"],
                 rights_evidence=file["rights_evidence"]["url"][:240],
                 verified_evidence={"record_id": record_id, "file_id": file["file_id"], "record_ref": record_ref,
-                    "date": date, "place": place, "facts": candidate["facts"], "rights": file["rights_evidence"]})
+                    "date": date, "place": place, "facts": candidate["facts"], "rights": file["rights_evidence"],
+                    **({"object_type": candidate["object_type"]} if generic else {})})
         except (ValueError, ValidationError):
             rejected("MATERIAL_IMAGE_RIGHTS_UNVERIFIED")
             continue

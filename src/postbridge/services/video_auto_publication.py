@@ -102,7 +102,7 @@ def episode_copy(db, revision, attribution):
         language = (revision.production_options or {}).get("language", "ru")
         frames = completed_frame_sources(revision, progress)
         if frames:
-            return publication["title"], publication_caption({"frames": frames}, language, publication["description"], attribution)
+            return publication["title"], publication_caption({**progress["material_selection"], "frames": frames}, language, publication["description"], attribution)
     if not publication:
         return None, attribution
     return publication["title"], f"{publication['description']}\n\n{attribution}"

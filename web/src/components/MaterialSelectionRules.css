@@ -46,3 +46,48 @@
 .material-schedule-sources dd {
   margin: 0;
 }
+
+.material-schedule-editor {
+  display: grid;
+  min-width: 0;
+  gap: .75rem;
+}
+
+.material-editor-options {
+  margin: 0;
+  padding: .5rem;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: .5rem;
+}
+
+.material-editor-options ol {
+  margin: 0 0 .45rem;
+  padding-inline-start: 1.4rem;
+}
+
+.material-editor-options li + li {
+  margin-top: .35rem;
+}
+
+.material-editor-options li > span {
+  overflow-wrap: anywhere;
+}
+
+.material-editor-options select {
+  flex: 1 1 10rem;
+  min-width: 0;
+}
+
+.material-editor-numeric,
+.material-editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .35rem;
+  align-items: center;
+}
+
+.material-editor-numeric label {
+  flex: 1 1 8rem;
+  min-width: 0;
+}

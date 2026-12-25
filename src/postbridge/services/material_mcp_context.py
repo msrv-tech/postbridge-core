@@ -96,7 +96,7 @@ def query_values(policy, search):
         query["places"] = places
     if place:
         query["first_place"] = place
-    if policy.rules.date_policy == "exact_year":
+    if policy.exact_year:
         year = _first_year(policy) if search.first else None
         query.update(year_from=year or policy.year_from, year_to=year or policy.year_to)
         if year:
