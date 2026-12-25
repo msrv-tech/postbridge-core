@@ -120,6 +120,21 @@ def require_storyboard_scene_count(scenes, expected_count):
                           f"The storyboard must contain exactly {expected_count} scenes (received {len(scenes)})")
 
 
+
+def compose_verified_stills(asset_ids, allowed, duration, *, scene_count=None, minimum_scenes=1):
+    """Use every approved still in order before cycling back through the same sources."""
+    if not asset_ids or any(not asset_id or asset_id not in allowed for asset_id in asset_ids):
+        raise video_error("VIDEO_AI_INVALID_STORYBOARD", "The storyboard requires available verified stills")
+    count = (scene_count if scene_count is not None
+             else max(len(asset_ids), minimum_scenes, math.ceil(duration / MAX_SCENE_SECONDS)))
+    if count < len(asset_ids):
+        raise video_error("VIDEO_AI_INVALID_STORYBOARD", "The storyboard count cannot include every verified still")
+    if not 1 <= count <= MAX_STORYBOARD_SCENES or not count <= duration <= count * MAX_SCENE_SECONDS:
+        raise video_error("VIDEO_AI_INVALID_STORYBOARD", "The storyboard count cannot fit the requested duration")
+    return [{"asset_id": asset_ids[index % len(asset_ids)], "duration_seconds": duration / count}
+            for index in range(count)]
+
+
 def fit_clip_fragments(plan, materials):
     """An observed frame is an anchor; move its window back to fit the source."""
     for scene in plan.scenes:
@@ -333,13 +348,21 @@ class VideoAutopilot:
         from postbridge.infrastructure.media_storage import copy_media_object_to_file
         context = []
         selection = self.progress.get("material_selection")
-        if selection and selection.get("subject"):
-            from postbridge.services.material_object_copy import object_storyboard
+        if selection and (subject := selection.get("subject")):
+            from postbridge.services.material_object_copy import (
+                localized_object_scenes, object_publication, verified_object_still_ids,
+            )
 
             on_stage("storyboard")
-            scenes, publication = object_storyboard(selection, options["language"], options["duration_seconds"], allowed)
-            require_storyboard_scene_count(scenes, scene_count)
-            self.progress["publication"] = publication
+            # Preserve the three-part default for legacy snapshots using this copy adapter.
+            timeline = compose_verified_stills(
+                verified_object_still_ids(selection), allowed, options["duration_seconds"],
+                scene_count=scene_count, minimum_scenes=3,
+            )
+            scenes = [{**scene, "motion": "zoom_in" if index else "none", "transition": "cut"}
+                      for index, scene in enumerate(timeline)]
+            self.progress["publication"] = object_publication(subject, options["language"])
+            scenes = localized_object_scenes(subject, options["language"], scenes)
             return self.materialize(scenes, options=options, directory=directory, on_stage=on_stage)
         for asset_id in sorted(allowed - {None}) if not selection else ():
             on_stage("analyzing_materials")
@@ -413,18 +436,22 @@ class VideoAutopilot:
                         "on the finished story. The title must be one line. The description describes this episode. "
                         "Exclude instructions, editorial notes, private inputs, markup and platform attribution.")
         order = []
+        timeline = []
         if selection:
             frames = selection["frames"]
-            order = [frame["asset_id"] for frame in frames]
-            while len(order) < math.ceil(options["duration_seconds"] / 15):
-                order.append(frames[len(order) % len(frames)]["asset_id"])
-            require_storyboard_scene_count(order, scene_count)
+            timeline = compose_verified_stills(
+                [frame["asset_id"] for frame in frames], allowed, options["duration_seconds"], scene_count=scene_count,
+            )
+            order = [scene["asset_id"] for scene in timeline]
             context = [{"asset_id": frame["asset_id"], "kind": "image", "title": frame["title"],
                 "place": frame["place"], "year": frame["year"], "catalog_date": frame["catalog_date"]} for frame in frames]
             if scene_count is None:
                 instruction += " This input is a verified material selection. For it, override the promotional framing and scene count."
             else:
-                instruction += " This input is a verified material selection. Override the promotional framing."
+                instruction += (
+                    " This input is a verified material selection. Override the promotional framing."
+                    " Follow required_scene_durations_seconds for the scene timings."
+                )
             instruction += (
                 " Follow the required_asset_order exactly, repeating a still only where the order repeats it."
                 " Keep all images as original stills. Digital framing and pan/zoom are allowed, generation is forbidden."
@@ -480,7 +507,9 @@ class VideoAutopilot:
                 {"role": "user", "content": json.dumps({"task": brief, "language": options["language"],
                     "target_seconds": options["duration_seconds"], "style": options["style"], "template": options.get("template"),
                     "brand_name": options.get("brand_name"), "materials": context,
-                    **({"topic": selection["topic"], "required_asset_order": order} if selection else {})}, ensure_ascii=False)}],
+                    **({"topic": selection["topic"], "required_asset_order": order} if selection else {}),
+                    **({"required_scene_durations_seconds": [scene["duration_seconds"] for scene in timeline]}
+                       if selection and scene_count is not None else {})}, ensure_ascii=False)}],
             "response_format": response_format,
             "temperature": 0.3, "max_tokens": 2500}
         storyboard_step = "storyboard"
@@ -502,9 +531,17 @@ class VideoAutopilot:
                 raise
         # Check a checkpointed plan too. Paid-step replay may reuse a stored result without parsing it again.
         require_storyboard_scene_count(plan["scenes"], scene_count)
+        scenes = plan["scenes"]
+        if selection and scene_count is not None:
+            if ([scene.get("asset_id") for scene in scenes] != order or any(
+                    scene.get("regenerate_image") or scene.get("regenerate_video")
+                    or scene.get("generation_kind") == "video" or scene.get("source_start_seconds")
+                    for scene in scenes)):
+                raise video_error("VIDEO_AI_INVALID_STORYBOARD", "Use the verified stills in required_asset_order without generation")
+            scenes = [{**scene, **slot} for scene, slot in zip(scenes, timeline, strict=True)]
         if plan.get("publication"):
             self.progress["publication"] = plan["publication"]
-        return self.materialize(plan["scenes"], options=options, directory=directory, on_stage=on_stage)
+        return self.materialize(scenes, options=options, directory=directory, on_stage=on_stage)
 
     def materialize(self, items, *, options, directory, on_stage):
         if self.progress.get("scenes"):

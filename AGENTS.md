@@ -13,6 +13,12 @@
 - Hosted deployments may add a private product layer outside this repository.
 - Prefer English for product-facing text, docs, tests, and code. Russian may appear only where already established in comments or user-provided fixtures.
 
+## Reusable product features
+
+- Keep Core capabilities reusable across customer and editorial projects. Keep customer names, workspace and channel IDs, editorial rules, topics, source order, approval requirements, languages, destinations, formats, and branding in task or workspace settings, presets, or test fixtures.
+- Configure new editorial projects through the assistant or existing settings. When a project needs a missing capability, implement a reusable one and verify it on a second configuration. Keep provider protocols and validation in their respective integrations.
+- Prefer user-configured MCP connectors for external catalogues, search, and domain-specific processing. Deploy Postbridge-owned custom MCP services from the separate private repository.
+
 ## Local dev mode
 
 - In this workspace, the default browser dev target is the hosted/SaaS flow, not self-host.

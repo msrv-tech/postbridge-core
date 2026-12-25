@@ -23,6 +23,7 @@ from tests.test_video_generation_profiles import funded  # noqa: F401
 from tests.test_video_image_readback import _install_transport
 from tests.test_video_openai_media import PROFILE, _catalogue, _example
 from tests.test_video_schedules import scheduled  # noqa: F401
+from tests.test_video_speech import speech, variant  # noqa: F401
 from tests.test_video_studio import state  # noqa: F401
 
 
@@ -231,18 +232,113 @@ def test_cached_storyboard_count_mismatch_stops_before_materializing(tmp_path):
     assert error.value.code == "VIDEO_AI_INVALID_STORYBOARD"
 
 
-def test_exact_count_never_overrides_verified_material_order(tmp_path):
-    asset = str(uuid4())
-    engine = object.__new__(video_autopilot.VideoAutopilot)
-    engine.progress = {"material_selection": {
+def _verified_subject(asset):
+    return {
         "subject": {"id": "fixture-item", "title": "Stoneware vessel", "date": {"text": "1915"},
-                    "object_type": "ceramic vessel"},
-        "frames": [{"asset_id": asset, "subject_id": "fixture-item"}],
-    }}
-    engine.materialize = lambda *_a, **_kw: pytest.fail("Conflicting exact count must not materialize")
+                    "object_type": "ceramic vessel", "creator": "Fixture maker"},
+        "frames": [{"asset_id": asset, "subject_id": "fixture-item", "creator": "Fixture maker",
+                    "credit": "Fixture collection", "license": "CC0",
+                    "rights_evidence": {"license": "CC0"}, "record_url": "https://fixtures.invalid/item"}],
+    }
+
+
+@pytest.mark.parametrize(("duration", "scene_count"), [(10, 1), (20, 5)])
+def test_verified_subject_renders_exact_count_and_localizes_preserving_still(speech, duration, scene_count):
+    from postbridge.models.domain import MediaAssetOrm, VideoProductionJobOrm
+    from postbridge.services.material_selections import publication_caption
+
+    db, tenant, _, material, directory, calls = speech
+    asset_id = material["media_asset_id"]
+    path = directory / "storage" / db.get(MediaAssetOrm, asset_id).object_key
+    original_bytes = path.read_bytes()
+    selection = _verified_subject(asset_id)
+    body = VideoCreate(brief="Explain the verified record", request_key=str(uuid4()), mode="autopilot",
+                       language="ru", duration_seconds=duration, storyboard_scene_count=scene_count,
+                       narration_enabled=True, scenes=[{"asset_id": asset_id}])
+    project = create_project(db, tenant, body, material_selection=selection)
+    video_tasks.process_video_job.run(project["current"]["job_id"])
+    db.expire_all()
+    original = get_project(db, tenant, project["id"])
+    english, _ = variant(speech, original, language="en")
+    for language, result in (("ru", original["current"]), ("en", english["current"])):
+        assert result["status"] == "succeeded", result
+        assert result["language"] == language
+        assert result["output_duration_seconds"] == pytest.approx(duration, abs=0.15)
+        assert [scene["asset_id"] for scene in result["scenes"]] == [asset_id] * scene_count
+        assert sum(scene["duration_seconds"] for scene in result["scenes"]) == duration
+        assert all(scene["speech_asset_id"] for scene in result["scenes"])
+        receipt = db.get(VideoProductionJobOrm, result["job_id"]).progress_json
+        assert receipt["material_selection"] == selection
+        description = result["publication"]["description"]
+        assert "1915" in description and "Fixture maker" in description
+        assert ("Датировка по каталогу" if language == "ru" else "Catalogue date") in description
+        caption = publication_caption(receipt["material_selection"], language, description)
+        assert "CC0" in caption and selection["frames"][0]["record_url"] in caption
+    assert path.read_bytes() == original_bytes
+    assert calls and all(path.endswith("/bounded/audio/generations") for path, _ in calls)
+
+
+def test_two_verified_stills_reuse_order_for_a_different_editorial_project(tmp_path):
+    a, b = str(uuid4()), str(uuid4())
+    engine = object.__new__(video_autopilot.VideoAutopilot)
+    engine.progress = {
+        "steps": {"storyboard": {"publication_schema": True}},
+        "material_selection": {
+            "topic": "Public greenhouse records", "year": 1974,
+            "frames": [
+                {"asset_id": asset, "title": caption, "year": 1974, "catalog_date": "1974",
+                 "place": "Harbor district", "license": "CC BY 4.0", "rights_evidence": {"verified": True}}
+                for asset, caption in [(a, "Entrance"), (b, "Seed racks")]
+            ],
+        },
+    }
+
+    def text_only(name, path, body, parser, **kwargs):
+        assert name == "storyboard" and path.endswith("/chat/completions")
+        context = json.loads(body["messages"][-1]["content"])
+        assert context["required_asset_order"] == [a, b, a, b]
+        assert context["required_scene_durations_seconds"] == [5.75] * 4
+        plan = {
+            "scenes": [
+                {"asset_id": asset, "duration_seconds": length, "caption": "Verified catalog photo"}
+                for asset, length in zip([a, b, a, b], [5, 6, 6, 6], strict=True)
+            ],
+            "publication": {"title": "Greenhouse, 1974", "description": "Entrance and seed racks."},
+        }
+        return parser({"choices": [{"message": {"content": json.dumps(plan)}}]})
+
+    engine.paid_step = text_only
+    engine.materialize = lambda items, **kwargs: items
+    scenes = engine.produce(brief="Public greenhouse records",
+        options={"storyboard_scene_count": 4, "language": "en", "duration_seconds": 23, "style": ""},
+        input_scenes=[{"asset_id": a}, {"asset_id": b}], directory=tmp_path, on_stage=lambda _: None)
+    assert [scene["asset_id"] for scene in scenes] == [a, b, a, b]
+    assert [scene["duration_seconds"] for scene in scenes] == [5.75] * 4
+    assert engine.progress["publication"]["title"] == "Greenhouse, 1974"
+
+
+@pytest.mark.parametrize("reason", ["would_drop_still", "foreign_still", "foreign_subject", "impossible_duration"])
+def test_impossible_verified_still_plan_is_rejected_before_materialization(tmp_path, reason):
+    asset = str(uuid4())
+    second = str(uuid4())
+    bundle = _verified_subject(asset)
+    allowed = [asset]
+    duration = 10
+    if reason == "would_drop_still":
+        bundle["frames"].append({**bundle["frames"][0], "asset_id": second})
+        allowed.append(second)
+    elif reason == "foreign_still":
+        allowed = [second]
+    elif reason == "foreign_subject":
+        bundle["frames"][0]["subject_id"] = "different"
+    else:
+        duration = 16
+    engine = object.__new__(video_autopilot.VideoAutopilot)
+    engine.progress = {"material_selection": bundle}
+    engine.paid_step = lambda *_a, **_kw: pytest.fail("The invalid selection must not call a provider")
+    engine.materialize = lambda *_a, **_kw: pytest.fail("The invalid selection must not materialize")
     with pytest.raises(PostbridgeError) as error:
-        engine.produce(brief="Synthetic", options={"storyboard_scene_count": 5, "language": "en",
-            "duration_seconds": 27, "style": ""}, input_scenes=[{"asset_id": asset}],
+        engine.produce(brief="Verified record", options={"storyboard_scene_count": 1, "language": "en",
+            "duration_seconds": duration, "style": ""}, input_scenes=[{"asset_id": item} for item in allowed],
             directory=tmp_path, on_stage=lambda _: None)
     assert error.value.code == "VIDEO_AI_INVALID_STORYBOARD"
-    assert "exactly 5 scenes (received 3)" in error.value.message

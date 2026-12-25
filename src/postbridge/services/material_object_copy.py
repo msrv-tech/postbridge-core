@@ -1,6 +1,4 @@
 """Compose bilingual copy from verified catalogue facts and the original stills."""
-from math import ceil
-
 from postbridge.services.video_media import video_error
 
 
@@ -34,13 +32,9 @@ def localized_object_scenes(subject, language, scenes):
     return result
 
 
-def object_storyboard(bundle, language, duration, allowed):
+def verified_object_still_ids(bundle):
     frames = bundle["frames"]
-    order = [frame["asset_id"] for frame in frames]
-    subject = bundle["subject"]
-    if not order or not set(order) <= allowed or any(frame.get("subject_id") != subject["id"] for frame in frames):
+    subject_id = bundle["subject"]["id"]
+    if any(frame.get("subject_id") != subject_id for frame in frames):
         raise video_error("VIDEO_AI_INVALID_STORYBOARD", "Use only the verified images of the same catalogue object")
-    count = max(len(order), min(3, duration), ceil(duration / 15))
-    scenes = [{"asset_id": order[index % len(order)], "duration_seconds": duration / count,
-               "motion": "none" if index == 0 else "zoom_in", "transition": "cut"} for index in range(count)]
-    return localized_object_scenes(subject, language, scenes), object_publication(subject, language)
+    return [frame["asset_id"] for frame in frames]
