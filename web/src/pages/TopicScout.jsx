@@ -20,7 +20,7 @@ import AgentSectionLayout from '../components/AgentSectionLayout'
 import MaterialSelectionRules from '../components/MaterialSelectionRules'
 import MaterialScheduleSources, { unavailableMaterialSourceCount } from '../components/MaterialScheduleSources'
 import MaterialScheduleEditor from '../components/MaterialScheduleEditor'
-import { MATERIAL_RULES_VERSION, materialEditorCapabilities } from '../materialSchedule'
+import { editableMaterialRules, materialEditorCapabilities, materialRequestKey } from '../materialSchedule'
 import { customMcpSourcesUpdatedEvent } from '../adapters/customMcp'
 import ReadyReleaseBuffer, { supportsReadyReleaseBuffer } from '../components/ReadyReleaseBuffer'
 import { isBillingEnabled } from '../adapters/billing'
@@ -302,12 +302,13 @@ export default function TopicScout() {
   const selectedTask = useMemo(() => tasks.find((task) => task.id === selectedTaskId) || null, [tasks, selectedTaskId])
   const materialSource = selectedTask?.task_config?.materials?.source
   const materialRules = selectedTask?.effective_material_rules || materialSource?.rules
+  const initialMaterialRules = editableMaterialRules(materialRules)
   const materialCapabilities = materialDiscovery?.scope === materialScope && actorId
     ? materialEditorCapabilities(materialDiscovery.capabilities)
     : null
   const materialIdentity = JSON.stringify([materialScope, selectedTask?.id])
-  const canEditMaterial = materialCapabilities && selectedTask?.material_can_edit === true &&
-    materialRules?.version === MATERIAL_RULES_VERSION &&
+  const canEditMaterial = Boolean(materialCapabilities?.sources.length) && selectedTask?.material_can_edit === true &&
+    Boolean(initialMaterialRules && materialRequestKey(selectedTask)) &&
     Boolean(materialSource && typeof selectedTask.template_hash === 'string' &&
       /^[a-f0-9]{64}$/.test(selectedTask.template_hash)) &&
     unavailableMaterialSourceCount(materialSource) === 0
@@ -879,7 +880,7 @@ export default function TopicScout() {
                 )}
                 {canEditMaterial && editingMaterial === materialIdentity && (
                   <MaterialScheduleEditor key={JSON.stringify([materialIdentity, selectedTask.template_hash])}
-                    task={selectedTask} capabilities={materialCapabilities} refreshing={loading}
+                    task={selectedTask} initialRules={initialMaterialRules} capabilities={materialCapabilities} refreshing={loading}
                     save={saveMaterialSettings} close={() => setEditingMaterial(current => current === materialIdentity ? null : current)}
                     reload={() => { setEditingMaterial(null); void loadData() }} />
                 )}

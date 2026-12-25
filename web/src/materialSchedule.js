@@ -12,6 +12,49 @@ const commonFacts = new Set([
 ])
 const datePrecisions = new Set(['exact', 'range', 'approximate', 'stated'])
 
+const legacyRules = {
+  archival_photo: {
+    group_by: 'place_year', date_policy: 'exact_year', place_policy: 'required', repeat_policy: 'edition',
+  },
+  catalogued_object: {
+    group_by: 'object', date_policy: 'catalogue_text', place_policy: 'optional', repeat_policy: 'object',
+  },
+}
+
+export function editableMaterialRules(rules) {
+  if (rules?.version === MATERIAL_RULES_VERSION) return rules
+  const type = rules?.material_type
+  if (!Object.hasOwn(legacyRules, type) ||
+      !Object.entries(legacyRules[type]).every(([key, value]) => rules[key] === value)) return null
+
+  if (type === 'archival_photo') {
+    return {
+      version: MATERIAL_RULES_VERSION,
+      required_facts: ['date.year', 'place.label'],
+      date_precision: ['exact'],
+      group_by: ['place.label', 'date.year'],
+      repeat_key: ['episode.theme', 'place.label', 'date.year'],
+    }
+  }
+  return {
+    version: MATERIAL_RULES_VERSION,
+    required_facts: ['record.identity', 'title', 'object_type', 'date.text'],
+    date_precision: [],
+    group_by: ['record.identity'],
+    repeat_key: ['record.identity'],
+  }
+}
+
+export function materialRequestKey(task) {
+  const key = task?.task_config?.materials?.request_key
+  return typeof key === 'string' && /^[A-Za-z0-9:_-]{8,80}$/.test(key) ? key : null
+}
+
+export function legacyMaterialFirstQuery(source, migrating) {
+  return migrating && source.first_topic && !source.first_queries?.length ? source.first_topic : ''
+}
+
+
 export function materialSourceIds(source) {
   return (Array.isArray(source?.providers) ? source.providers : [source?.provider]).filter(
     id => typeof id === 'string' && id.length > 0,
@@ -88,7 +131,7 @@ export function materialEditError(draft, sources) {
   return null
 }
 
-export function materialEditRequest(task, draft, sources, requestKey) {
+export function materialEditRequest(task, draft, sources) {
   const { provider, providers, mcp_sources, unavailable_mcp_sources, year_from, year_to, first_year, ...current } =
     task.task_config.materials.source
   const { year_from: minimum, year_to: maximum, first_year: first, ...values } = draft
@@ -106,13 +149,16 @@ export function materialEditRequest(task, draft, sources, requestKey) {
     source.year_to = Number(maximum)
     if (first != null && first !== '') source.first_year = Number(first)
   }
+  const currentSource = task.task_config.materials.source
+  const currentRules = task.effective_material_rules || currentSource.rules
+  const firstQuery = legacyMaterialFirstQuery(currentSource, currentRules?.version !== MATERIAL_RULES_VERSION)
+  if (firstQuery) source.first_queries = [firstQuery]
   if (Object.keys(descriptors).length) source.mcp_sources = descriptors
 
   return {
     channel_id: task.saas_channel_id || task.channel_id,
     mode: task.mode,
     goal_text: task.goal_text,
-    editorial_instructions: task.editorial_instructions,
     schedule_cron: task.schedule_cron,
     timezone: task.timezone,
     max_candidates_per_run: 1,
@@ -122,7 +168,7 @@ export function materialEditRequest(task, draft, sources, requestKey) {
         source,
         replace_task_id: task.id,
         expected_hash: task.template_hash,
-        request_key: requestKey,
+        request_key: materialRequestKey(task),
       },
     },
   }

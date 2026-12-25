@@ -508,6 +508,9 @@ export default function SupportAssistantWidget({ workspaceId }) {
               </>}
               {answer.video_action.summary.material_source && <p>{t('materialSelection.source', { source: answer.video_action.summary.material_source })} · {t(`videoVoice.language.${answer.video_action.summary.language}`)}</p>}
               {answer.video_action.summary.material_source && <p>{t('videoSchedule.draftOnly')}</p>}
+              {materialSummary.editorial_instructions && (
+                <p>{t('topicScout.task.instructions', { instructions: materialSummary.editorial_instructions })}</p>
+              )}
               {answer.video_action.summary.material_edit && <p>{t('videoSchedule.agentStatusKept')}</p>}
             </> : ['schedule', 'schedule_edit'].includes(answer.video_action.kind) ? <>
               <p>{answer.video_action.summary.frequency === 'custom' ? answer.video_action.summary.schedule_cron : `${t(`topicScout.schedule.${answer.video_action.summary.frequency}`)} · ${answer.video_action.summary.time}`} · {answer.video_action.summary.timezone}</p>

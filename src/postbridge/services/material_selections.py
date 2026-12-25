@@ -186,7 +186,8 @@ def source_task(db, tenant_id, task_id):
 
 
 def save_task(db, *, tenant_id, channel_id, goal_text, editorial_instructions, schedule_cron,
-              timezone, config, created_by, mode, autonomy_mode, content_item_id):
+              timezone, config, created_by, mode, autonomy_mode, content_item_id,
+              preserve_editorial_instructions=False):
     try:
         settings = MaterialTaskConfig.model_validate(config)
         if settings.replace_task_id and settings.source and "rules" not in settings.source.model_fields_set:
@@ -223,19 +224,27 @@ def save_task(db, *, tenant_id, channel_id, goal_text, editorial_instructions, s
     # Lock on the stable parent when creating; all existing-task edits and occurrences lock the task.
     if not settings.replace_task_id:
         db.scalar(select(ChannelOrm.id).where(ChannelOrm.id == channel_id).with_for_update())
-    task = db.scalar(select(AgentTaskOrm).where(AgentTaskOrm.id == task_id).with_for_update())
+    task = db.scalar(select(AgentTaskOrm).where(AgentTaskOrm.id == task_id)
+                     .with_for_update().execution_options(populate_existing=True))
     canonical = {"materials": settings.model_dump(mode="json", exclude={"replace_task_id", "expected_hash"})}
     if settings.source:
         if settings.source.rules == LEGACY_RULES:
             canonical["materials"]["source"].pop("rules")
         if not settings.source.mcp_sources:
             canonical["materials"]["source"].pop("mcp_sources")
-    wanted = (channel_id, goal_text, editorial_instructions, schedule_cron, timezone, canonical)
     if task:
         if task.tenant_id != tenant_id or task.created_by != created_by or task.status == "archived":
             raise material_error("MATERIAL_SCHEDULE_INVALID", "Choose a material task you manage in this workspace")
         current = (task.channel_id, task.goal_text, task.editorial_instructions, task.schedule_cron,
                    task.timezone, json.loads(task.task_config_json))
+        if settings.replace_task_id:
+            prior = current[-1].get("materials", {})
+            if not prior.get("source") or not isinstance(prior.get("request_key"), str):
+                raise material_error("MATERIAL_SOURCE_INVALID", "Choose an existing material source schedule")
+            canonical["materials"]["request_key"] = prior["request_key"]
+            if preserve_editorial_instructions:
+                editorial_instructions = task.editorial_instructions
+        wanted = (channel_id, goal_text, editorial_instructions, schedule_cron, timezone, canonical)
         if current == wanted:
             return task
         if not settings.replace_task_id or not current[-1].get("materials", {}).get("source") or task_hash(task) != settings.expected_hash:
@@ -248,7 +257,8 @@ def save_task(db, *, tenant_id, channel_id, goal_text, editorial_instructions, s
         task = AgentTaskOrm(id=task_id, tenant_id=tenant_id, channel_id=channel_id, mode=mode,
             max_candidates_per_run=1, autonomy_mode=autonomy_mode, created_by=created_by, status="active")
         db.add(task)
-    task.goal_text, task.editorial_instructions, task.schedule_cron, task.timezone = wanted[1:5]
+    task.goal_text, task.editorial_instructions = goal_text, editorial_instructions
+    task.schedule_cron, task.timezone = schedule_cron, timezone
     task.task_config_json = json.dumps(canonical)
     task.next_run_at = next_run_at_from_cron(schedule_cron, timezone=timezone) if task.status == "active" else None
     db.flush()

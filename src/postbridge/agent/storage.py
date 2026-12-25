@@ -73,6 +73,7 @@ def create_agent_task(
     content_item_id: str | None,
     task_config: dict,
     created_by: str | None,
+    preserve_material_instructions: bool = False,
 ) -> AgentTaskOrm:
     if mode == "video_autopilot":
         from postbridge.services.video_schedules import create_video_agent_task
@@ -84,7 +85,8 @@ def create_agent_task(
         return save_task(session, tenant_id=tenant_id, channel_id=channel_id, goal_text=goal_text,
             editorial_instructions=editorial_instructions, schedule_cron=schedule_cron, timezone=timezone or "UTC",
             config=task_config["materials"], created_by=created_by, mode=mode,
-            autonomy_mode=autonomy_mode, content_item_id=content_item_id)
+            autonomy_mode=autonomy_mode, content_item_id=content_item_id,
+            preserve_editorial_instructions=preserve_material_instructions)
     if "editorial_photo" in task_config:
         from postbridge.services.editorial_photo import EditorialPhotoPolicy, photo_error, selected_bridge
         if mode != "topic_scout" or not schedule_cron or not created_by or content_item_id:

@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react'
 import { useI18n } from '../i18n'
 import {
-  MATERIAL_RULES_VERSION, materialEditError, materialEditRequest, materialFieldLabel,
+  MATERIAL_RULES_VERSION, legacyMaterialFirstQuery, materialEditError, materialEditRequest, materialFieldLabel,
   materialRuleChoices, materialRuleLimits, materialSourceIds, usesMaterialYear,
 } from '../materialSchedule'
 import './MaterialSelectionRules.css'
@@ -59,10 +59,11 @@ function OrderedOptions({ title, labels, values, available, max, locked, ordered
   </fieldset>
 }
 
-export default function MaterialScheduleEditor({ task, capabilities, refreshing, save, reload, close }) {
+export default function MaterialScheduleEditor({ task, initialRules, capabilities, refreshing, save, reload, close }) {
   const { t } = useI18n()
   const source = task.task_config.materials.source
-  const originalRules = task.effective_material_rules || source.rules
+  const migrating = (task.effective_material_rules || source.rules)?.version !== MATERIAL_RULES_VERSION
+  const firstQuery = legacyMaterialFirstQuery(source, migrating)
   const [draft, setDraft] = useState(() => ({
     providers: materialSourceIds(source),
     min_frames: source.min_frames,
@@ -70,7 +71,7 @@ export default function MaterialScheduleEditor({ task, capabilities, refreshing,
     year_from: source.year_from ?? 1,
     year_to: source.year_to ?? 9999,
     first_year: source.first_year ?? '',
-    rules: { version: MATERIAL_RULES_VERSION, ...originalRules },
+    rules: initialRules,
   }))
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState(null)
@@ -78,7 +79,7 @@ export default function MaterialScheduleEditor({ task, capabilities, refreshing,
   const fieldLabel = key => materialFieldLabel(key, capabilities.field_labels, t)
   const sources = capabilities.sources
   const chosen = draft.providers.map(id => sources.find(entry => entry.id === id)).filter(Boolean)
-  const error = materialEditError(draft, chosen)
+  const error = Array.from(firstQuery).length > 120 ? 'firstQueryLimit' : materialEditError(draft, chosen)
   const blocked = saving || refreshing || saveError === 'conflict' || saveError === 'access'
 
   function change(updated) {
@@ -89,11 +90,13 @@ export default function MaterialScheduleEditor({ task, capabilities, refreshing,
   async function submit(event) {
     event.preventDefault()
     if (blocked || error) return
-    const signature = JSON.stringify(materialEditRequest(task, draft, chosen, ''))
-    if (attempt.current?.signature !== signature) {
-      attempt.current = { signature, key: 'material-ui:' + crypto.randomUUID() }
+    const body = materialEditRequest(task, draft, chosen)
+    const serialized = JSON.stringify(body)
+    if (saveError === 'retry' && attempt.current !== serialized) {
+      setSaveError('conflict')
+      return
     }
-    const body = materialEditRequest(task, draft, chosen, attempt.current.key)
+    attempt.current = serialized
     setSaving(true)
     setSaveError(null)
     try {
@@ -110,6 +113,7 @@ export default function MaterialScheduleEditor({ task, capabilities, refreshing,
 
   return <form className="material-schedule-editor" onSubmit={submit}
     aria-label={t('materialSelection.editor.title')}>
+    {migrating && <p>{t('materialSelection.editor.migration')}</p>}
     <OrderedOptions title={t('materialSelection.mcp.order')} values={draft.providers}
       available={sources.map(source => source.id)} max={4} locked={blocked}
       labels={id => sources.find(source => source.id === id)?.name || t('materialSelection.editor.unknownSource')}
@@ -131,7 +135,7 @@ export default function MaterialScheduleEditor({ task, capabilities, refreshing,
         </label>
       ))}
     </div>}
-    {!usesMaterialYear(draft.rules) && usesMaterialYear(originalRules) &&
+    {!usesMaterialYear(draft.rules) && usesMaterialYear(initialRules) &&
       (source.year_from > 1 || source.year_to < 9999 || source.first_year) &&
       <p>{t('materialSelection.editor.yearsCleared')}</p>}
     <div className="material-editor-numeric">

@@ -491,6 +491,7 @@ def create_service_agent_task(
         content_item_id=body.content_item_id,
         task_config=task_config,
         created_by=body.created_by,
+        preserve_material_instructions="editorial_instructions" not in body.model_fields_set,
     )
     session.commit()
     return {
