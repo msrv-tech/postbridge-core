@@ -58,6 +58,9 @@ def create_voice_variant(session, tenant_id: str, project_id: str, payload: Voic
     job = session.scalar(select(VideoProductionJobOrm).where(VideoProductionJobOrm.revision_id == source.id)) if source else None
     if not job or job.status != "succeeded":
         raise video_error("VIDEO_NOT_READY", "Choose a completed video version")
+    from postbridge.services.verified_materials import require_current_video_evidence
+
+    require_current_video_evidence((job.progress_json or {}).get("material_selection"))
     source_language = (source.production_options or {}).get("language", "ru")
     # Assets and text come from the immutable selected revision, not client URLs.
     scenes = [{key: value for key, value in scene.items() if key in VideoScene.model_fields and key not in {"speech_asset_id", "regenerate_image", "regenerate_video"}}
@@ -102,6 +105,10 @@ class LocalizedEpisode(LocalizedScript):
 
 
 def produce_speech(engine, *, scenes: list[dict], options: dict, directory: Path, on_stage) -> list[dict]:
+    from postbridge.services.verified_materials import is_verified, require_current_video_evidence, verified_copy
+
+    selection = engine.progress.get("material_selection")
+    require_current_video_evidence(selection)
     if engine.progress.get("speech_scenes"):
         return engine.progress["speech_scenes"]
     settings = get_settings()
@@ -109,17 +116,8 @@ def produce_speech(engine, *, scenes: list[dict], options: dict, directory: Path
         raise video_error("VIDEO_SPEECH_UNAVAILABLE", "Video speech generation was disabled")
     scenes = json.loads(json.dumps(scenes))
     publication = options.get("source_publication")
-    selection = engine.progress.get("material_selection")
-    subject = selection.get("subject") if selection else None
-    from postbridge.services.verified_materials import is_verified, verified_copy
-
     if options.get("translate_from") and is_verified(selection):
         scenes, publication = verified_copy(selection, options["language"], scenes)
-    elif subject and options.get("translate_from"):
-        from postbridge.services.material_object_copy import localized_object_scenes, object_publication
-
-        scenes = localized_object_scenes(subject, options["language"], scenes)
-        publication = object_publication(subject, options["language"])
     elif options.get("translate_from"):
         on_stage("translating")
         script_model = LocalizedEpisode if publication else LocalizedScript
@@ -252,7 +250,7 @@ def produce_speech(engine, *, scenes: list[dict], options: dict, directory: Path
                                           restore=restore, artifact_id=generated_id)
         duration = result["sample_count"] / 24000
         if result.get("too_long") or math.ceil(duration * FPS) / FPS > available:
-            if options.get("translate_from") and not shortened and not subject:
+            if options.get("translate_from") and not shortened and not is_verified(selection):
                 def parse_short(body):
                     value = LocalizedScene.model_validate_json(body["choices"][0]["message"]["content"])
                     if len(value.narration_text) >= len(text):

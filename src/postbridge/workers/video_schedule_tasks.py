@@ -143,7 +143,9 @@ def prepare_video_agent_run(run_id):
         db.commit()
         try:
             from postbridge.services.video_generation_mode import pin_run_mode, resolved_video_input
+            from postbridge.services.verified_materials import require_current_video_evidence
 
+            require_current_video_evidence(execution.input_snapshot.get("material_selection"))
             if execution.input_snapshot.get("media_generation_mode_required") and not execution.input_snapshot.get("media_generation"):
                 pin_run_mode(db, execution, token)
             if release_id := execution.input_snapshot.get("ready_buffer_release_id"):

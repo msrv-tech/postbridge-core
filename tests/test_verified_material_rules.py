@@ -193,23 +193,48 @@ def test_incompatible_source_is_rejected_during_schedule_save(ordinary):
     assert failed.value.code == "MATERIAL_SCHEDULE_INVALID"
 
 
-def test_verified_video_uses_same_approved_frame_for_both_locales(speech):
-    db, tenant, _, material, _, calls = speech
-    asset_id = material["media_asset_id"]
-    identifier, config = _configuration("objects")
-    candidate = EXAMPLES["synthetic-objects"]["search_result"]["candidates"][0]
-    [(record, _), _] = list(wire._candidate_records(identifier, candidate,
+@pytest.mark.parametrize(("profile", "date", "duration", "scene_count"), [
+    ("objects", "ca. 1880–1895", 10, 1),
+    ("objects", "ca. 1880–1895", 20, 5),
+    ("archive", "1936", 20, 5),
+])
+def test_verified_video_preserves_approved_frames_and_facts_in_both_locales(speech, profile, date, duration, scene_count):
+    from hashlib import sha256
+    import subprocess
+    from postbridge.models.domain import VideoProductionJobOrm
+    from postbridge.services.video_studio import store_video_material
+
+    db, tenant, _, material, directory, calls = speech
+    identifier, config = _configuration(profile)
+    fixture = EXAMPLES[f"synthetic-{profile}"]["search_result"]["candidates"][0]
+    record, _ = next(wire._candidate_records(identifier, fixture,
         materials.CatalogueScope(material_type="verified"), pytest.fail))
-    facts = materials.verified_materials.evidence_facts(record)
-    frame = {"asset_id": asset_id, "sha256": "f" * 64, "rights_evidence": record.rights_evidence,
-             "record_url": record.record_url, "credit": record.credit, "creator": record.creator, "license": record.license}
+    assets = [material["media_asset_id"]]
+    records = [record]
+    if profile == "archive":
+        second = directory / "annex.png"
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=240x240",
+                        "-frames:v", "1", "-threads", "1", str(second)], check=True, timeout=30)
+        assets.append(store_video_material(db, tenant, second)["media_asset_id"])
+        records.append(record.model_copy(update={"record_url": f"{record.record_url}-annex", "title": "Additional archival view"}))
+    frames, photos, originals = [], [], {}
+    for asset_id, fact in zip(assets, records, strict=True):
+        asset = db.get(MediaAssetOrm, asset_id)
+        path = directory / "storage" / asset.object_key
+        resource = path.read_bytes()
+        originals[path] = resource
+        digest = sha256(resource).hexdigest()
+        frames.append({"asset_id": asset_id, "sha256": digest, "rights_evidence": fact.rights_evidence,
+                       "record_url": fact.record_url, "credit": fact.credit, "creator": fact.creator, "license": fact.license})
+        photos.append((fact, resource, asset.content_type, digest))
     payload = materials.verified_materials.snapshot_data(materials.SelectionPolicy.model_validate(config).rules,
-        [frame], [(record, b"", "image/png", "f" * 64)], "published holdings")
+        frames, photos, "published holdings")
     selection = {"version": str(uuid4()), "source_task_id": str(uuid4()), "edition_key": "fixture",
-                 "topic": facts["title"], "frames": [frame], "verified_materials": payload}
+                 "topic": record.title, "frames": frames, "verified_materials": payload}
 
     create = VideoCreate(brief="Explain the verified record", request_key=str(uuid4()), mode="autopilot", language="ru",
-        duration_seconds=10, storyboard_scene_count=1, narration_enabled=True, scenes=[{"asset_id": asset_id}])
+        duration_seconds=duration, storyboard_scene_count=scene_count, narration_enabled=True,
+        scenes=[{"asset_id": asset} for asset in assets])
     project = create_project(db, tenant, create, material_selection=selection)
     video_tasks.process_video_job.run(project["current"]["job_id"])
     db.expire_all()
@@ -219,10 +244,15 @@ def test_verified_video_uses_same_approved_frame_for_both_locales(speech):
                                               ("en", "Date as recorded", english["current"])):
         assert result["status"] == "succeeded", result
         assert result["language"] == language
-        assert result["output_duration_seconds"] == pytest.approx(10, abs=0.15)
-        assert [scene["asset_id"] for scene in result["scenes"]] == [asset_id]
+        assert result["output_duration_seconds"] == pytest.approx(duration, abs=0.15)
+        assert [scene["asset_id"] for scene in result["scenes"]] == [assets[index % len(assets)]
+                                                                 for index in range(scene_count)]
+        assert db.get(VideoProductionJobOrm, result["job_id"]).progress_json["material_selection"] == selection
         caption = materials.publication_caption(selection, language, result["publication"]["description"])
-        assert localized_label in caption and "ca. 1880–1895" in caption and record.license in caption
+        assert localized_label in caption and date in caption and record.license in caption
+        for frame in frames:
+            assert frame["record_url"] in caption and frame["creator"] in caption
+    assert all(path.read_bytes() == raw for path, raw in originals.items())
     assert calls and all(path.endswith("/bounded/audio/generations") for path, _ in calls)
 
 

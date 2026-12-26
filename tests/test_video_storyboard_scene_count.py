@@ -242,40 +242,51 @@ def _verified_subject(asset):
     }
 
 
-@pytest.mark.parametrize(("duration", "scene_count"), [(10, 1), (20, 5)])
-def test_verified_subject_renders_exact_count_and_localizes_preserving_still(speech, duration, scene_count):
-    from postbridge.models.domain import MediaAssetOrm, VideoProductionJobOrm
+def test_legacy_subject_receipt_remains_readable_without_new_render(speech):
+    from postbridge.models.domain import VideoProductionJobOrm
     from postbridge.services.material_selections import publication_caption
+    from postbridge.services.video_speech import VoiceVariantRequest, create_voice_variant
 
-    db, tenant, _, material, directory, calls = speech
+    db, tenant, _, material, _, calls = speech
     asset_id = material["media_asset_id"]
-    path = directory / "storage" / db.get(MediaAssetOrm, asset_id).object_key
-    original_bytes = path.read_bytes()
     selection = _verified_subject(asset_id)
-    body = VideoCreate(brief="Explain the verified record", request_key=str(uuid4()), mode="autopilot",
-                       language="ru", duration_seconds=duration, storyboard_scene_count=scene_count,
-                       narration_enabled=True, scenes=[{"asset_id": asset_id}])
-    project = create_project(db, tenant, body, material_selection=selection)
-    video_tasks.process_video_job.run(project["current"]["job_id"])
+    body = VideoCreate(brief="Explain the stored record", request_key=str(uuid4()), mode="autopilot",
+                       duration_seconds=20, storyboard_scene_count=5, scenes=[{"asset_id": asset_id}])
+    with pytest.raises(PostbridgeError) as invalid:
+        create_project(db, tenant, body, material_selection=selection)
+    assert invalid.value.code == "VIDEO_MATERIAL_REVIEW_REQUIRED"
+    db.rollback()
+    # Build an already committed queued revision as it came from the previous release.
+    pending = create_project(db, tenant, body)
+    job = db.get(VideoProductionJobOrm, pending["current"]["job_id"])
+    job.progress_json = {**job.progress_json, "material_selection": selection}
+    db.commit()
+    video_tasks.process_video_job.run(job.id)
     db.expire_all()
-    original = get_project(db, tenant, project["id"])
-    english, _ = variant(speech, original, language="en")
-    for language, result in (("ru", original["current"]), ("en", english["current"])):
-        assert result["status"] == "succeeded", result
-        assert result["language"] == language
-        assert result["output_duration_seconds"] == pytest.approx(duration, abs=0.15)
-        assert [scene["asset_id"] for scene in result["scenes"]] == [asset_id] * scene_count
-        assert sum(scene["duration_seconds"] for scene in result["scenes"]) == duration
-        assert all(scene["speech_asset_id"] for scene in result["scenes"])
-        receipt = db.get(VideoProductionJobOrm, result["job_id"]).progress_json
-        assert receipt["material_selection"] == selection
-        description = result["publication"]["description"]
-        assert "1915" in description and "Fixture maker" in description
-        assert ("Датировка по каталогу" if language == "ru" else "Catalogue date") in description
-        caption = publication_caption(receipt["material_selection"], language, description)
-        assert "CC0" in caption and selection["frames"][0]["record_url"] in caption
-    assert path.read_bytes() == original_bytes
-    assert calls and all(path.endswith("/bounded/audio/generations") for path, _ in calls)
+    assert db.get(VideoProductionJobOrm, job.id).progress_json["material_selection"] == selection
+    assert get_project(db, tenant, pending["id"])["current"]["error_code"] == "VIDEO_MATERIAL_REVIEW_REQUIRED"
+    assert not calls
+
+    # Legacy publication bytes and evidence are still readable before a new editing request.
+    original = create_project(db, tenant, VideoCreate(brief="Stored video", request_key=str(uuid4()), scenes=[
+        {"asset_id": asset_id, "duration_seconds": 2}]))
+    video_tasks.process_video_job.run(original["current"]["job_id"])
+    db.expire_all()
+    historic = db.get(VideoProductionJobOrm, original["current"]["job_id"])
+    assert historic.status == "succeeded"
+    historic.progress_json = {**historic.progress_json, "material_selection": selection,
+                              "publication": {"title": "Original title", "description": "Original catalogue facts"}}
+    db.commit()
+    current = get_project(db, tenant, original["id"])["current"]
+    assert current["output_asset_id"] and current["publication"]["title"] == "Original title"
+    credits = publication_caption(selection, "en", current["publication"]["description"])
+    for field in ("creator", "credit", "license", "record_url"):
+        assert selection["frames"][0][field] in credits
+    with pytest.raises(PostbridgeError) as invalid:
+        create_voice_variant(db, tenant, original["id"], VoiceVariantRequest(request_key=str(uuid4()),
+            expected_version=1, source_version=1, language="en"))
+    assert invalid.value.code == "VIDEO_MATERIAL_REVIEW_REQUIRED"
+    assert not calls
 
 
 def test_two_verified_stills_reuse_order_for_a_different_editorial_project(tmp_path):
@@ -317,20 +328,26 @@ def test_two_verified_stills_reuse_order_for_a_different_editorial_project(tmp_p
     assert engine.progress["publication"]["title"] == "Greenhouse, 1974"
 
 
-@pytest.mark.parametrize("reason", ["would_drop_still", "foreign_still", "foreign_subject", "impossible_duration"])
+@pytest.mark.parametrize("reason", ["would_drop_still", "foreign_still", "foreign_facts", "impossible_duration"])
 def test_impossible_verified_still_plan_is_rejected_before_materialization(tmp_path, reason):
     asset = str(uuid4())
     second = str(uuid4())
-    bundle = _verified_subject(asset)
+    bundle = {
+        "frames": [{"asset_id": asset, "sha256": "a" * 64, "rights_evidence": {"license": "CC0"}}],
+        "verified_materials": {"version": "verified_materials.v2", "frame_facts": [
+            {"asset_id": asset, "facts": {"title": "Stoneware vessel"}},
+        ]},
+    }
     allowed = [asset]
     duration = 10
     if reason == "would_drop_still":
         bundle["frames"].append({**bundle["frames"][0], "asset_id": second})
+        bundle["verified_materials"]["frame_facts"].append({"asset_id": second, "facts": {"title": "Another vessel"}})
         allowed.append(second)
     elif reason == "foreign_still":
         allowed = [second]
-    elif reason == "foreign_subject":
-        bundle["frames"][0]["subject_id"] = "different"
+    elif reason == "foreign_facts":
+        bundle["verified_materials"]["frame_facts"][0]["asset_id"] = second
     else:
         duration = 16
     engine = object.__new__(video_autopilot.VideoAutopilot)
@@ -341,4 +358,4 @@ def test_impossible_verified_still_plan_is_rejected_before_materialization(tmp_p
         engine.produce(brief="Verified record", options={"storyboard_scene_count": 1, "language": "en",
             "duration_seconds": duration, "style": ""}, input_scenes=[{"asset_id": item} for item in allowed],
             directory=tmp_path, on_stage=lambda _: None)
-    assert error.value.code == "VIDEO_AI_INVALID_STORYBOARD"
+    assert error.value.code == ("MATERIAL_NOT_READY" if reason == "foreign_facts" else "VIDEO_AI_INVALID_STORYBOARD")

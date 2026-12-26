@@ -111,6 +111,17 @@ def is_verified(bundle):
     return (bundle.get("verified_materials") or {}).get("version") == SNAPSHOT if bundle else False
 
 
+def has_retired_video_source(bundle):
+    """Recognize preserved legacy metadata without treating it as executable input."""
+    return bool(bundle and bundle.get("subject") and not is_verified(bundle))
+
+
+def require_current_video_evidence(bundle):
+    if has_retired_video_source(bundle):
+        raise ValidationError(code="VIDEO_MATERIAL_REVIEW_REQUIRED",
+                              message="Choose a new selection with verified material evidence")
+
+
 def snapshot_data(rules, frames, photos, theme):
     facts = [evidence_facts(record) for record, _, _, _ in photos]
     return {

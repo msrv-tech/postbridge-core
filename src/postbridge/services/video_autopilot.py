@@ -121,12 +121,12 @@ def require_storyboard_scene_count(scenes, expected_count):
 
 
 
-def compose_verified_stills(asset_ids, allowed, duration, *, scene_count=None, minimum_scenes=1):
+def compose_verified_stills(asset_ids, allowed, duration, *, scene_count=None):
     """Use every approved still in order before cycling back through the same sources."""
     if not asset_ids or any(not asset_id or asset_id not in allowed for asset_id in asset_ids):
         raise video_error("VIDEO_AI_INVALID_STORYBOARD", "The storyboard requires available verified stills")
     count = (scene_count if scene_count is not None
-             else max(len(asset_ids), minimum_scenes, math.ceil(duration / MAX_SCENE_SECONDS)))
+             else max(len(asset_ids), math.ceil(duration / MAX_SCENE_SECONDS)))
     if count < len(asset_ids):
         raise video_error("VIDEO_AI_INVALID_STORYBOARD", "The storyboard count cannot include every verified still")
     if not 1 <= count <= MAX_STORYBOARD_SCENES or not count <= duration <= count * MAX_SCENE_SECONDS:
@@ -338,6 +338,10 @@ class VideoAutopilot:
         return {"asset_id": material["media_asset_id"]}
 
     def produce(self, *, brief: str, options: dict, input_scenes: list[dict], directory: Path, on_stage) -> list[dict]:
+        from postbridge.services.verified_materials import is_verified, require_current_video_evidence, verified_copy
+
+        selection = self.progress.get("material_selection")
+        require_current_video_evidence(selection)
         scene_count = options.get("storyboard_scene_count")
         if self.progress.get("scenes"):
             require_storyboard_scene_count(self.progress["scenes"], scene_count)
@@ -347,9 +351,6 @@ class VideoAutopilot:
         from postbridge.services.video_media import analysis_frames
         from postbridge.infrastructure.media_storage import copy_media_object_to_file
         context = []
-        selection = self.progress.get("material_selection")
-        from postbridge.services.verified_materials import is_verified, verified_copy
-
         if is_verified(selection):
             on_stage("storyboard")
             timeline = compose_verified_stills(
@@ -357,22 +358,6 @@ class VideoAutopilot:
                 scene_count=scene_count,
             )
             scenes, self.progress["publication"] = verified_copy(selection, options["language"], timeline)
-            return self.materialize(scenes, options=options, directory=directory, on_stage=on_stage)
-        if selection and (subject := selection.get("subject")):
-            from postbridge.services.material_object_copy import (
-                localized_object_scenes, object_publication, verified_object_still_ids,
-            )
-
-            on_stage("storyboard")
-            # Preserve the three-part default for legacy snapshots using this copy adapter.
-            timeline = compose_verified_stills(
-                verified_object_still_ids(selection), allowed, options["duration_seconds"],
-                scene_count=scene_count, minimum_scenes=3,
-            )
-            scenes = [{**scene, "motion": "zoom_in" if index else "none", "transition": "cut"}
-                      for index, scene in enumerate(timeline)]
-            self.progress["publication"] = object_publication(subject, options["language"])
-            scenes = localized_object_scenes(subject, options["language"], scenes)
             return self.materialize(scenes, options=options, directory=directory, on_stage=on_stage)
         for asset_id in sorted(allowed - {None}) if not selection else ():
             on_stage("analyzing_materials")

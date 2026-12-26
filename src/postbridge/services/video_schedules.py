@@ -298,7 +298,7 @@ def enqueue_video_agent_run(session, *, tenant_id, task_id, occurrence_key=None,
         from postbridge.domain.errors import PostbridgeError
         from postbridge.services.material_selections import claim
         try:
-            selection = claim(session, tenant_id, config.material_source_task_id, task.id, run.id)
+            selection = claim(session, tenant_id, config.material_source_task_id, task.id, run.id, for_video=True)
             production["scenes"] = [{"asset_id": frame["asset_id"], "duration_seconds": 5, "caption": ""}
                                     for frame in selection["frames"]]
         except PostbridgeError as exc:

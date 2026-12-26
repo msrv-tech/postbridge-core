@@ -318,7 +318,7 @@ def _ready(db, tenant_id, source_task_id):
         AgentRunOrm.status == "completed")
 
 
-def claim(db, tenant_id, source_task_id, task_id, run_id):
+def claim(db, tenant_id, source_task_id, task_id, run_id, *, for_video=False):
     previous = db.get(MaterialSelectionUseOrm, run_id)
     if previous:
         selected = db.get(MaterialSelectionOrm, previous.selection_id)
@@ -350,7 +350,8 @@ def claim(db, tenant_id, source_task_id, task_id, run_id):
             raise material_error("MATERIAL_NOT_READY", "The material selection settings changed")
     for selection in db.scalars(ready.order_by(AgentRunOrm.completed_at, MaterialSelectionOrm.id)
                                 .execution_options(populate_existing=True)):
-        if selection.snapshot.get("source_revision") != revision or selection.snapshot.get("buffer_search"):
+        if (selection.snapshot.get("source_revision") != revision or selection.snapshot.get("buffer_search")
+                or (for_video and verified_materials.has_retired_video_source(selection.snapshot))):
             continue
         frames = selection.snapshot["frames"]
         ids = {frame["asset_id"] for frame in frames}

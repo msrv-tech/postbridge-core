@@ -378,6 +378,9 @@ def create_project(session: Session, tenant_id: str, payload: VideoCreate, *, ag
     if row:
         _check_replay(session, row, payload)
         return project_by_request(session, tenant_id, payload.request_key)
+    from postbridge.services.verified_materials import require_current_video_evidence
+
+    require_current_video_evidence(material_selection)
     row = VideoProjectOrm(id=str(uuid4()), tenant_id=tenant_id, brief=payload.brief,
                           request_key=payload.request_key, current_version=1)
     try:
