@@ -74,13 +74,18 @@ class OpenCollections:
         return nullcontext(materials.CATALOGUES[name](self, scope))
 
 
-@pytest.mark.parametrize("profile", ["archival", "object"])
-def test_rules_on_normal_replenishment_and_two_localized_video_editions(speech, publication, monkeypatch, profile):
+@pytest.mark.parametrize(
+    ("profile", "met_available"),
+    [("archival", False), ("object", False), ("object", True)],
+    ids=["archival-two-localized-editions", "legacy-cleveland-fallback", "legacy-met"],
+)
+def test_rules_on_normal_replenishment_and_video_admission(speech, publication, monkeypatch, profile, met_available):
     db, tenant, _, _, channels = publication
     factory = video_tasks.SESSION_LOCAL
     monkeypatch.setattr(video_batch_tasks, "SESSION_LOCAL", factory)
     monkeypatch.setattr(video_schedule_tasks, "SESSION_LOCAL", factory)
     collections = OpenCollections()
+    collections.met_available = met_available
     monkeypatch.setattr(materials, "open_catalogue", collections.open)
     first, second = [video_bridge(db, tenant, channel) for channel in channels]
     second.source_channel_id = first.source_channel_id
@@ -93,7 +98,7 @@ def test_rules_on_normal_replenishment_and_two_localized_video_editions(speech, 
         source = task(db, tenant, first.source_channel_id, config={"materials": {"request_key": str(uuid4()),
             "source": {"providers": ["the_met", "cleveland_art"], "queries": ["sculpture"], "rules": OBJECT_RULES}}})
         probes = [{"source_id": key, "query": "sculpture"} for key in ("the_met", "cleveland_art")]
-        expected_dates = ["1672–1675", "ca. 330–320 BCE"]
+        expected_dates = ["ca. 330–320 BCE"] if met_available else ["1672–1675"]
     else:
         source = selector(db, tenant, first.source_channel_id, provider="the_met",
                           queries=["garden", "station"], place="Paris")
@@ -118,8 +123,8 @@ def test_rules_on_normal_replenishment_and_two_localized_video_editions(speech, 
     gateway = video_autopilot.gateway_json
 
     def fake_gateway(path, body, correlation):
+        assert profile == "archival", "The retired input must never reach generation"
         if path.endswith("/completions"):
-            assert profile == "archival", "A verified object uses only source facts"
             ctx = json.loads(body["messages"][-1]["content"])
             order = ctx.get("required_asset_order")
             if order:
@@ -159,26 +164,39 @@ def test_rules_on_normal_replenishment_and_two_localized_video_editions(speech, 
             ReadyReleaseOrm.task_id == schedule_id, ReadyReleaseOrm.status == "preparing"))
         assert release, status["last_shortage"]
         run_id = release.issue["production_receipt"]["run_id"]
-        subtitle_count = len(commands)
-        _run_video(factory, tenant, run_id)
-        db.expire_all()
         execution = db.get(VideoAgentExecutionOrm, run_id)
         bundle = execution.input_snapshot["material_selection"]
         assert bundle["edition_key"] not in selection_ids
         selection_ids.add(bundle["edition_key"])
         if profile == "object":
             subject = bundle["subject"]
-            assert subject["date"] == ({"text": date, "start_year": 1672, "end_year": 1675, "precision": "range"}
-                if episode == 0 else {"text": date, "start_year": -330, "end_year": -320, "precision": "approximate"})
-            assert subject["id"] == ("cleveland_art:102" if episode == 0 else "the_met:101")
-            assert all(frame["subject_id"] == subject["id"] and frame["rights_evidence"] for frame in bundle["frames"])
-            if episode == 0:
+            if met_available:
+                assert subject["id"] == "the_met:101"
+                assert subject["date"] == {"text": date, "start_year": -330, "end_year": -320, "precision": "approximate"}
+            else:
+                assert subject["id"] == "cleveland_art:102"
+                assert subject["date"] == {"text": date, "start_year": 1672, "end_year": 1675, "precision": "range"}
                 source_run = db.get(AgentRunOrm, bundle["version"])
                 attempts = json.loads(source_run.trace_json)["result"]["catalogue_attempts"]
                 assert [entry["status"] for entry in attempts] == ["MATERIAL_CATALOG_UNAVAILABLE", "ready"]
                 assert attempts[1]["rejections"] == {"MATERIAL_FACTS_UNVERIFIED": 1, "MATERIAL_IMAGE_RIGHTS_UNVERIFIED": 1}
-        else:
-            assert bundle["year"] == int(date) and bundle["place"] == "Paris" and "subject" not in bundle
+            assert all(frame["subject_id"] == subject["id"] and frame["rights_evidence"] for frame in bundle["frames"])
+            assert "verified_materials" not in bundle
+            job_count = select(func.count()).select_from(VideoProductionJobOrm).where(VideoProductionJobOrm.tenant_id == tenant)
+            jobs_before = db.scalar(job_count)
+            video_schedule_tasks.prepare_video_agent_run.run(run_id)
+            db.expire_all()
+            run = db.get(AgentRunOrm, run_id)
+            assert (run.status, run.error_code) == ("failed", "VIDEO_MATERIAL_REVIEW_REQUIRED")
+            assert execution.batch_id is None and execution.project_id is None
+            assert db.scalar(job_count) == jobs_before
+            assert db.scalar(select(func.count()).select_from(PublicationTargetOrm)) == 0
+            assert len(collections.downloads) == 1
+            return
+        assert bundle["year"] == int(date) and bundle["place"] == "Paris" and "subject" not in bundle
+        subtitle_count = len(commands)
+        _run_video(factory, tenant, run_id)
+        db.expire_all()
         revisions = execution_revisions(db, execution)
         assert len(revisions) == 2
         for revision in revisions:
@@ -198,15 +216,13 @@ def test_rules_on_normal_replenishment_and_two_localized_video_editions(speech, 
             assert ("Сделано в Postbridge" if content.language == "ru" else "Made with Postbridge") in content.body_markdown
             assert all(frame["record_url"] in content.body_markdown for frame in bundle["frames"])
         if episode == 0:
-            collections.met_available = True
-            if profile == "archival":
-                # Seed the existing index with a different second topic and the current first drafts.
-                create_candidate(db, source, "Station 1", status="proposed", model="active-index", vector=[0.0, 1.0])
-                for content in contents:
-                    upsert_content_embedding(db, tenant_id=tenant, channel_id=source.channel_id, entity_type="content_item",
-                        entity_id=content.id, model_name="active-index", vector=[1.0, 0.0],
-                        text_hash=fingerprint_text(f"{content.title}\n{content.body_markdown}"))
-                db.commit()
+            # Seed the existing index with a different second topic and the current first drafts.
+            create_candidate(db, source, "Station 1", status="proposed", model="active-index", vector=[0.0, 1.0])
+            for content in contents:
+                upsert_content_embedding(db, tenant_id=tenant, channel_id=source.channel_id, entity_type="content_item",
+                    entity_id=content.id, model_name="active-index", vector=[1.0, 0.0],
+                    text_hash=fingerprint_text(f"{content.title}\n{content.body_markdown}"))
+            db.commit()
 
     instant += timedelta(minutes=5)
     _cycle(factory, tenant, schedule_id, instant)
@@ -215,10 +231,7 @@ def test_rules_on_normal_replenishment_and_two_localized_video_editions(speech, 
     assert buffer.status(db, tenant, schedule_id)["issues_ready"] == 2
     assert db.scalar(select(func.count()).select_from(AgentRunOrm).where(AgentRunOrm.agent_task_id == schedule_id)) == 2
     assert db.scalar(select(func.count()).select_from(PublicationTargetOrm)) == 0
-    if profile == "object":
-        assert len(collections.downloads) == 2
-    else:
-        assert collections.photos.queries == ["garden", "garden", "station"]
+    assert collections.photos.queries == ["garden", "garden", "station"]
 
 
 def test_stale_material_review_returns_conflict():
