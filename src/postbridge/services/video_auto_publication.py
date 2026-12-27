@@ -5,12 +5,13 @@ from types import SimpleNamespace
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 from sqlalchemy import select
 
 from postbridge.models.domain import (AgentTaskOrm, AgentRunOrm, VideoAgentExecutionOrm, VideoBatchItemOrm,
     VideoBatchOrm, VideoRevisionOrm, VideoProjectOrm, VideoPostDraftOrm, VideoProductionJobOrm)
 from postbridge.services.video_media import video_error
+from postbridge.services.publication_copy import PublicationCopy
 from postbridge.services.video_bridges import reviewed_bridges
 from postbridge.services.video_post_drafts import PrepareVideoPost, prepare_post_draft
 from postbridge.services.video_publication import ApproveVideoPublication, publication_view, approve_publication, approval_for_content
@@ -23,6 +24,15 @@ class AutoPublicationPolicy(BaseModel):
     expected_bridges: dict[str, str]
     caption: str = Field(min_length=1, max_length=1024)
     language_bridge_ids: dict[Literal["ru", "en"], list[str]] = Field(default_factory=dict)
+    publication_copy: PublicationCopy | None = Field(default=None, alias="copy")
+
+    @model_serializer(mode="wrap")
+    def omitted_copy(self, serialize):
+        body = serialize(self)
+        copy = body.pop("publication_copy", body.pop("copy", None))
+        if copy is not None:
+            body["copy"] = copy
+        return body
 
     @model_validator(mode="after")
     def reviewed(self):
@@ -90,22 +100,31 @@ def execution(db, tenant_id, run_id):
     return value
 
 
-def episode_copy(db, revision, attribution):
+def episode_copy(db, revision, attribution, copy=None):
     job = db.scalar(select(VideoProductionJobOrm).where(VideoProductionJobOrm.revision_id == revision.id))
     progress = (job.progress_json or {}) if job else {}
     publication = progress.get("publication")
+    language = (revision.production_options or {}).get("language", "ru")
     if progress.get("material_selection"):
         from postbridge.services.material_selections import publication_caption
         from postbridge.services.video_frame_sources import completed_frame_sources
         if not publication:
             raise video_error("VIDEO_PUBLIC_COPY_MISSING", "Wait for the localized title and description for this selection")
-        language = (revision.production_options or {}).get("language", "ru")
         frames = completed_frame_sources(revision, progress)
         if frames:
-            return publication["title"], publication_caption({**progress["material_selection"], "frames": frames}, language, publication["description"], attribution)
-    if not publication:
-        return None, attribution
-    return publication["title"], f"{publication['description']}\n\n{attribution}"
+            bundle = {**progress["material_selection"], "frames": frames}
+            title, description = publication["title"], publication["description"]
+            baseline = publication_caption(bundle, language, description, attribution)
+            if copy:
+                description = "\n\n".join(filter(None, [description, *copy.additions(language, baseline)]))
+                return copy.title_for(title, language), publication_caption(bundle, language, description, attribution)
+            return title, baseline
+    title = publication["title"] if publication else None
+    description = f"{publication['description']}\n\n{attribution}" if publication else attribution
+    if copy:
+        return copy.title_for(title, language), "\n\n".join(
+            filter(None, [description, *copy.additions(language, description)]))
+    return title, description
 
 
 def prepare_auto_posts(db, tenant_id, run_id):
@@ -115,7 +134,7 @@ def prepare_auto_posts(db, tenant_id, run_id):
     result = []
     for revision in revisions:
         project = db.get(VideoProjectOrm, revision.project_id)
-        title, description = episode_copy(db, revision, policy.caption)
+        title, description = episode_copy(db, revision, policy.caption, policy.publication_copy)
         post = prepare_post_draft(db, tenant_id, project.id, PrepareVideoPost(expected_version=project.current_version,
             source_version=revision.version, caption=description), automatic_title=title)
         result.append({'content_item_id': post['content_item_id'], 'approved': bool(approval_for_content(db, post['content_item_id']))})
@@ -135,7 +154,7 @@ def auto_approval(db, tenant_id, run_id, content_id, *, lock=False):
         raise video_error('VIDEO_POST_NOT_FOUND', 'The post is not an output of this schedule occurrence')
     view = publication_view(db, tenant_id, content_id)
     revision = next(r for r in revisions if r.id == receipt.revision_id)
-    title, description = episode_copy(db, revision, policy.caption)
+    title, description = episode_copy(db, revision, policy.caption, policy.publication_copy)
     expected_text = f"{title}\n\n{description}" if title else description
     if view['snapshot']['text'] != expected_text:
         raise video_error('VIDEO_APPROVAL_CONFLICT', 'A post was edited after automatic publication was configured')

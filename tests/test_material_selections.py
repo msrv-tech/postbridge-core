@@ -300,6 +300,7 @@ def test_two_editions_use_frozen_frames_and_deliver_four_localized_shorts(speech
 
     monkeypatch.setattr(video_autopilot, "gateway_json", gateway)
     sent = []
+    saved_posts = {}
 
     class FakePublisher:
         def publish_video(self, channel, post, creds, context):
@@ -360,9 +361,14 @@ def test_two_editions_use_frozen_frames_and_deliver_four_localized_shorts(speech
             assert target.external_post_id and target.status == "published"
             publications[content.language] = sent[-1]
             assert all(frame["record_url"] in content.body_markdown for frame in bundle["frames"])
+            saved_posts[cid] = content.body_markdown
         assert publications["ru"][0] == channels[0].external_id and publications["en"][0] == channels[1].external_id
-        assert "Сделано в Postbridge" in publications["ru"][1].text
-        assert "Made with Postbridge" in publications["en"][1].text
+        assert all("Postbridge" not in delivery.text for _, delivery in publications.values())
+        assert all("City archive profile" in delivery.text for _, delivery in publications.values())
+        for content_id, original in saved_posts.items():
+            existing = db.get(ContentItemOrm, content_id)
+            db.refresh(existing)
+            assert existing.body_markdown == original
         assert publications["ru"][1].video_title != publications["en"][1].video_title
     assert len(sent) == 4 and len(storyboards) == 3 and len(translations) == 2
     assert catalogue.queries == ["walking path", "rail exhibition", "unavailable", "market"]

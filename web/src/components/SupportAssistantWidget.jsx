@@ -1,3 +1,4 @@
+import VideoScheduleBranding from './VideoScheduleBranding'
 import PlatformLogo from './PlatformLogo'
 import MaterialSelectionRules from './MaterialSelectionRules'
 import { MATERIAL_RULES_VERSION } from '../materialSchedule'
@@ -521,6 +522,8 @@ export default function SupportAssistantWidget({ workspaceId }) {
               <p>{t('videoSchedule.agentOutput', { count: answer.video_action.summary.count || 1, language: t(`videoVoice.language.${answer.video_action.summary.language || 'ru'}`) })}</p>
               {answer.video_action.summary.variants?.map((v, i) => <p key={i}>{t(`videoVoice.language.${v.language}`)} · {v.voice} · {t(`videoVoice.style.${v.voice_style}`)}</p>)}
               {answer.video_action.summary.voice && <p>{answer.video_action.summary.voice} · {answer.video_action.summary.duration_seconds} s</p>}
+              <VideoScheduleBranding copy={answer.video_action.summary.publication_copy}
+                outro={answer.video_action.summary.outro} sceneCount={answer.video_action.summary.storyboard_scene_count} />
               {answer.video_action.summary.material_source && <p>{t('materialSelection.source', { source: answer.video_action.summary.material_source })}</p>}
               {answer.video_action.summary.material_folder != null && <p>{t('videoSchedule.agentFolder', { folder: answer.video_action.summary.material_folder || t('videoLibrary.noFolder'), count: answer.video_action.summary.material_limit })}</p>}
               {answer.video_action.summary.destinations?.length ? <>

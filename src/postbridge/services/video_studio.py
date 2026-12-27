@@ -20,7 +20,7 @@ from postbridge.services.video_frame_sources import resolve_frame_sources, saved
 from postbridge.services.video_generation_profiles import (
     GOOGLE_IMAGE, GOOGLE_SPEECH, GOOGLE_VOICES, GenerationProfile, generation_profiles, require_generation_profile,
 )
-from postbridge.services.video_media import HEIGHT, WIDTH, MAX_DURATION, MAX_SCENES, MAX_UPLOAD_BYTES, SceneEffect, inspect_media, video_error
+from postbridge.services.video_media import HEIGHT, WIDTH, MAX_DURATION, MAX_SCENES, MAX_UPLOAD_BYTES, SceneEffect, VideoOutro, inspect_media, video_error
 
 
 MAX_STORYBOARD_SCENES = 6
@@ -74,6 +74,7 @@ class VideoCreate(BaseModel):
     template: Literal["problem_solution", "product_demo", "tutorial"] | None = None
     brand_name: str | None = Field(default=None, max_length=80)
     brand_color: str | None = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
+    outro: VideoOutro | None = Field(default=None, exclude_if=lambda value: value is None)
     narration_enabled: bool = False
     voice: Literal["Kore", "Charon", "Puck"] = "Kore"
     voice_style: Literal["neutral", "warm", "energetic"] = "neutral"
@@ -93,8 +94,16 @@ class VideoCreate(BaseModel):
             raise ValueError("Scene IDs must be unique")
         if self.narration_enabled and self.mode == "manual" and not self.scenes:
             raise PydanticCustomError("video_speech_needs_scenes", "Narration requires video scenes")
-        if sum(s.duration_seconds for s in self.scenes) > MAX_DURATION:
+        scene_seconds = sum(s.duration_seconds for s in self.scenes)
+        if scene_seconds > MAX_DURATION:
             raise PydanticCustomError("video_duration_limit", "Maximum video duration is {maximum} seconds", {"maximum": MAX_DURATION})
+        if self.outro:
+            if not self.outro.localized_text(self.language):
+                raise ValueError("Provide outro text for the video's language")
+            planned_seconds = self.duration_seconds if self.mode == "autopilot" else scene_seconds
+            if not self.outro.fits(planned_seconds):
+                raise PydanticCustomError("video_outro_duration_limit", "Leave room for the outro within {maximum} seconds",
+                                          {"maximum": MAX_DURATION})
         profile = self.generation_profile
         if profile and profile.image and (self.generated_visuals == "video" or any(
                 scene.regenerate_video or not scene.asset_id and scene.generation_kind == "video" for scene in self.scenes)):
@@ -123,7 +132,7 @@ def capabilities(*, check_gateway=False) -> dict:
                 "veo-3.1-fast-generate-001", "veo-3.1-fast-generate-001:720p"}),
             "speech_languages": ["ru", "en"], "speech_voices": list(GOOGLE_VOICES),
             "max_upload_bytes": MAX_UPLOAD_BYTES, "max_scenes": MAX_SCENES, "max_duration_seconds": MAX_DURATION,
-            "width": WIDTH, "height": HEIGHT, "supports_schedules": bool(settings.video_studio_enabled and
+            "width": WIDTH, "height": HEIGHT, "outro_supported": True, "publication_copy_supported": True, "supports_schedules": bool(settings.video_studio_enabled and
                 (settings.postbridge_app_mode == "selfhost" or settings.saas_base_url and settings.status_event_webhook_token))}
 
 
@@ -244,6 +253,7 @@ def project_payload(session: Session, project: VideoProjectOrm) -> dict:
                           "analyses": {key.split(":", 1)[1]: step.get("result") for key, step in progress.get("steps", {}).items()
                               if key.startswith("analysis:") and step.get("state") == "done"}},
                       **{key: (revision.production_options or {}).get(key) for key in ("template", "brand_name", "brand_color")},
+                      **({"outro": revision.production_options["outro"]} if (revision.production_options or {}).get("outro") else {}),
                       "created_at": revision.created_at, "mode": (revision.production_options or {}).get("mode", "manual"),
                       **({"generation_profile": revision.production_options["generation_profile"]}
                          if (revision.production_options or {}).get("generation_profile") else {}),
@@ -302,6 +312,8 @@ def production_options(payload) -> dict:
         options.update(narration_enabled=payload.narration_enabled, voice=payload.voice, voice_style=payload.voice_style)
     options.update({key: getattr(payload, key) for key in ("template", "brand_name", "brand_color", "storyboard_scene_count")
                     if getattr(payload, key) is not None})
+    if payload.outro:
+        options["outro"] = payload.outro.model_dump()
     return options
 
 

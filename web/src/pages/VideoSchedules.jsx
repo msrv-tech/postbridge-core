@@ -10,6 +10,7 @@ import { isSelfhostMode } from '../adapters/runtime'
 import { listVideoSchedules, updateVideoScheduleFunding } from '../adapters/video'
 import { listAgentRuns, pauseAgentTask } from '../adapters/agent'
 import VideoSchedulesManual from './VideoSchedulesManual'
+import VideoScheduleBranding from '../components/VideoScheduleBranding'
 import './VideoStudio.css'
 
 export default function VideoSchedules() {
@@ -20,6 +21,7 @@ function HostedVideoSchedules() {
   const { workspaceId } = useParams()
   const [query] = useSearchParams()
   const { user } = useAuth()
+  const actorId = user?.user_id || user?.id
   const { t, locale } = useI18n()
   const navigate = useNavigate()
   const [tasks, setTasks] = useState([]), [runs, setRuns] = useState([])
@@ -98,6 +100,10 @@ function HostedVideoSchedules() {
           <p className="muted">{t('videoSchedule.nextRun', { date: date(task.next_run_at) })}</p>
           {task.task_config?.material_source_task_id && <p><Link to={`/workspaces/${workspaceId}/agents/topic-scout?task=${task.task_config.material_source_task_id}`}>{t('materialSelection.schedule')}</Link></p>}
           {task.task_config?.auto_publication && <p>{t('videoAuto.activePolicy')}</p>}
+          <VideoScheduleBranding
+            copy={task.task_config?.auto_publication?.copy ?? undefined}
+            outro={task.task_config?.video?.outro ?? undefined}
+            sceneCount={task.task_config?.video?.storyboard_scene_count} />
           {task.budget && <ScheduleBudget task={task} workspaceId={workspaceId} onChange={(budget) => {
             if (context.current === workspaceId) setTasks((old) => old.map((item) => item.id === task.id ? { ...item, budget } : item))
           }} />}
@@ -105,7 +111,8 @@ function HostedVideoSchedules() {
             key={JSON.stringify([workspaceId, user?.user_id || user?.id, task.id])} workspaceId={workspaceId}
             task={task} user={user} kind="video" runs={runs} />}
           {task.status !== 'archived' && <div className="inline-actions">
-            <button className="btn btn-secondary" onClick={() => { setEditing(task); setQuestion(''); field.current?.focus(); field.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }}>{t('videoSchedule.agentEdit')}</button>
+            {(!task.created_by || task.created_by === actorId) &&
+              <button className="btn btn-secondary" onClick={() => { setEditing(task); setQuestion(''); field.current?.focus(); field.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }}>{t('videoSchedule.agentEdit')}</button>}
             {task.status === 'active' && <button className="btn btn-secondary" disabled={busy} onClick={() => pause(task)}>{t('videoSchedule.pause')}</button>}
           </div>}
           <ul>{runs.filter((run) => run.agent_task_id === task.id).slice(0, 10).map((run) => <li key={run.id}>

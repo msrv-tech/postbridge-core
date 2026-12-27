@@ -15,9 +15,16 @@ import { getAllTimezoneSelectOptions } from '../timezoneOptions'
 import './VideoStudio.css'
 import VideoMaterialPicker from '../components/VideoMaterialPicker'
 import VideoVariantChoices from '../components/VideoVariantChoices'
+import VideoScheduleBranding, {
+  outroPayload, outroValid, PublicationCopyFields, publicationCopyPayload, publicationCopyValid, VideoOutroFields,
+} from '../components/VideoScheduleBranding'
 
 import { videoSceneInput as sceneInput } from '../videoSceneInput'
 const activeRun = (run) => ['queued', 'running'].includes(run.status)
+const sourceTemplate = (video) => Object.fromEntries(
+  ['template', 'brand_name', 'brand_color', 'storyboard_scene_count', 'generation_profile']
+    .filter((key) => video[key] != null).map((key) => [key, video[key]]),
+)
 
 export default function VideoSchedulesManual() {
   const { workspaceId } = useParams()
@@ -27,6 +34,7 @@ export default function VideoSchedulesManual() {
   const selectedId = query.get('task')
   const navigate = useNavigate()
   const { user } = useAuth()
+  const actorId = user?.user_id || user?.id || 'selfhost'
   const { t, locale } = useI18n()
   const [editing, setEditing] = useState(null)
   const [folderMode, setFolderMode] = useState(false), [folder, setFolder] = useState(''), [folders, setFolders] = useState([])
@@ -48,6 +56,10 @@ export default function VideoSchedulesManual() {
   const [style, setStyle] = useState('')
   const [generatedVisuals, setGeneratedVisuals] = useState('images')
   const [sourceSettings, setSourceSettings] = useState({})
+  const [outroEnabled, setOutroEnabled] = useState(false)
+  const [outro, setOutro] = useState({})
+  const [copyEnabled, setCopyEnabled] = useState(false)
+  const [copy, setCopy] = useState({})
   const [narration, setNarration] = useState(true)
   const [voice, setVoice] = useState('Kore')
   const [voiceStyle, setVoiceStyle] = useState('neutral')
@@ -88,6 +100,7 @@ export default function VideoSchedulesManual() {
     setError('')
     setTasks([]); setRuns([]); setBrief(''); setMaterials([])
     setManual(false); setDuration(20); setStyle(''); setSourceSettings({}); setNotify(true)
+    setOutroEnabled(false); setOutro({}); setCopyEnabled(false); setCopy({})
     setNarration(true); setVoice('Kore'); setVoiceStyle('neutral'); setLanguage(locale === 'en' ? 'en' : 'ru')
     setCount(1); setExtraVoices(false); setVariants([])
     setAutoPublish(false); setAutoSelected([]); setAutoCaption(''); setAutoConfirmed(false)
@@ -106,7 +119,8 @@ export default function VideoSchedulesManual() {
         if (source) {
           const selected = source.revisions?.find((revision) => revision.version === sourceVersion) || source.current
           setBrief(source.brief); setMaterials(selected.scenes.map((scene) => ({ ...scene })))
-          setSourceSettings(Object.fromEntries(['template', 'brand_name', 'brand_color'].filter((key) => selected[key] != null).map((key) => [key, selected[key]])))
+          setSourceSettings(sourceTemplate(selected))
+          setOutroEnabled(Boolean(selected.outro)); setOutro(selected.outro || {})
           setLanguage(selected.language || 'ru'); setVoice(selected.voice || 'Kore'); setVoiceStyle(selected.voice_style || 'neutral')
           setManual(selected.scenes.some((scene) => scene.speech_asset_id))
           setGeneratedVisuals(selected.generated_visuals || 'images')
@@ -147,19 +161,31 @@ export default function VideoSchedulesManual() {
       }
     })
   }
+  const closeEditor = () => {
+    setEditing(null); setExpanded(false)
+    setOutroEnabled(false); setOutro({}); setCopyEnabled(false); setCopy({})
+  }
   const submit = (event) => {
     event.preventDefault()
+    if (invalidOutro || invalidCopy) return
     perform(async () => {
       const [hour, minute] = time.split(':').map(Number)
       const cron = frequency === 'custom' ? customCron.trim() : `${minute} ${hour} * * ${frequency === 'daily' ? '*' : frequency === 'weekdays' ? '1-5' : weekday}`
-      const template = { brief: brief.trim(), mode: caps.autopilot_enabled && !manual ? 'autopilot' : 'manual',
-        language, duration_seconds: Number(duration), style, ...sourceSettings,
+      const mode = caps.autopilot_enabled && !manual ? 'autopilot' : 'manual'
+      const { storyboard_scene_count, ...sourceTemplateSettings } = sourceSettings
+      const template = { brief: brief.trim(), mode,
+        language, duration_seconds: Number(duration), style, ...sourceTemplateSettings,
+        ...(mode === 'autopilot' && storyboard_scene_count != null ? { storyboard_scene_count } : {}),
+        ...(outroSupported && outroEnabled ? { outro: nextOutro } : {}),
+        ...(outroSupported && !outroEnabled && editing?.task_config?.video?.outro ? { outro: null } : {}),
         ...(!manual && generatedVisuals === 'video' ? { generated_visuals: 'video' } : {}),
         ...(caps.speech_enabled && narration && !manual ? { narration_enabled: true, voice, voice_style: voiceStyle } : {}),
         ...(materials.some((scene) => scene.speech_asset_id) ? { voice, voice_style: voiceStyle } : {}),
         scenes: folderMode ? [] : materials.map(sceneInput) }
       const batchOptions = { count: template.mode === 'autopilot' ? Number(count) : 1, variants: extraVoices ? variants : [] }
-      const autoPolicy = autoPublish ? { confirmed: autoConfirmed, bridge_ids: autoSelected,
+      const copyUpdate = copySupported && (copyEnabled || editing?.task_config?.auto_publication?.copy)
+        ? { copy: copyEnabled ? nextCopy : null } : {}
+      const autoPolicy = autoPublish ? { confirmed: autoConfirmed, bridge_ids: autoSelected, ...copyUpdate,
         expected_bridges: Object.fromEntries(autoBridges.filter((b) => autoSelected.includes(b.id)).map((b) => [b.id, b.settings_hash])), caption: autoCaption.trim(), ...(splitLanguages ? { language_bridge_ids: Object.fromEntries(languages.map((lang) => [lang, (languageBridges[lang] || []).filter((id) => autoSelected.includes(id))])) } : {}) } : null
       const fingerprint = JSON.stringify({ template, cron, timezone, channelId, notify, batchOptions, autoPolicy, folderMode, folder, materialLimit })
       if (createKey.current?.fingerprint !== fingerprint) createKey.current = { fingerprint, key: crypto.randomUUID() }
@@ -174,14 +200,14 @@ export default function VideoSchedulesManual() {
       if (editing) {
         await updateVideoSchedule(workspaceId, editing.id, { expected_hash: editing.template_hash,
           goal_text: template.brief, schedule_cron: cron, timezone, task_config: taskConfig,
-          ...(isSelfhostMode() ? { created_by: user?.id || 'selfhost' } : {}) })
+          ...(isSelfhostMode() ? { created_by: actorId } : {}) })
       } else {
         await createAgentTask(workspaceId, { channel_id: channelId, mode: 'video_autopilot', goal_text: template.brief,
           schedule_cron: cron, timezone, max_candidates_per_run: 1, autonomy_mode: 'draft_approval',
-          ...(isSelfhostMode() ? { created_by: user?.id || 'selfhost' } : {}), task_config: taskConfig })
+          ...(isSelfhostMode() ? { created_by: actorId } : {}), task_config: taskConfig })
       }
       if (context.current !== workspaceId) return
-      createKey.current = null; setExpanded(false); setEditing(null)
+      createKey.current = null; closeEditor()
       await refresh()
     })
   }
@@ -191,7 +217,8 @@ export default function VideoSchedulesManual() {
     setMaterials(video.scenes || []); setManual(video.mode === 'manual'); setLanguage(video.language)
     setDuration(video.duration_seconds); setStyle(video.style || ''); setGeneratedVisuals(video.generated_visuals || 'images')
     setNarration(!!video.narration_enabled); setVoice(video.voice || 'Kore'); setVoiceStyle(video.voice_style || 'neutral')
-    setSourceSettings(Object.fromEntries(['template', 'brand_name', 'brand_color'].filter((key) => video[key] != null).map((key) => [key, video[key]])))
+    setSourceSettings(sourceTemplate(video))
+    setOutroEnabled(Boolean(video.outro)); setOutro(video.outro || {})
     setCount(config.count || 1); setVariants(config.variants || []); setExtraVoices(!!config.variants?.length)
     setNotify(config.notify)
     setFolderMode(config.material_folder != null); setFolder(config.material_folder || ''); setMaterialLimit(config.material_limit || 6)
@@ -203,6 +230,8 @@ export default function VideoSchedulesManual() {
       setFrequency(parts[4] === '*' ? 'daily' : parts[4] === '1-5' ? 'weekdays' : 'weekly'); setWeekday(/^\d$/.test(parts[4]) ? parts[4] : '1')
     } else setFrequency('custom')
     const policy = config.auto_publication
+    const savedCopy = policy?.copy
+    setCopyEnabled(Boolean(savedCopy)); setCopy(savedCopy || {})
     setAutoPublish(!!policy); setAutoSelected(policy?.bridge_ids || []); setAutoCaption(policy?.caption || ''); setAutoConfirmed(false)
     setSplitLanguages(!!Object.keys(policy?.language_bridge_ids || {}).length); setLanguageBridges(policy?.language_bridge_ids || {})
     createKey.current = null
@@ -210,6 +239,12 @@ export default function VideoSchedulesManual() {
   }
   const languages = [...new Set([language, ...(extraVoices ? variants.map((v) => v.language) : [])])]
   const unmapped = splitLanguages && languages.some((lang) => !(languageBridges[lang] || []).some((id) => autoSelected.includes(id)))
+  const nextOutro = outroPayload(outro)
+  const nextCopy = publicationCopyPayload(copy)
+  const outroSupported = caps?.outro_supported === true
+  const copySupported = caps?.publication_copy_supported === true
+  const invalidOutro = outroSupported && outroEnabled && !outroValid(nextOutro, languages)
+  const invalidCopy = autoPublish && copySupported && copyEnabled && !publicationCopyValid(nextCopy)
   const runNow = (task) => perform(async () => {
     const key = runKeys.current[task.id] || crypto.randomUUID()
     runKeys.current[task.id] = key
@@ -268,6 +303,11 @@ export default function VideoSchedulesManual() {
                 <label><input type="checkbox" checked={extraVoices} onChange={(e) => setExtraVoices(e.target.checked)} />{t('videoBatch.extraVoices')}</label>
                 {extraVoices && <VideoVariantChoices value={variants} onChange={setVariants} disabled={busy} />}
               </>}
+              {outroSupported && <>
+                <label><input type="checkbox" checked={outroEnabled} onChange={(e) => setOutroEnabled(e.target.checked)} />{t('videoBranding.enableOutro')}</label>
+                {outroEnabled && <VideoOutroFields outro={outro} onChange={setOutro} />}
+                {invalidOutro && <p className="error">{t('videoBranding.invalidOutro')}</p>}
+              </>}
               {!isSelfhostMode() && <label><input type="checkbox" checked={notify} onChange={(e) => setNotify(e.target.checked)} />{t('videoSchedule.notify')}</label>}
             </details>
             <label><input type="checkbox" checked={autoPublish} onChange={(e) => setAutoPublish(e.target.checked)} />{t('videoAuto.toggle')}</label>
@@ -277,11 +317,20 @@ export default function VideoSchedulesManual() {
               {!autoBridges.length && <p>{t('videoAuto.noBridges')}</p>}
               <label>{t('videoAuto.caption')}<textarea required maxLength={1024} value={autoCaption} onChange={(e) => { setAutoCaption(e.target.value); setAutoConfirmed(false) }} /></label>
             <><label><input type="checkbox" checked={splitLanguages} onChange={(e) => { setSplitLanguages(e.target.checked); setAutoConfirmed(false) }} />{t('videoSchedule.routeLanguages')}</label>{splitLanguages && languages.map((lang) => <fieldset key={lang}><legend>{t(`videoVoice.language.${lang}`)}</legend>{autoBridges.filter((b) => autoSelected.includes(b.id)).map((b) => <label key={b.id}><input type="checkbox" checked={(languageBridges[lang] || []).includes(b.id)} onChange={(e) => { setAutoConfirmed(false); setLanguageBridges((old) => ({ ...old, [lang]: e.target.checked ? [...(old[lang] || []), b.id] : (old[lang] || []).filter((id) => id !== b.id) })) }} />{b.title}</label>)}</fieldset>)}</>
+              {copySupported && <>
+                <label><input type="checkbox" checked={copyEnabled} onChange={(e) => {
+                  setCopyEnabled(e.target.checked); setAutoConfirmed(false)
+                }} />{t('videoBranding.enableCopy')}</label>
+                {copyEnabled && <PublicationCopyFields copy={copy} onChange={(value) => {
+                  setCopy(value); setAutoConfirmed(false)
+                }} />}
+                {invalidCopy && <p className="error">{t('videoBranding.invalidCopy')}</p>}
+              </>}
               <label><input type="checkbox" required checked={autoConfirmed} onChange={(e) => setAutoConfirmed(e.target.checked)} />{t('videoAuto.consent', { count: (!manual ? count : 1) * (extraVoices ? variants.length + 1 : 1) })}</label>
             </fieldset>}
             {(!manual && count > 1 || extraVoices && variants.length > 0) && <p>{t('videoAuto.count', { count: (!manual ? count : 1) * (extraVoices ? variants.length + 1 : 1) })}</p>}
             {!channelId && <p className="muted">{t('topicScout.errors.noChannel')}</p>}
-            <button className="btn" disabled={busy || !brief.trim() || !channelId || autoPublish && (!autoConfirmed || !autoSelected.length || !autoCaption.trim() || unmapped) || (!(caps.autopilot_enabled && !manual) && !materials.length)}>{t(editing ? 'videoSchedule.saveChanges' : 'videoSchedule.save')}</button>{editing && <button type="button" className="btn btn-secondary" onClick={() => { setEditing(null); setExpanded(false) }}>{t('common.cancel')}</button>}
+            <button className="btn" disabled={busy || invalidOutro || invalidCopy || !brief.trim() || !channelId || autoPublish && (!autoConfirmed || !autoSelected.length || !autoCaption.trim() || unmapped) || (!(caps.autopilot_enabled && !manual) && !materials.length)}>{t(editing ? 'videoSchedule.saveChanges' : 'videoSchedule.save')}</button>{editing && <button type="button" className="btn btn-secondary" onClick={closeEditor}>{t('common.cancel')}</button>}
           </form>
         </details>}
         {!caps?.supports_schedules && <p>{t('video.unavailable')}</p>}
@@ -289,7 +338,13 @@ export default function VideoSchedulesManual() {
         {shownTasks.map((task) => <section className="card" key={task.id}>
           <h2>{task.goal_text}</h2>{task.task_config?.auto_publication && <p>{t('videoAuto.activePolicy')}</p>}<p>{t(`topicScout.taskStatus.${task.status}`)} · {task.timezone}</p>
           <p className="muted">{t('videoSchedule.nextRun', { date: date(task.next_run_at) })}</p>
-          {task.status !== 'archived' && <div className="inline-actions"><button className="btn btn-secondary" disabled={busy} onClick={() => editTask(task)}>{t('videoSchedule.edit')}</button>
+          <VideoScheduleBranding
+            copy={task.task_config?.auto_publication?.copy ?? undefined}
+            outro={task.task_config?.video?.outro ?? undefined}
+            sceneCount={task.task_config?.video?.storyboard_scene_count} />
+          {task.status !== 'archived' && <div className="inline-actions">
+            {(!task.created_by || task.created_by === actorId) &&
+              <button className="btn btn-secondary" disabled={busy} onClick={() => editTask(task)}>{t('videoSchedule.edit')}</button>}
             <button className="btn" disabled={busy || !caps?.enabled || runs.some((run) => run.agent_task_id === task.id && activeRun(run))} onClick={() => runNow(task)}>{t('videoSchedule.runNow')}</button>
             <button className="btn btn-secondary" disabled={busy} onClick={() => perform(async () => { await (task.status === 'paused' ? resumeAgentTask : pauseAgentTask)(workspaceId, task.id); await refresh() })}>{t(task.status === 'paused' ? 'videoSchedule.resume' : 'videoSchedule.pause')}</button>
             <button className="btn btn-secondary" disabled={busy} onClick={() => perform(async () => { await deleteAgentTask(workspaceId, task.id); await refresh() })}>{t('videoSchedule.archive')}</button>

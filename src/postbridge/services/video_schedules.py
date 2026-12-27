@@ -173,13 +173,17 @@ def update_video_agent_task(session, *, tenant_id, task_id, expected_hash, goal_
     incoming_video = task_config.get("video")
     if isinstance(incoming_video, dict):
         retained = {
-            key: stored["video"][key] for key in ("generation_profile", "storyboard_scene_count")
+            key: stored["video"][key] for key in ("generation_profile", "storyboard_scene_count", "outro")
             if key not in incoming_video and stored.get("video", {}).get(key) is not None
         }
         if incoming_video.get("mode") != "autopilot":
             retained.pop("storyboard_scene_count", None)
         if retained:
             task_config = {**task_config, "video": {**retained, **incoming_video}}
+    incoming_policy = task_config.get("auto_publication")
+    prior_copy = (stored.get("auto_publication") or {}).get("copy")
+    if prior_copy is not None and isinstance(incoming_policy, dict) and "copy" not in incoming_policy:
+        task_config = {**task_config, "auto_publication": {**incoming_policy, "copy": prior_copy}}
     config = validate_template(task_config, goal_text)
     canonical = config.model_dump()
     same = (task.goal_text == goal_text and task.schedule_cron == schedule_cron

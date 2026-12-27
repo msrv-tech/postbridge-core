@@ -780,13 +780,7 @@ def source_lines(bundle, language):
 
 
 def publication_caption(bundle, language, description, addition=""):
-    if verified_materials.is_verified(bundle):
-        return "\n\n".join(part for part in (description, addition, source_lines(bundle, language)) if part)
-    labels = {"ru": "Сделано в Postbridge", "en": "Made with Postbridge"}
-    attribution = labels.get(language, labels["en"])
-    if addition in labels.values():
-        addition = ""
-    return "\n\n".join(part for part in (description, addition, source_lines(bundle, language), attribution) if part)
+    return "\n\n".join(part for part in (description, addition, source_lines(bundle, language)) if part)
 
 
 def uses_verified_year(bundle, title, *texts):

@@ -60,6 +60,8 @@ class ProjectBatchCreate(BatchBase):
         keys = [(v.language, v.voice, v.voice_style) for v in self.variants]
         if len(keys) != len(set(keys)):
             raise ValueError("Choose each language and voice only once")
+        if self.video.outro and any(not self.video.outro.localized_text(v.language) for v in self.variants):
+            raise ValueError("Provide outro text for every voice variant language")
         return self
 
 

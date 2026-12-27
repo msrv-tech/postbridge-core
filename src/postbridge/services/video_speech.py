@@ -18,7 +18,7 @@ from postbridge.config import get_settings
 from postbridge.infrastructure.media_storage import upload_media_file, delete_media_object
 from postbridge.models.domain import MediaAssetOrm, VideoRevisionOrm, VideoProductionJobOrm, VideoSpeechAssetOrm
 from postbridge.services.video_autopilot import PublicVideoCopy
-from postbridge.services.video_media import FPS, MAX_DURATION, video_error
+from postbridge.services.video_media import FPS, MAX_DURATION, check_outro_duration, video_error
 
 
 class VoiceVariantRequest(BaseModel):
@@ -66,13 +66,14 @@ def create_voice_variant(session, tenant_id: str, project_id: str, payload: Voic
     scenes = [{key: value for key, value in scene.items() if key in VideoScene.model_fields and key not in {"speech_asset_id", "regenerate_image", "regenerate_video"}}
               for scene in (job.progress_json or {}).get("scenes", source.scenes)]
     source_options = source.production_options or {}
+    check_outro_duration({**source_options, "language": payload.language}, scenes)
     profile = source_options.get("generation_profile") or {}
     if (speech := profile.get("speech")) and payload.language not in speech["voices_by_language"]:
         raise video_error("VIDEO_GENERATION_PROFILE_INCOMPATIBLE", "Choose a speech voice for the variant language")
     create = VideoCreate(brief=project.brief, request_key=payload.request_key, mode="manual",
         language=payload.language, narration_enabled=True, voice=payload.voice, voice_style=payload.voice_style,
         scenes=scenes, billing_reservation_id=payload.billing_reservation_id, billing_budget_units=payload.billing_budget_units,
-        **{key: source_options[key] for key in ("template", "brand_name", "brand_color", "generation_profile") if key in source_options})
+        **{key: source_options[key] for key in ("template", "brand_name", "brand_color", "outro", "generation_profile") if key in source_options})
     project.current_version += 1
     from datetime import UTC, datetime
     project.updated_at = datetime.now(UTC)
@@ -274,6 +275,7 @@ def produce_speech(engine, *, scenes: list[dict], options: dict, directory: Path
             duration_seconds=max(scene["duration_seconds"], math.ceil(duration * FPS) / FPS))
         engine.progress["scenes"] = scenes
         engine.save()
+        check_outro_duration(options, scenes)
     if sum(scene["duration_seconds"] for scene in scenes) > MAX_DURATION:
         raise video_error("VIDEO_SPEECH_TOO_LONG", "Narration exceeds the video duration limit; shorten its text")
     engine.progress["scenes"] = scenes

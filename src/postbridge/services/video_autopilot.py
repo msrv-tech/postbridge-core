@@ -17,7 +17,7 @@ from postbridge.ai.urls import join_openai_compatible_path
 from postbridge.config import get_settings
 from postbridge.domain.errors import PostbridgeError
 from postbridge.models.domain import MediaAssetOrm, VideoMaterialOrm, VideoProductionJobOrm
-from postbridge.services.video_media import video_error
+from postbridge.services.video_media import check_outro_duration, video_error
 from postbridge.services.video_studio import (
     MAX_SCENE_SECONDS, MAX_STORYBOARD_SCENES, STORYBOARD_DURATION_TOLERANCE_SECONDS, store_video_material,
 )
@@ -541,6 +541,7 @@ class VideoAutopilot:
     def materialize(self, items, *, options, directory, on_stage):
         if self.progress.get("scenes"):
             return self.progress["scenes"]
+        check_outro_duration(options, items)
         settings = get_settings()
         scenes = []
         for index, item in enumerate(items):

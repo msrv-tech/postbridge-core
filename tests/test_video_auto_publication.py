@@ -107,6 +107,7 @@ def test_auto_approval_keeps_frozen_time_and_refuses_late_ready_video(automatic)
 
 def test_two_short_episodes_use_separate_story_copy_and_original_platform_settings(automatic):
     from postbridge.models.domain import PublicationTargetOrm, VideoProductionJobOrm
+    from postbridge.services.video_auto_publication import AutoPublicationPolicy
     from postbridge.services.video_studio import create_project, VideoCreate
     from postbridge.workers import video_tasks
 
@@ -114,8 +115,11 @@ def test_two_short_episodes_use_separate_story_copy_and_original_platform_settin
     bridge.settings_json = {"video_delivery": {**bridge.settings_json["video_delivery"], "title": "Same series title"}}
     config = json.loads(task.task_config_json)
     reviewed = schedule_bridges(db, tenant, bridge.source_channel_id)["items"][0]
-    policy = {**config["auto_publication"], "caption": "Made with Postbridge",
-              "expected_bridges": {bridge.id: reviewed["settings_hash"]}}
+    policy = AutoPublicationPolicy.model_validate({
+        **config["auto_publication"], "caption": "Made with Postbridge",
+        "copy": {"signature_by_language": {"en": "Made with Postbridge"}},
+        "expected_bridges": {bridge.id: reviewed["settings_hash"]},
+    }).model_dump()
     task.task_config_json = json.dumps({**config, "auto_publication": policy})
     db.commit()
     receipt = db.scalar(select(VideoPostDraftOrm).where(VideoPostDraftOrm.content_item_id == previous_post))
@@ -127,7 +131,8 @@ def test_two_short_episodes_use_separate_story_copy_and_original_platform_settin
                                                   ("The Watch", "A watchmaker uncovers a hidden switch.")), 1):
         run = enqueue_video_agent_run(db, tenant_id=tenant, task_id=task.id, occurrence_key=f"episode-{index}")
         execution = db.get(VideoAgentExecutionOrm, run.id)
-        project = create_project(db, tenant, VideoCreate(brief="Confidential brief", request_key=execution.input_snapshot["video"]["request_key"],
+        project = create_project(db, tenant, VideoCreate(brief="Confidential brief", language="en",
+            request_key=execution.input_snapshot["video"]["request_key"],
             scenes=[{"asset_id": revision.scenes[0]["asset_id"], "duration_seconds": 1, "caption": title}]), agent_run_id=run.id)
         video_tasks.process_video_job.run(project["current"]["job_id"])
         db.expire_all()

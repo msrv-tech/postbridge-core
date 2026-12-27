@@ -289,6 +289,62 @@ def test_legacy_subject_receipt_remains_readable_without_new_render(speech):
     assert not calls
 
 
+@pytest.mark.parametrize(("duration", "scene_count", "outro"), [
+    (10, 1, None),
+    (20, 5, None),
+    (20, 5, {"text_by_language": {"ru": "Вестник", "en": "The bulletin"}, "duration_seconds": 1.25}),
+])
+def test_verified_v2_renders_exact_localized_storyboard_with_optional_outro(speech, duration, scene_count, outro):
+    from hashlib import sha256
+    from postbridge.models.domain import MediaAssetOrm, VideoProductionJobOrm, VideoRevisionOrm
+    from postbridge.services.video_auto_publication import episode_copy
+
+    db, tenant, _, material, directory, calls = speech
+    asset_id = material["media_asset_id"]
+    path = directory / "storage" / db.get(MediaAssetOrm, asset_id).object_key
+    original_bytes = path.read_bytes()
+    frame = {"asset_id": asset_id, "sha256": sha256(original_bytes).hexdigest(), "creator": "Fixture maker",
+             "credit": "Fixture collection", "license": "CC0", "record_url": "https://fixtures.invalid/item",
+             "rights_evidence": {"license": "CC0"}}
+    selection = {"frames": [frame], "verified_materials": {"version": "verified_materials.v2", "frame_facts": [
+        {"asset_id": asset_id, "facts": {"title": "Stoneware vessel", "date.text": "1915", "creator": frame["creator"]}},
+    ]}}
+    body = VideoCreate(brief="Explain the verified record", request_key=str(uuid4()), mode="autopilot",
+                       language="ru", duration_seconds=duration, storyboard_scene_count=scene_count,
+                       narration_enabled=True, outro=outro, scenes=[{"asset_id": asset_id}])
+    project = create_project(db, tenant, body, material_selection=selection)
+    video_tasks.process_video_job.run(project["current"]["job_id"])
+    db.expire_all()
+    original = get_project(db, tenant, project["id"])
+    english, _ = variant(speech, original, language="en")
+    for language, result in (("ru", original["current"]), ("en", english["current"])):
+        assert result["status"] == "succeeded", result
+        assert result["language"] == language
+        tail_seconds = outro["duration_seconds"] if outro else 0
+        assert result["output_duration_seconds"] == pytest.approx(duration + tail_seconds, abs=0.15)
+        if outro:
+            assert result["outro"]["text_by_language"] == outro["text_by_language"]
+        else:
+            assert "outro" not in result
+        assert [scene["asset_id"] for scene in result["scenes"]] == [asset_id] * scene_count
+        assert sum(scene["duration_seconds"] for scene in result["scenes"]) == duration
+        assert all(scene["speech_asset_id"] for scene in result["scenes"])
+        job = db.get(VideoProductionJobOrm, result["job_id"])
+        assert job.progress_json["material_selection"] == selection
+        description = result["publication"]["description"]
+        assert "1915" in description
+        assert ("Дата по источнику" if language == "ru" else "Date as recorded") in description
+        revision = db.get(VideoRevisionOrm, job.revision_id)
+        title, caption = episode_copy(db, revision, "Local festival programme")
+        assert title == "Stoneware vessel"
+        assert "Local festival programme" in caption
+        assert "Made with Postbridge" not in caption and "Сделано в Postbridge" not in caption
+        for field in ("creator", "credit", "license", "record_url"):
+            assert frame[field] in caption
+    assert path.read_bytes() == original_bytes
+    assert calls and all(path.endswith("/bounded/audio/generations") for path, _ in calls)
+
+
 def test_two_verified_stills_reuse_order_for_a_different_editorial_project(tmp_path):
     a, b = str(uuid4()), str(uuid4())
     engine = object.__new__(video_autopilot.VideoAutopilot)

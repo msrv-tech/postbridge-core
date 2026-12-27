@@ -91,7 +91,9 @@ def test_rules_on_normal_replenishment_and_video_admission(speech, publication, 
     second.source_channel_id = first.source_channel_id
     db.commit()
     bridges = schedule_bridges(db, tenant, first.source_channel_id)["items"]
+    signatures = {"ru": "Из городского архива", "en": "From the city archive"}
     approval = {"confirmed": True, "caption": "Catalogue edition", "bridge_ids": [first.id, second.id],
+                "copy": {"signature_by_language": signatures, "description_suffix_by_language": signatures},
         "expected_bridges": {b["id"]: b["settings_hash"] for b in bridges},
         "language_bridge_ids": {"ru": [first.id], "en": [second.id]}}
     if profile == "object":
@@ -213,8 +215,12 @@ def test_rules_on_normal_replenishment_and_video_admission(speech, publication, 
         assert {content.language for content in contents} == {"ru", "en"}
         for content in contents:
             assert date in content.body_markdown
-            assert ("Сделано в Postbridge" if content.language == "ru" else "Made with Postbridge") in content.body_markdown
-            assert all(frame["record_url"] in content.body_markdown for frame in bundle["frames"])
+            assert "Postbridge" not in content.body_markdown
+            assert content.body_markdown.count(signatures[content.language]) == 1
+            assert all(
+                all(frame[key] in content.body_markdown for key in ("creator", "credit", "license", "record_url"))
+                for frame in bundle["frames"]
+            )
         if episode == 0:
             # Seed the existing index with a different second topic and the current first drafts.
             create_candidate(db, source, "Station 1", status="proposed", model="active-index", vector=[0.0, 1.0])
