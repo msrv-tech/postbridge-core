@@ -317,6 +317,7 @@ def recover_stuck_jobs_task() -> int:
 def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None = None,
                         *, preparation_id: str | None = None, research_occurrence_id: str | None = None) -> dict:
     session = SESSION_LOCAL()
+    claimed_editorial_run_id = None
     try:
         task = get_agent_task(session, tenant_id=tenant_id, task_id=task_id)
         from postbridge.services import prepared_editorial_stock
@@ -368,12 +369,21 @@ def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None 
             if not task or task.status != "active" or not due or scheduled_for != due.isoformat() or due > now:
                 return {}
             task_config = orchestrator.parse_task_config(task.task_config_json)
+            if "editorial_photo" not in task_config:
+                return {}
             photo_policy = EditorialPhotoPolicy.model_validate(task_config["editorial_photo"])
             task.next_run_at = next_run_at_from_cron(task.schedule_cron, base=now, timezone=task.timezone)
             if get_settings().postbridge_app_mode == "saas":
                 from postbridge.services.editorial_album_index import claimed_slot
 
                 photo_slot = claimed_slot(task, due)
+            from postbridge.agent.storage import create_agent_run
+
+            claim_run = create_agent_run(session, tenant_id=tenant_id, channel_id=task.channel_id,
+                graph_name=task.mode, trigger_type="scheduled", user_request=task.goal_text,
+                topic_definition=task.goal_text if task.mode == "topic_scout" else None,
+                agent_task_id=task.id, content_item_id=task.content_item_id, model=None, provider_type=None)
+            claimed_editorial_run_id = claim_run.id
             session.commit()
         result = orchestrator.run_once(
             tenant_id=tenant_id,
@@ -395,6 +405,7 @@ def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None 
             editorial_photo_publish=bool(photo_policy),
             **({"editorial_preparation": preparation} if preparation is not None else {}),
             **({"research_occurrence_id": research_occurrence_id} if research_occurrence_id is not None else {}),
+            **({"claimed_editorial_run_id": claimed_editorial_run_id} if claimed_editorial_run_id else {}),
         )
         if preparation is not None:
             prepared_editorial_stock.bind_draft(session, task_id, preparation_id, result)
@@ -433,6 +444,16 @@ def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None 
                 usage_event_payload["event_id"],
             )
         return result
+    except PostbridgeError as exc:
+        if claimed_editorial_run_id:
+            from postbridge.agent.storage import mark_run_failed
+
+            session.rollback()
+            claim_run = get_agent_run(session, tenant_id=tenant_id, run_id=claimed_editorial_run_id)
+            if claim_run.status == "queued":
+                mark_run_failed(session, claim_run, error_code=exc.code, error_message="Scheduled editorial admission stopped")
+                session.commit()
+        raise
     finally:
         session.close()
 

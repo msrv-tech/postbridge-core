@@ -75,6 +75,10 @@ def create_agent_task(
     created_by: str | None,
     preserve_material_instructions: bool = False,
 ) -> AgentTaskOrm:
+    if schedule_cron and ("editorial_photo" in task_config or "editorial_media" in task_config):
+        from postbridge.services.editorial_writer_transition import ensure_new_writer
+
+        ensure_new_writer(session, tenant_id, channel_id, schedule_cron, timezone, task_config)
     if "research" in task_config:
         from postbridge.agent.research import validate_config
 
@@ -152,7 +156,10 @@ def pause_agent_task(session: Session, *, tenant_id: str, task_id: str) -> Agent
 
 
 def resume_agent_task(session: Session, *, tenant_id: str, task_id: str) -> AgentTaskOrm:
-    row = get_agent_task(session, tenant_id=tenant_id, task_id=task_id)
+    from postbridge.services.editorial_writer_transition import ensure_resumable
+
+    row = get_agent_task(session, tenant_id=tenant_id, task_id=task_id, lock=True)
+    ensure_resumable(session, row)
     row.status = "active"
     if row.mode == "video_autopilot":
         from postbridge.services.video_schedules import VideoTaskConfig, next_production_at
@@ -302,8 +309,12 @@ def list_due_agent_tasks(session: Session, *, now: datetime | None = None) -> li
     )
 
 
-def get_agent_task(session: Session, *, tenant_id: str, task_id: str) -> AgentTaskOrm:
-    row = session.get(AgentTaskOrm, task_id)
+def get_agent_task(session: Session, *, tenant_id: str, task_id: str, lock: bool = False) -> AgentTaskOrm:
+    if lock:
+        row = session.scalar(select(AgentTaskOrm).where(AgentTaskOrm.id == task_id,
+            AgentTaskOrm.tenant_id == tenant_id).with_for_update().execution_options(populate_existing=True))
+    else:
+        row = session.get(AgentTaskOrm, task_id)
     if row is None or row.tenant_id != tenant_id:
         raise ValidationError(
             code="VALIDATION_AGENT_TASK_NOT_FOUND",

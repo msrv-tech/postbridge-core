@@ -111,6 +111,13 @@ class ManagedOutputPolicy(BaseModel):
         return self
 
 
+class AlbumWriterTransition(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+    expected_next_slot: AwareDatetime
+    paused_predecessors: list[UUID] = Field(max_length=32)
+
+
 class EditorialOutputWithdrawal(BaseModel):
     model_config = ConfigDict(extra="forbid")
     replacement_scene_id: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -133,6 +140,7 @@ class PreparedEditorialSettings(BaseModel):
     expected_fiction_review_hash: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     managed_output: ManagedOutputPolicy | None = None
     transition: EditorialOutputTransition | None = None
+    album_transition: AlbumWriterTransition | None = None
 
 
 class VerifiedMaterials(BaseModel):
@@ -179,7 +187,11 @@ def configure(session: Session, tenant_id: str, task_id: str, settings: ReadyBuf
     if not task.created_by or not task.schedule_cron or not channel or channel.tenant_id != tenant_id:
         raise _error("CONSENT_REQUIRED", "Choose an authorized workspace schedule")
     row = session.get(ReadyReleaseBufferOrm, task.id)
-    payload = settings.model_dump(mode="json", exclude={"transition"})
+    from postbridge.services.editorial_writer_transition import RECEIPT
+
+    payload = settings.model_dump(mode="json", exclude={"transition", "album_transition"})
+    if row and RECEIPT in row.settings:
+        payload[RECEIPT] = row.settings[RECEIPT]
     if isinstance(settings, PreparedEditorialSettings):
         if settings.expected_fiction_review_hash is None:
             payload.pop("expected_fiction_review_hash")
@@ -222,6 +234,10 @@ def enabled(session: Session, task: AgentTaskOrm) -> bool:
 
 
 def configure_by_owner(session, tenant_id, task_id, actor, settings):
+    if isinstance(settings, PreparedEditorialSettings) and settings.album_transition:
+        from postbridge.services.editorial_writer_transition import apply
+
+        return apply(session, tenant_id, task_id, actor, settings)
     if isinstance(settings, PreparedEditorialSettings) and settings.transition:
         return transition_editorial_output(session, tenant_id, task_id, actor, settings)
     task = _task(session, tenant_id, task_id, lock=True)
@@ -346,9 +362,11 @@ def status(session: Session, tenant_id: str, task_id: str, *, include_outcome=Tr
     row = _buffer(session, task, refresh=False)
     fiction = {}
     if include_outcome:
-        from postbridge.services import editorial_fiction
+        from postbridge.services import editorial_fiction, editorial_writer_transition
 
         fiction = editorial_fiction.readback(task)
+        if writer := editorial_writer_transition.source(session, task):
+            fiction["writer_transition_source"] = writer
     if row is None:
         return {"enabled": False, **fiction}
     policy = _policy(task, row)
@@ -357,10 +375,15 @@ def status(session: Session, tenant_id: str, task_id: str, *, include_outcome=Tr
         from postbridge.services.prepared_editorial_stock import matches_slot, scheduled_for
 
         eligible = [item for item in eligible if matches_slot(item, scheduled_for(task))]
-    result = {**fiction, "enabled": True, "horizon": row.settings["horizon"], "settings": row.settings, "materials_ready": len(eligible),
+    from postbridge.services.editorial_writer_transition import RECEIPT
+
+    visible_settings = {key: value for key, value in row.settings.items() if key != RECEIPT}
+    result = {**fiction, "enabled": True, "horizon": row.settings["horizon"], "settings": visible_settings, "materials_ready": len(eligible),
         "preparing": sum(item.status == "preparing" for item in eligible),
         "issues_ready": sum(item.status == "ready" for item in eligible),
         "last_shortage": row.last_shortage if task.status == "active" else None, "updated_at": row.updated_at}
+    if include_outcome and RECEIPT in row.settings:
+        result[RECEIPT] = row.settings[RECEIPT]
     if row.settings.get("source_mode") == "prepared_editorial":
         result["materials_ready"] = result["issues_ready"]
         if fiction and row.settings.get("expected_fiction_review_hash") == fiction["fiction_review_hash"]:

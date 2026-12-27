@@ -106,6 +106,7 @@ class EditorialExecutionService:
         editorial_photo_publish: bool = False,
         editorial_preparation=None,
         research_occurrence_id: str | None = None,
+        claimed_editorial_run_id: str | None = None,
     ) -> dict[str, Any]:
         record_editor_timeline = bool(mode == "post_copilot" and content_item_id)
         timeline_content_item_id = content_item_id
@@ -152,6 +153,14 @@ class EditorialExecutionService:
             if discovered is None:
                 return {"agent_run_id": research_occurrence_id} if discovery.failure_recorded else {}
             run, resolved_sources = discovered
+            run.model, run.provider_type = model, provider.provider_type
+        elif claimed_editorial_run_id:
+            from postbridge.agent.storage import get_agent_run
+
+            run = get_agent_run(self._session, tenant_id=tenant_id, run_id=claimed_editorial_run_id)
+            if (not editorial_photo_policy or agent_task is None or run.agent_task_id != agent_task.id
+                    or run.channel_id != channel_id or run.status != "queued"):
+                return {}
             run.model, run.provider_type = model, provider.provider_type
         else:
             run = create_agent_run(
