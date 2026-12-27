@@ -17,6 +17,7 @@ from postbridge.services.ready_release_buffer import PreparedEditorialSettings, 
 from postbridge.services.ready_release_handoff import approve_video_claim, read_video_claim
 from postbridge.services.prepared_video_stock import StockReview, read_review, resolve_review
 from postbridge.services import managed_editorial_output
+from postbridge.services.managed_output_topic_index import ManagedTopicIndexRequest
 
 router = APIRouter()
 PATH = "/internal/service/agent/tasks/{task_id}/ready-buffer"
@@ -88,6 +89,25 @@ def read_ready_producer_context(task_id: UUID, request: Request,
         result = managed_editorial_output.producer_context(session, tenant_id, str(task_id))
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
     except PostbridgeError as exc:
+        return _failure(request, exc, claim=True)
+
+
+@router.post(PATH + "/topic-index", include_in_schema=False)
+def managed_output_topic_index(
+    task_id: UUID,
+    request: Request,
+    body: ManagedTopicIndexRequest,
+    tenant_id: str = Depends(_authenticated_service_tenant),
+    session: Session = Depends(get_db_session),
+):
+    from postbridge.services.managed_output_topic_index import execute
+
+    try:
+        result = execute(session, tenant_id, str(task_id), body)
+        session.commit()
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    except PostbridgeError as exc:
+        session.rollback()
         return _failure(request, exc, claim=True)
 
 

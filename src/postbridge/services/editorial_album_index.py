@@ -97,10 +97,16 @@ def context(db, tenant, task_id, run_id, body):
     slot, batch = saved["slot"], saved["batch"]
     if slot["tenant_id"] != tenant or slot["task_id"] != task_id or batch["id"] != body["batch_id"]:
         raise OccurrenceStopped("MATERIAL_PROBE_INVALID_CONTEXT")
-    _current(db, run_id, slot, lock=False)
+    if slot.get("managed_topic_index") is True:
+        from postbridge.services.managed_output_topic_index import context_entries
+
+        entries = context_entries(db, run_id, slot, batch)
+    else:
+        _current(db, run_id, slot, lock=False)
+        entries = _entries(db, slot["channel_id"], tenant, batch)
     return {**{key: slot[key] for key in ("tenant_id", "task_id", "channel_id", "actor_id", "slot_at_ms", "policy_hash")},
             "run_id": run_id, "batch": {**{key: batch[key] for key in ("id", "model", "deadline_at_ms")},
-                                       "entries": _entries(db, slot["channel_id"], tenant, batch)}}
+                                       "entries": entries}}
 
 
 def _request(slot, run_id, batch, op):

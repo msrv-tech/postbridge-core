@@ -212,15 +212,13 @@ def read_review(db, tenant, task_id, release_id):
     return _response(_find(db, task, release_id))
 
 
-def _require_fresh(db, task, snapshot):
+def topic_context(db, task, content, scheduled_for):
     from postbridge.models.domain import AgentTaskOrm
     from postbridge.services.prepared_editorial_stock import withdrawal_for_slot
-    from postbridge.services.topic_novelty import Topic, TopicHistory, lock_channel
+    from postbridge.services.topic_novelty import Topic, TopicHistory
 
-    lock_channel(db, task.tenant_id, task.channel_id)
-    content = db.get(ContentItemOrm, snapshot["content_item_id"], populate_existing=True)
     excluded = [content.id]
-    withdrawal = withdrawal_for_slot(db, task.tenant_id, task.id, snapshot["scheduled_for"])
+    withdrawal = withdrawal_for_slot(db, task.tenant_id, task.id, scheduled_for)
     if withdrawal and (draft_id := withdrawal["legacy_draft_id"]) and draft_id != content.id:
         draft = db.get(ContentItemOrm, draft_id, populate_existing=True)
         if (draft and draft.tenant_id == task.tenant_id and draft.author_user_id == task.created_by
@@ -230,8 +228,17 @@ def _require_fresh(db, task, snapshot):
                 and not db.scalar(select(AgentTaskOrm.id).where(AgentTaskOrm.tenant_id == task.tenant_id,
                     AgentTaskOrm.content_item_id == draft_id, AgentTaskOrm.status == "active").limit(1))):
             excluded.append(draft_id)
-    novelty = TopicHistory(db, task.tenant_id, task.channel_id, exclude_content_ids=excluded).compare(
-        Topic(content.title or "", body=content.body_markdown or ""))
+    history = TopicHistory(db, task.tenant_id, task.channel_id, exclude_content_ids=excluded)
+    return history, Topic(content.title or "", body=content.body_markdown or "")
+
+
+def _require_fresh(db, task, snapshot):
+    from postbridge.services.topic_novelty import lock_channel
+
+    lock_channel(db, task.tenant_id, task.channel_id)
+    content = db.get(ContentItemOrm, snapshot["content_item_id"], populate_existing=True)
+    history, topic = topic_context(db, task, content, snapshot["scheduled_for"])
+    novelty = history.compare(topic)
     if novelty["decision"] != "fresh":
         raise buffer._error("TOPIC_INDEX_PENDING" if novelty["decision"] == "pending" else "TOPIC_REPEAT",
                             "Wait for a fresh editorial output")
