@@ -543,11 +543,12 @@ def collect_topic_evidence(
     topic: str | None,
     seed_urls: list[str] | None = None,
     workspace_policy: dict[str, Any] | None = None,
+    resolved_sources: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    if not topic and not seed_urls:
+    if not topic and not seed_urls and resolved_sources is None:
         return []
     policy = workspace_policy if isinstance(workspace_policy, dict) else {}
-    sources = collect_topic_sources(
+    sources = resolved_sources if resolved_sources is not None else collect_topic_sources(
         topic or "",
         seed_urls=seed_urls or [],
         preferred_domains={

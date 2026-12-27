@@ -153,11 +153,15 @@ def collect_sources(state: dict[str, Any]) -> dict[str, Any]:
     topic = state.get("topic_definition") or state.get("user_request")
     workspace_policy = state.get("workspace_policy") if isinstance(state.get("workspace_policy"), dict) else {}
     existing_sources = state.get("source_bundle")
-    if isinstance(existing_sources, list) and existing_sources:
+    resolved = state.get("resolved_research_sources")
+    if resolved is not None:
+        # Topic context may already have applied channel trust to the same set.
+        sources = [dict(item) for item in (existing_sources if existing_sources is not None else resolved)]
+    elif isinstance(existing_sources, list) and existing_sources:
         sources = [dict(item) for item in existing_sources if isinstance(item, dict)]
     else:
         sources = collect_seed_sources(state.get("seed_urls") or [])
-    if not sources and isinstance(topic, str) and topic.strip():
+    if resolved is None and not sources and isinstance(topic, str) and topic.strip():
         sources = collect_topic_sources(
             topic.strip(),
             seed_urls=[],

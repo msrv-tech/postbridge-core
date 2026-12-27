@@ -105,6 +105,7 @@ class EditorialExecutionService:
         editorial_photo_slot=None,
         editorial_photo_publish: bool = False,
         editorial_preparation=None,
+        research_occurrence_id: str | None = None,
     ) -> dict[str, Any]:
         record_editor_timeline = bool(mode == "post_copilot" and content_item_id)
         timeline_content_item_id = content_item_id
@@ -137,19 +138,35 @@ class EditorialExecutionService:
         )
         provider_row = find_default_provider(self._session, tenant_id=tenant_id)
         provider = ensure_openai_compatible_provider(provider_row)
-        run = create_agent_run(
-            self._session,
-            tenant_id=tenant_id,
-            channel_id=channel_id,
-            graph_name=mode,
-            trigger_type="scheduled" if agent_task is not None else "api",
-            user_request=user_request,
-            topic_definition=topic_definition,
-            agent_task_id=agent_task.id if agent_task else None,
-            content_item_id=content_item_id,
-            model=agent_task.model_name if agent_task and agent_task.model_name else provider.model_name,
-            provider_type=provider.provider_type,
-        )
+        model = agent_task.model_name if agent_task and agent_task.model_name else provider.model_name
+        resolved_sources = None
+        if research_occurrence_id is not None:
+            from postbridge.agent.research import Discovery
+
+            def current_research_policy():
+                _, resolution = resolve_agent_workspace_policy(self._session, tenant_id=tenant_id, channel_id=channel_id)
+                return resolution.get("effective_workspace_policy") or {}
+
+            discovery = Discovery(self._session, research_occurrence_id, tenant_id, agent_task.id, channel_id)
+            discovered = discovery.prepare(workspace_policy, current_policy=current_research_policy)
+            if discovered is None:
+                return {"agent_run_id": research_occurrence_id} if discovery.failure_recorded else {}
+            run, resolved_sources = discovered
+            run.model, run.provider_type = model, provider.provider_type
+        else:
+            run = create_agent_run(
+                self._session,
+                tenant_id=tenant_id,
+                channel_id=channel_id,
+                graph_name=mode,
+                trigger_type="scheduled" if agent_task is not None else "api",
+                user_request=user_request,
+                topic_definition=topic_definition,
+                agent_task_id=agent_task.id if agent_task else None,
+                content_item_id=content_item_id,
+                model=model,
+                provider_type=provider.provider_type,
+            )
         mark_run_started(self._session, run)
         if record_editor_timeline:
             append_agent_editor_run_started(
@@ -244,6 +261,7 @@ class EditorialExecutionService:
                     "approved_image_urls": approved_image_urls or [],
                     "require_source_approval": require_source_approval,
                     "workspace_policy": workspace_policy,
+                    **({"resolved_research_sources": resolved_sources} if resolved_sources is not None else {}),
                     "tool_trace": [],
                     "errors": [],
                 },
@@ -459,8 +477,8 @@ class EditorialExecutionService:
                     result=result,
                     review_created=True,
                     token_usage=tool_summary["usage_totals"],
-                    schedule_claimed=bool(editorial_photo_policy),
-                    update_schedule=not preparation_id,
+                    schedule_claimed=bool(editorial_photo_policy or research_occurrence_id),
+                    update_schedule=not preparation_id and run.trigger_type != "manual",
                 )
                 if mode == "post_copilot" and timeline_content_item_id:
                     append_agent_editor_run_completed(
@@ -902,8 +920,8 @@ class EditorialExecutionService:
                 result=result,
                 review_created=bool(review_items),
                 token_usage=tool_summary["usage_totals"],
-                schedule_claimed=bool(editorial_photo_policy),
-                update_schedule=not preparation_id,
+                schedule_claimed=bool(editorial_photo_policy or research_occurrence_id),
+                update_schedule=not preparation_id and run.trigger_type != "manual",
             )
             if mode == "post_copilot" and timeline_content_item_id:
                 if not record_editor_timeline:

@@ -168,6 +168,7 @@ export default function TopicScout() {
   const resultsRef = useRef(null)
   const createPanelInitializedRef = useRef(false)
   const loadVersion = useRef(0)
+  const researchRunKeys = useRef(new Map())
   const [channels, setChannels] = useState([])
   const [tasks, setTasks] = useState([])
   const [runs, setRuns] = useState([])
@@ -429,7 +430,13 @@ export default function TopicScout() {
     setRunningTaskId(taskId)
     setError('')
     try {
-      await runAgentTask(workspaceId, taskId)
+      const hasResearch = Object.hasOwn(tasks.find((task) => task.id === taskId)?.task_config || {}, 'research')
+      const attempt = JSON.stringify([workspaceId, actorId, taskId])
+      if (hasResearch && !researchRunKeys.current.has(attempt)) {
+        researchRunKeys.current.set(attempt, crypto.randomUUID())
+      }
+      await runAgentTask(workspaceId, taskId, { requestKey: researchRunKeys.current.get(attempt) })
+      researchRunKeys.current.delete(attempt)
       await loadData()
     } catch (err) {
       setError(err.message)

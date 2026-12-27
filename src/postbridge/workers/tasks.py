@@ -315,7 +315,7 @@ def recover_stuck_jobs_task() -> int:
 
 @celery_app.task(name="postbridge.agent.run_task")
 def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None = None,
-                        *, preparation_id: str | None = None) -> dict:
+                        *, preparation_id: str | None = None, research_occurrence_id: str | None = None) -> dict:
     session = SESSION_LOCAL()
     try:
         task = get_agent_task(session, tenant_id=tenant_id, task_id=task_id)
@@ -330,7 +330,9 @@ def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None 
         task_config = orchestrator.parse_task_config(task.task_config_json)
         from postbridge.services import editorial_fiction
 
-        if editorial_fiction.KEY in task_config:
+        if "research" in task_config and research_occurrence_id is None:
+            return {}  # Discard earlier generic queue messages for this now-keyed task.
+        if research_occurrence_id is None and editorial_fiction.KEY in task_config:
             if preparation is not None:
                 result = editorial_fiction.prepare_occurrence(session, task, preparation)
                 session.commit()
@@ -341,19 +343,19 @@ def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None 
 
             return schedule_ready_draft(session, tenant_id=tenant_id, task_id=task_id, scheduled_for=scheduled_for)
         original_editorial = task_config.get(prepared_editorial_stock.INTENT) is True
-        if task.mode == "video_autopilot" and not original_editorial:
+        if research_occurrence_id is None and task.mode == "video_autopilot" and not original_editorial:
             # Legacy broker messages also enter the durable occurrence path.
             from postbridge.services.video_schedules import enqueue_video_agent_run
             run = enqueue_video_agent_run(session, tenant_id=tenant_id, task_id=task_id, scheduled=True)
             session.commit()
             return {"agent_run_id": run.id} if run else {}
-        if preparation is None and (original_editorial or "editorial_media" in task_config):
+        if research_occurrence_id is None and preparation is None and (original_editorial or "editorial_media" in task_config):
             from postbridge.services.editorial_media import schedule_ready_draft
             from postbridge.services.ready_release_buffer import enabled
             if original_editorial or task.content_item_id or enabled(session, task):
                 return schedule_ready_draft(session, tenant_id=tenant_id, task_id=task_id, scheduled_for=scheduled_for)
         photo_policy = photo_slot = None
-        if task_config.get("editorial_photo"):
+        if research_occurrence_id is None and task_config.get("editorial_photo"):
             from postbridge.agent.scheduling import next_run_at_from_cron
             from postbridge.models.domain import AgentTaskOrm
             from postbridge.services.editorial_photo import EditorialPhotoPolicy
@@ -392,6 +394,7 @@ def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None 
             editorial_photo_slot=photo_slot,
             editorial_photo_publish=bool(photo_policy),
             **({"editorial_preparation": preparation} if preparation is not None else {}),
+            **({"research_occurrence_id": research_occurrence_id} if research_occurrence_id is not None else {}),
         )
         if preparation is not None:
             prepared_editorial_stock.bind_draft(session, task_id, preparation_id, result)
@@ -407,7 +410,7 @@ def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None 
                 except (TypeError, ValueError):
                     total_tokens = 0
             usage_event_payload = {
-                "event_id": run.id if preparation_id else str(uuid4()),
+                "event_id": run.id if preparation_id or research_occurrence_id else str(uuid4()),
                 "contract_version": "1.6",
                 "event_type": "agent.run.completed",
                 "occurred_at": datetime.now(UTC).isoformat(),
@@ -461,6 +464,7 @@ def process_due_agent_tasks_task() -> int:
     session = SESSION_LOCAL()
     try:
         due = list_due_agent_tasks(session)
+        from postbridge.agent import research
         from postbridge.services.video_schedules import enqueue_video_agent_run
         from postbridge.models.domain import AgentRunOrm, PublicationPlanOrm
         from postbridge.services.editorial_media import STRATEGY as MEDIA_STRATEGY
@@ -474,7 +478,9 @@ def process_due_agent_tasks_task() -> int:
         video_count = 0
         for row in due:
             config = EditorialExecutionService.parse_task_config(getattr(row, "task_config_json", None))
-            if config.get(INTENT) is True or FICTION in config:
+            if research.RESEARCH in config:
+                research.enqueue(session, row.tenant_id, row.id, scheduled_for=row.next_run_at)
+            elif config.get(INTENT) is True or FICTION in config:
                 at = row.next_run_at
                 stamp = at.astimezone(UTC) if at.tzinfo else at.replace(tzinfo=UTC)
                 task_refs.append((row.id, row.tenant_id, stamp.isoformat()))
@@ -494,6 +500,7 @@ def process_due_agent_tasks_task() -> int:
                 else:
                     task_refs.append((row.id, row.tenant_id))
         session.flush()
+        research_runs = research.queued_runs(session)
         material_runs = session.scalars(select(AgentRunOrm.id).where(AgentRunOrm.graph_name.in_(MATERIAL_GRAPHS),
             AgentRunOrm.status == "queued").order_by(AgentRunOrm.updated_at, AgentRunOrm.id).limit(25)).all()
         publication_targets = session.execute(select(PublicationTargetOrm.id, PublicationPlanOrm.strategy).join(PublicationPlanOrm).where(
@@ -510,7 +517,9 @@ def process_due_agent_tasks_task() -> int:
             run_agent_task_task.delay(*args)
         for run_id in material_runs:
             process_agent_material_run.delay(run_id)
-        return len(task_refs) + video_count + len(material_runs)
+        for task_id, run_id, tenant_id in research_runs:
+            run_agent_task_task.delay(task_id, tenant_id, research_occurrence_id=run_id)
+        return len(task_refs) + video_count + len(material_runs) + len(research_runs)
     finally:
         try:
             session.close()

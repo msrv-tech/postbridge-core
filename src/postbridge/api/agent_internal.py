@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 from typing import Any, Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, Query, Request
 from fastapi.responses import JSONResponse
@@ -156,6 +157,8 @@ def _agent_run_response_from_result(
 
 
 def _run_step_public_dict(row) -> dict[str, Any]:
+    from postbridge.agent.research import ATTEMPT_STEP, OCCURRENCE_STEP
+
     duration_ms = None
     if row.started_at and row.completed_at:
         duration_ms = int((row.completed_at - row.started_at).total_seconds() * 1000)
@@ -165,7 +168,7 @@ def _run_step_public_dict(row) -> dict[str, Any]:
         "tenant_id": row.tenant_id,
         "step_name": row.step_name,
         "status": row.status,
-        "input": _load_json_object(row.input_json, {}),
+        "input": {} if row.step_name in (ATTEMPT_STEP, OCCURRENCE_STEP) else _load_json_object(row.input_json, {}),
         "output": _load_json_object(row.output_json, {}),
         "duration_ms": duration_ms,
         "started_at": row.started_at,
@@ -392,6 +395,18 @@ def _agent_policy_public_dict(row) -> dict[str, Any]:
     }
 
 
+@router.get("/internal/service/agent/web-evidence/attempts/{operation_id}/context", include_in_schema=False)
+def get_web_evidence_attempt_context(
+    operation_id: UUID, request: Request, tenant_id: str = Depends(require_service_tenant),
+    session: Session = Depends(get_db_session),
+):
+    from postbridge.agent.research import read_context, stopped
+
+    if get_settings().postbridge_app_mode != "saas" or not get_settings().core_service_token:
+        raise stopped("BLOCKED", "Hosted research context is unavailable")
+    return JSONResponse(read_context(session, tenant_id, operation_id), headers={"Cache-Control": "no-store"})
+
+
 @router.get("/internal/service/agent/material-catalogues", include_in_schema=False)
 def list_material_catalogues(_tenant_id: str = Depends(require_service_tenant)):
     from postbridge.integrations.material_catalogues import catalogue_options
@@ -522,6 +537,8 @@ def list_service_agent_tasks(
         config = EditorialExecutionService.parse_task_config(row.task_config_json)
         materials = config.get("materials")
         material_readback = {}
+        if "research" in config:
+            material_readback["research_owner_actor_id"] = row.created_by
         if isinstance(materials, dict):
             material_readback["template_hash"] = task_hash(row)
             if isinstance(materials.get("source"), dict):
@@ -773,9 +790,21 @@ def run_service_agent_task(
     session: Session = Depends(get_db_session),
 ) -> dict[str, Any]:
     task = get_agent_task(session, tenant_id=tenant_id, task_id=task_id)
+    from postbridge.agent import research
     from postbridge.services import editorial_fiction
 
-    if editorial_fiction.KEY in EditorialExecutionService.parse_task_config(task.task_config_json):
+    config = EditorialExecutionService.parse_task_config(task.task_config_json)
+    if research.RESEARCH in config:
+        from postbridge.workers.tasks import run_agent_task_task
+
+        run = research.enqueue(session, tenant_id, task_id, request_key=request.headers.get("Idempotency-Key"))
+        if run is None:
+            raise research.stopped("NOT_FOUND", "Research task is unavailable")
+        session.commit()
+        if run.status == "queued":
+            run_agent_task_task.delay(task_id, tenant_id, research_occurrence_id=run.id)
+        return {"task_id": task.id, "run": _agent_run_public_dict(run, session=session)}
+    if editorial_fiction.KEY in config:
         raise editorial_fiction.failure("REVIEW_REQUIRED", "Fiction is prepared only for its configured occurrence")
     if task.mode == "video_autopilot":
         from postbridge.services.video_schedules import enqueue_video_agent_run

@@ -260,6 +260,9 @@ def _status_code_for_error(exc: PostbridgeError) -> int:
         if any(part in exc.code for part in ("_UNAVAILABLE", "_DISABLED")):
             return 503
         return 422
+    if exc.code.startswith("WEB_EVIDENCE_"):
+        return {"WEB_EVIDENCE_BLOCKED": 403, "WEB_EVIDENCE_NOT_FOUND": 404,
+                "WEB_EVIDENCE_STALE": 409, "WEB_EVIDENCE_REQUEST_KEY_REQUIRED": 409}.get(exc.code, 422)
     if exc.code.startswith(("VALIDATION_", "EDITORIAL_FICTION_")):
         return 422
     if exc.code.startswith("AUTH_"):

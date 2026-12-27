@@ -112,6 +112,7 @@ def make_topic_operations(
                 topic=topic_definition,
                 seed_urls=state.get("seed_urls") or [],
                 workspace_policy=workspace_policy,
+                **({"resolved_sources": state["resolved_research_sources"]} if "resolved_research_sources" in state else {}),
             ),
             "tool_trace": (state.get("tool_trace") or []) + [{"tool": "load_context"}],
         }

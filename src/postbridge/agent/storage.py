@@ -75,6 +75,11 @@ def create_agent_task(
     created_by: str | None,
     preserve_material_instructions: bool = False,
 ) -> AgentTaskOrm:
+    if "research" in task_config:
+        from postbridge.agent.research import validate_config
+
+        policy = validate_config(task_config, mode=mode, owner=created_by)
+        task_config = {**task_config, "research": policy.model_dump(mode="json")}
     if mode == "video_autopilot":
         from postbridge.services.video_schedules import create_video_agent_task
         return create_video_agent_task(session, tenant_id=tenant_id, channel_id=channel_id, goal_text=goal_text,

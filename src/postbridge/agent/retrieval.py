@@ -41,14 +41,17 @@ def fetch_url_source(url: str, *, timeout_seconds: float = 15.0) -> dict[str, An
             retryable=response.status_code >= 500 or response.status_code == 429,
             details={"url": url, "status_code": response.status_code},
         )
-    text = response.text
+    return page_source(str(response.url), response.text)
+
+
+def page_source(url: str, text: str, *, include_images: bool = True) -> dict[str, Any]:
     title_match = re.search(r"<title[^>]*>(.*?)</title>", text, flags=re.IGNORECASE | re.DOTALL)
     title = html.unescape(_collapse_ws(_strip_tags(title_match.group(1)))) if title_match else None
     plain = _collapse_ws(_strip_tags(text))
     published_at, updated_at = _extract_page_timestamps(text)
-    image_urls = _extract_page_image_urls(text, base_url=str(response.url))
+    image_urls = _extract_page_image_urls(text, base_url=url) if include_images else []
     return {
-        "url": str(response.url),
+        "url": url,
         "title": title,
         "text_excerpt": plain[:4000],
         "published_at": published_at,
