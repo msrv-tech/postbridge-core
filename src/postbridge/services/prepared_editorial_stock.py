@@ -4,6 +4,8 @@ import json
 from datetime import UTC, datetime, timedelta
 from uuid import NAMESPACE_URL, uuid5
 
+from sqlalchemy import select
+
 from postbridge.agent.storage import resolve_agent_policy, resolve_agent_workspace_policy
 from postbridge.config import get_settings
 from postbridge.domain.errors import PostbridgeError
@@ -22,13 +24,15 @@ def is_prepared(row):
     return row is not None and row.settings.get("source_mode") == MODE
 
 
-def validate_schedule(db, task, *, managed_output=None):
+def validate_schedule(db, task, *, managed_output=None, actor_verified=False, allow_paused=False):
     config = json.loads(task.task_config_json or "{}")
     if (get_settings().postbridge_app_mode != "saas" or task.mode != "topic_scout" or task.content_item_id
             or task.max_candidates_per_run != 1 or config.get(INTENT) is not True
-            or config.get("search_image_mode") != "generate" or config.get("materials") or config.get("editorial_photo")):
+            or config.get("search_image_mode") != "generate" or config.get("materials")
+            or config.get("editorial_photo") or "research" in config):
         raise buffer._error("ORIGINAL_EDITORIAL_REQUIRED", "Choose a hosted original editorial schedule with one generated image")
-    _, _, target = editorial_media._route(db, task)
+    route = editorial_media._reviewed_route if actor_verified else editorial_media._route
+    _, _, target = route(db, task, allow_paused=True) if allow_paused else route(db, task)
     from postbridge.services import editorial_fiction
 
     if managed_output:
@@ -52,6 +56,27 @@ def matches_slot(item, slot):
     return item.material.get("scheduled_for") == slot
 
 
+def legacy_occurrence(tenant_id, task_id, slot):
+    key = fingerprint([MODE, tenant_id, task_id, slot])
+    return key, str(uuid5(NAMESPACE_URL, f"postbridge:{key}"))
+
+
+def withdrawal_for_slot(db, tenant_id, task_id, slot):
+    _, release_id = legacy_occurrence(tenant_id, task_id, slot)
+    issue = db.scalar(select(ReadyReleaseOrm.issue).where(
+        ReadyReleaseOrm.id == release_id, ReadyReleaseOrm.task_id == task_id, ReadyReleaseOrm.status == "withdrawn",
+    ))
+    return issue["withdrawal_outcome"] if issue else None
+
+
+def occurrence(db, tenant_id, task_id, slot):
+    key, slot_id = legacy_occurrence(tenant_id, task_id, slot)
+    if withdrawal_for_slot(db, tenant_id, task_id, slot):
+        key = fingerprint([MODE, key, "replacement"])
+        slot_id = str(uuid5(NAMESPACE_URL, f"postbridge:{key}"))
+    return key, slot_id
+
+
 def stage_or_observe(db, task, row, now):
     if not task.next_run_at:
         return None
@@ -67,8 +92,7 @@ def stage_or_observe(db, task, row, now):
     if opens_at > now:
         row.next_refill_at = opens_at
         return None
-    occurrence_key = fingerprint([MODE, task.tenant_id, task.id, due.isoformat()])
-    slot_key = str(uuid5(NAMESPACE_URL, f"postbridge:{occurrence_key}"))
+    occurrence_key, slot_key = occurrence(db, task.tenant_id, task.id, due.isoformat())
     item = db.get(ReadyReleaseOrm, slot_key)
     policy = buffer._policy(task, row)
     if item is None:
@@ -84,7 +108,9 @@ def stage_or_observe(db, task, row, now):
                               attempts=0, slots_missing=1, now=now)
         return None
     if item.status == "ready":
-        row.next_refill_at = due
+        receipt = item.issue["production_receipt"]
+        if not receipt.get("producer_artifact_sha256") or item.issue.get("producer_acknowledged") is True:
+            row.next_refill_at = due
         return None
     receipt = item.issue["production_receipt"]
     if row.settings.get("managed_output"):

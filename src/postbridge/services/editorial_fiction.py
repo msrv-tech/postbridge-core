@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 from botocore.exceptions import BotoCoreError, ClientError
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError as SchemaError, model_validator
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from postbridge.agent.policies import evaluate_policy_guardrails
 from postbridge.agent.storage import (
@@ -20,7 +20,7 @@ from postbridge.agent.storage import (
 from postbridge.agent.tools import fingerprint_text
 from postbridge.domain.errors import ValidationError
 from postbridge.integrations.material_mcp import OccurrenceStopped
-from postbridge.models.domain import ContentItemOrm, MediaAssetOrm
+from postbridge.models.domain import AgentRunOrm, ContentItemOrm, MediaAssetOrm, PublicationPlanOrm
 from postbridge.models.ready_release import ReadyReleaseOrm
 from postbridge.services import ready_release_buffer as buffer
 from postbridge.infrastructure.media_storage import managed_media_url, read_media_object
@@ -138,6 +138,107 @@ def body_key(scene):
 
 def exact_scene_hash(scene):
     return fingerprint(scene.model_dump(mode="json"))
+
+
+def retained_delivery(db, task, row, profile, final_release_id, *, require_all):
+    """Only delivered occurrences of this exact legacy approval drain its stock."""
+    from postbridge.models.ready_release import ReadyReleaseOutcomeOrm
+
+    expected_review = review_hash(task, profile)
+    if row.settings.get("expected_fiction_review_hash") != expected_review:
+        return False
+    receipts = db.execute(select(ReadyReleaseOrm.id, ReadyReleaseOrm.issue).join(
+        ReadyReleaseOutcomeOrm, ReadyReleaseOutcomeOrm.release_id == ReadyReleaseOrm.id).where(
+            ReadyReleaseOrm.task_id == task.id,
+            ReadyReleaseOutcomeOrm.task_id == task.id,
+            ReadyReleaseOutcomeOrm.tenant_id == task.tenant_id,
+            ReadyReleaseOutcomeOrm.state == "delivered",
+            ReadyReleaseOrm.issue["production_receipt"]["fiction"]["review_hash"].as_string() == expected_review,
+    ).order_by(ReadyReleaseOutcomeOrm.slot_at.desc())).all()
+    delivered = {issue["production_receipt"]["fiction"]["scene_hash"] for _, issue in receipts}
+    return (bool(receipts) and receipts[0][0] == final_release_id
+            and (not require_all or all(exact_scene_hash(scene) in delivered for scene in profile.scenes)))
+
+
+def withdraw_occurrence(db, task, profile, row, slot, policy, withdrawal):
+    """Keep the original production receipt and seal the exact unsent approval."""
+    from postbridge.models.ready_release import ReadyReleaseOutcomeOrm
+    from postbridge.services.prepared_editorial_stock import MODE, legacy_occurrence
+    from postbridge.services.ready_release_outcomes import outcome_key
+
+    scene = next((scene for scene in profile.scenes if scene.id == withdrawal.replacement_scene_id), None)
+    if not scene or not scene.media_sha256 or policy.min_images != 1 or policy.max_images != 1:
+        raise buffer._error("TRANSITION_CHANGED", "Choose an approved scene with its reviewed image")
+    scene_key = exact_scene_hash(scene)
+    prior = db.scalar(select(ReadyReleaseOrm.id).join(
+        ReadyReleaseOutcomeOrm, ReadyReleaseOutcomeOrm.release_id == ReadyReleaseOrm.id).where(
+            ReadyReleaseOrm.task_id == task.id,
+            ReadyReleaseOutcomeOrm.tenant_id == task.tenant_id,
+            ReadyReleaseOrm.task_id == task.id,
+            ReadyReleaseOutcomeOrm.state == "delivered",
+            ReadyReleaseOrm.issue["production_receipt"]["fiction"]["scene_hash"].as_string() == scene_key,
+    ).limit(1))
+    if prior:
+        raise buffer._error("TOPIC_REPEAT", "This reviewed scene has already been published")
+
+    label = policy.disclosure_by_language.get(profile.locale)
+    if policy.disclosure_by_language and label is None:
+        raise buffer._error("TRANSITION_CHANGED", "Confirm the current caption language")
+    # Keep the already validated dialogue and make its configured disclosure exact.
+    parts = [scene.title, scene.body] if label is None else [label, scene.title, scene.body]
+    expected_caption = sha256("\n\n".join(parts).encode("utf-8")).hexdigest()
+    if withdrawal.expected_caption_sha256 != expected_caption:
+        raise buffer._error("TRANSITION_CHANGED", "Confirm the exact revised caption")
+
+    receipt_json = ReadyReleaseOrm.issue["production_receipt"]
+    unsettled = db.scalar(select(ReadyReleaseOrm.id).outerjoin(AgentRunOrm,
+        (AgentRunOrm.id == receipt_json["run_id"].as_string())
+        & (AgentRunOrm.tenant_id == task.tenant_id)
+        & (AgentRunOrm.agent_task_id == task.id)).where(
+            ReadyReleaseOrm.task_id == task.id, or_(
+                receipt_json["fiction_index"]["state"].as_string() == "pending",
+                AgentRunOrm.status.in_(("queued", "running")),
+            ),
+    ).limit(1))
+    if unsettled:
+        raise buffer._error("TRANSITION_NOT_DRAINED", "Resolve the old preparation on its original request")
+
+    slot_text = slot.isoformat()
+    key, release_id = legacy_occurrence(task.tenant_id, task.id, slot_text)
+    if db.get(ReadyReleaseOutcomeOrm, outcome_key(task.tenant_id, task.id, slot)):
+        raise buffer._error("TRANSITION_NOT_DRAINED", "The old slot already has a delivery outcome")
+    item = db.get(ReadyReleaseOrm, release_id, populate_existing=True)
+    old_policy = buffer._policy(task, row)
+    if item is not None and (item.task_id != task.id or item.policy_hash != old_policy
+                            or item.slot_at is not None or item.status not in {"preparing", "ready"}):
+        raise buffer._error("TRANSITION_NOT_DRAINED", "The old preparation is not safe to withdraw")
+    issue = item.issue if item else {"production_receipt": {"kind": "editorial"}}
+    receipt = issue["production_receipt"]
+    run = db.get(AgentRunOrm, receipt.get("run_id"), populate_existing=True) if receipt.get("run_id") else None
+    content_id = receipt.get("content_item_id")
+    if (receipt.get("fiction_index", {}).get("state") == "pending" or receipt.get("media_job_id")
+            or receipt.get("run_id") and (run is None or run.status in {"queued", "running"})):
+        raise buffer._error("TRANSITION_NOT_DRAINED", "Resolve the old preparation on its original request")
+    if content_id:
+        draft = db.scalar(select(ContentItemOrm).where(ContentItemOrm.id == content_id,
+            ContentItemOrm.tenant_id == task.tenant_id).with_for_update().execution_options(populate_existing=True))
+        if (draft is None or draft.status != "draft" or draft.author_user_id != task.created_by
+                or _load_json(draft.body_structured_json).get("scheduled_publish_at")
+                or db.scalar(select(PublicationPlanOrm.id).where(
+                    PublicationPlanOrm.tenant_id == task.tenant_id,
+                    PublicationPlanOrm.content_item_id == content_id).limit(1))):
+            raise buffer._error("TRANSITION_NOT_DRAINED", "The old draft may already have a delivery")
+    if item is None:
+        item = ReadyReleaseOrm(id=release_id, task_id=task.id, policy_hash=old_policy, material_fingerprint=key,
+            material={"source_mode": MODE, "scheduled_for": slot_text, "asset_ids": []})
+        db.add(item)
+    item.status = "withdrawn"
+    item.issue = {**issue, "withdrawal_outcome": {
+        "release_id": release_id, "scheduled_for": slot_text, "state": "withdrawn", "target_count": 0,
+        "actor_user_id": task.created_by, "legacy_policy_hash": old_policy,
+        "legacy_draft_id": content_id, "replacement_title": scene.title, "language": profile.locale,
+        "caption_sha256": expected_caption, "file_sha256": scene.media_sha256,
+    }}
 
 
 def _used_body_keys(db, task, exclude_content_ids=()):

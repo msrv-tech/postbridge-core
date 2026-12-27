@@ -825,6 +825,17 @@ def run_service_agent_task(
         )
     orchestrator = EditorialExecutionService(session)
     task_config = orchestrator.parse_task_config(task.task_config_json)
+    from postbridge.services.prepared_editorial_stock import INTENT
+
+    if task_config.get(INTENT) is True:
+        from postbridge.models.ready_release import ReadyReleaseBufferOrm
+
+        row = session.get(ReadyReleaseBufferOrm, task.id, populate_existing=True)
+        if row and row.tenant_id == tenant_id and row.channel_id == task.channel_id and row.settings.get("managed_output"):
+            from postbridge.domain.errors import ValidationError
+
+            raise ValidationError(code="VALIDATION_MANAGED_EDITORIAL_RUN",
+                                  message="Prepare a draft through the reviewed output workflow")
     if task_config.get("materials"):
         from postbridge.services.material_selections import enqueue, material_error, DRAFT_GRAPH
         from postbridge.workers.tasks import process_agent_material_run

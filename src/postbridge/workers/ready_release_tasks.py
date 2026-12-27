@@ -38,6 +38,10 @@ def refill_ready_buffer(task_id, tenant_id, refill_ticket_id=None):
         from postbridge.workers.tasks import run_agent_task_task
 
         run_agent_task_task.delay(task_id, tenant_id, preparation_id=preparation_id)
+    elif refill_ticket_id is None:
+        from postbridge.services.managed_producer_hosted import prepare_in_window
+
+        prepare_in_window(SESSION_LOCAL, tenant_id, task_id)
 
 
 @celery_app.task(name="postbridge.ready_buffer.request_admission", soft_time_limit=40, time_limit=50)

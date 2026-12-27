@@ -38,12 +38,13 @@ def _diagnostic(reason: str, message: str) -> ValidationError:
     return ValidationError(code=f"EDITORIAL_MEDIA_{reason}", message=message)
 
 
-def _route(session, task):
+def _reviewed_route(session, task, *, allow_paused=False):
     try:
         consent = EditorialMediaConsent.model_validate(_load_json(task.task_config_json).get(STRATEGY))
     except ValueError:
         raise _diagnostic("CONSENT_REQUIRED", "Confirm one reviewed bridge for this draft") from None
-    if not task.created_by or task.status != "active" or task.autonomy_mode != "guarded_auto_publish":
+    eligible = task.status == "active" or (allow_paused and task.status == "paused")
+    if not task.created_by or not eligible or task.autonomy_mode != "guarded_auto_publish":
         raise _diagnostic("CONSENT_REQUIRED", "The schedule no longer permits automatic delivery")
     policy, _ = resolve_agent_policy(session, tenant_id=task.tenant_id, channel_id=task.channel_id, mode=task.autonomy_mode)
     if policy.requires_review or not policy.auto_dispatch:
@@ -64,6 +65,11 @@ def _route(session, task):
         raise _diagnostic("BRIDGE_CHANGED", "The selected image bridge is no longer available or matches a different configuration")
     if resolve_bridge_adaptation_mode(bridge.settings_json) != "rule_only":
         raise _diagnostic("REVIEW_REQUIRED", "Review the draft manually when the selected bridge uses AI adaptation")
+    return consent, bridge, target
+
+
+def _route(session, task, *, allow_paused=False):
+    consent, bridge, target = _reviewed_route(session, task, allow_paused=allow_paused)
     from postbridge.services.material_selections import _assert_actor
     settings = get_settings()
     if settings.postbridge_app_mode == "saas" and not (settings.saas_base_url and settings.status_event_webhook_token):

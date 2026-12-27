@@ -2,7 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from uuid import NAMESPACE_URL, UUID, uuid5
+from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from sqlalchemy import select
@@ -27,6 +27,8 @@ class ManagedOutputPreparation(BaseModel):
     artifact_id: UUID
     content_item_id: UUID
     scheduled_for: AwareDatetime
+    expected_policy_hash: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    producer_artifact_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 def _current(db, task, item=None):
@@ -61,7 +63,7 @@ def _snapshot(db, task, item, *, allow_plan=False, verify_frames=False):
     from postbridge.agent.storage import resolve_agent_policy, resolve_agent_workspace_policy
     from postbridge.integrations.telegram.photo_validation import is_valid_telegram_photo
     from postbridge.integrations.telegram.publisher import MAX_NATIVE_ARTICLE_ATTACHMENTS, validate_article_media
-    from postbridge.services.prepared_editorial_stock import draft_hash
+    from postbridge.services.prepared_editorial_stock import draft_hash, withdrawal_for_slot
 
     row, policy = _current(db, task, item)
     receipt = item.issue["production_receipt"]
@@ -95,6 +97,12 @@ def _snapshot(db, task, item, *, allow_plan=False, verify_frames=False):
                         "content_type": image.content_type})
     if len({output["sha256"] for output in outputs}) != len(outputs):
         raise buffer._error("MATERIALS_CHANGED", "Each image in the output must be distinct")
+    withdrawal = withdrawal_for_slot(db, task.tenant_id, task.id, item.material["scheduled_for"])
+    if withdrawal and (withdrawal["actor_user_id"] != task.created_by
+                       or (content.title, locale.locale) != (withdrawal["replacement_title"], withdrawal["language"])
+                       or sha256(post.text.encode("utf-8")).hexdigest() != withdrawal["caption_sha256"]
+                       or [output["sha256"] for output in outputs] != [withdrawal["file_sha256"]]):
+        raise buffer._error("ISSUE_CHANGED", "The replacement differs from the authorized caption or image")
     scope = {"tenant_id": task.tenant_id, "channel_id": task.channel_id}
     _, editorial_policy = resolve_agent_policy(db, **scope, mode=task.autonomy_mode)
     _, workspace_policy = resolve_agent_workspace_policy(db, **scope)
@@ -128,18 +136,44 @@ def _response(item):
             "output_set": issue["candidate"]["managed_output"], "content_item_id": issue["candidate"]["content_item_id"]}
 
 
+def producer_context(db, tenant, task_id, *, now=None):
+    task = buffer._task(db, tenant, task_id, lock=False)
+    row, policy = _current(db, task)
+    if not policy.producer:
+        raise buffer._error("CONSENT_REQUIRED", "No managed producer is approved for the schedule")
+    due = utc(task.next_run_at)
+    now = now or datetime.now(UTC)
+    if not due - timedelta(minutes=row.settings["lead_minutes"]) <= now < due:
+        raise buffer._error("DEADLINE_MISSED", "Choose the current preparation window")
+    consent, _, _ = editorial_media._route(db, task)
+    return {"tenant_id": tenant, "task_id": task.id, "actor_user_id": task.created_by, "bridge_id": consent.bridge_id,
+            "policy_hash": buffer._policy(task, row), "scheduled_for": due.isoformat(),
+            "min_images": policy.min_images, "max_images": policy.max_images,
+            "producer": policy.producer.model_dump(mode="json", exclude_none=True)}
+
+
 def stage(db, tenant, task_id, body, *, now=None):
-    from postbridge.services.prepared_editorial_stock import stage_or_observe
+    from postbridge.services.prepared_editorial_stock import occurrence, stage_or_observe
 
     now = now or datetime.now(UTC)
     task = buffer._task(db, tenant, task_id, lock=True)
-    row, _ = _current(db, task)
+    row, policy = _current(db, task)
+    if body.expected_policy_hash is not None and (
+        policy.producer is None or body.expected_policy_hash != buffer._policy(task, row)
+    ):
+        raise buffer._error("POLICY_CHANGED", "The managed producer grant has changed")
     if task.created_by != body.actor_user_id:
         raise buffer._error("CONSENT_REQUIRED", "The current schedule owner is required")
     requested = body.scheduled_for.astimezone(UTC)
-    slot_id = str(uuid5(NAMESPACE_URL, f"postbridge:{fingerprint(['prepared_editorial', tenant, task.id, requested.isoformat()])}"))
+    _, slot_id = occurrence(db, tenant, task.id, requested.isoformat())
     candidate = {"kind": "editorial", KEY: True, "content_item_id": str(body.content_item_id),
                  "artifact_id": str(body.artifact_id), "release_id": slot_id}
+    if body.producer_artifact_sha256 is not None:
+        approval = policy.producer.standing_approval if policy.producer else None
+        if (body.expected_policy_hash is None or approval is None
+                or approval.scheduled_for != requested or approval.artifact_sha256 != body.producer_artifact_sha256):
+            raise buffer._error("CONSENT_REQUIRED", "Confirm the exact producer output and its rights")
+        candidate["producer_artifact_sha256"] = body.producer_artifact_sha256
     item = db.get(ReadyReleaseOrm, slot_id, populate_existing=True)
     if item is not None and item.policy_hash != buffer._policy(task, row):
         raise buffer._error("POLICY_CHANGED", "The preparation has another policy")
@@ -161,8 +195,16 @@ def stage(db, tenant, task_id, body, *, now=None):
         frozen = _snapshot(db, task, item, verify_frames=True)
         item.material = {**item.material, "asset_ids": [entry["asset_id"] for entry in frozen[KEY]]}
         item.issue = {**item.issue, "candidate": frozen, "review_hash": fingerprint(frozen)}
-        buffer._update_status(db, row, "READY_BUFFER_REVIEW_REQUIRED", stage="approval", attempts=0,
-                              slots_missing=1, now=now)
+        if body.producer_artifact_sha256 is None:
+            buffer._update_status(db, row, "READY_BUFFER_REVIEW_REQUIRED", stage="approval", attempts=0,
+                                  slots_missing=1, now=now)
+        else:
+            _assert_standing_output(db, item, policy, frozen)
+            _require_fresh(db, task, frozen)
+            item.status = "ready"
+            item.issue = {**item.issue, "snapshot": frozen, "hash": fingerprint(frozen),
+                          "decision": "standing_approved"}
+            buffer._update_status(db, row, None, stage="approval", attempts=0, slots_missing=0, now=now)
     return _response(item)
 
 def read_review(db, tenant, task_id, release_id):
@@ -171,11 +213,24 @@ def read_review(db, tenant, task_id, release_id):
 
 
 def _require_fresh(db, task, snapshot):
+    from postbridge.models.domain import AgentTaskOrm
+    from postbridge.services.prepared_editorial_stock import withdrawal_for_slot
     from postbridge.services.topic_novelty import Topic, TopicHistory, lock_channel
 
     lock_channel(db, task.tenant_id, task.channel_id)
     content = db.get(ContentItemOrm, snapshot["content_item_id"], populate_existing=True)
-    novelty = TopicHistory(db, task.tenant_id, task.channel_id, exclude_content_ids=(content.id,)).compare(
+    excluded = [content.id]
+    withdrawal = withdrawal_for_slot(db, task.tenant_id, task.id, snapshot["scheduled_for"])
+    if withdrawal and (draft_id := withdrawal["legacy_draft_id"]) and draft_id != content.id:
+        draft = db.get(ContentItemOrm, draft_id, populate_existing=True)
+        if (draft and draft.tenant_id == task.tenant_id and draft.author_user_id == task.created_by
+                and draft.status == "draft" and not _load_extra(draft.body_structured_json).get("scheduled_publish_at")
+                and not db.scalar(select(PublicationPlanOrm.id).where(
+                    PublicationPlanOrm.tenant_id == task.tenant_id, PublicationPlanOrm.content_item_id == draft_id).limit(1))
+                and not db.scalar(select(AgentTaskOrm.id).where(AgentTaskOrm.tenant_id == task.tenant_id,
+                    AgentTaskOrm.content_item_id == draft_id, AgentTaskOrm.status == "active").limit(1))):
+            excluded.append(draft_id)
+    novelty = TopicHistory(db, task.tenant_id, task.channel_id, exclude_content_ids=excluded).compare(
         Topic(content.title or "", body=content.body_markdown or ""))
     if novelty["decision"] != "fresh":
         raise buffer._error("TOPIC_INDEX_PENDING" if novelty["decision"] == "pending" else "TOPIC_REPEAT",
@@ -216,13 +271,31 @@ def resolve_review(db, tenant, task_id, release_id, body):
     return _response(item)
 
 
+def _assert_standing_output(db, item, policy, snapshot):
+    approval = policy.producer.standing_approval if policy.producer else None
+    content = db.get(ContentItemOrm, snapshot["content_item_id"])
+    if (approval is None or approval.scheduled_for != datetime.fromisoformat(item.material["scheduled_for"])
+            or item.issue["production_receipt"].get("producer_artifact_sha256") != approval.artifact_sha256
+            or content.title != approval.title or content.body_markdown != approval.caption
+            or content.language != approval.language
+            or [entry["sha256"] for entry in snapshot[KEY]] != approval.file_sha256):
+        raise buffer._error("ISSUE_CHANGED", "The material is outside the exact owner approval")
+
+
 def approved_snapshot(db, task, receipt, material, *, dispatch=False):
     item = _find(db, task, receipt["release_id"])
-    if item.material != material or item.issue["production_receipt"] != receipt or item.issue.get("decision") != "approved":
+    decision = item.issue.get("decision")
+    if item.material != material or item.issue["production_receipt"] != receipt or decision not in {"approved", "standing_approved"}:
         raise buffer._error("ISSUE_CHANGED", "This exact output needs owner review")
     snapshot = _snapshot(db, task, item, allow_plan=dispatch)
     if fingerprint(snapshot) != item.issue["review_hash"]:
         raise buffer._error("ISSUE_CHANGED", "The reviewed draft or managed bytes changed")
+    if decision == "standing_approved":
+        from postbridge.services.managed_producer_hosted import authorize_delivery
+
+        _, policy = _current(db, task, item)
+        _assert_standing_output(db, item, policy, snapshot)
+        authorize_delivery(task, item, snapshot)
     if not dispatch:
         _require_fresh(db, task, snapshot)
     return snapshot

@@ -54,6 +54,8 @@ class FinalizeClaim(BaseModel):
 def _failure(request, exc, *, claim=False):
     code = exc.code
     status_code = 404 if code == "READY_BUFFER_NOT_FOUND" else 409 if claim else 422
+    if code in {"READY_BUFFER_TRANSITION_CHANGED", "READY_BUFFER_TRANSITION_NOT_DRAINED"}:
+        status_code = 409
     if code in {"READY_BUFFER_CONSENT_REQUIRED", "MATERIAL_ACTOR_REVOKED"}:
         status_code = 403
     if code == "MATERIAL_AUTH_SERVICE_UNAVAILABLE":
@@ -76,6 +78,17 @@ def ready_buffer_status(task_id: UUID, request: Request, tenant_id: str = Depend
                             headers={"Cache-Control": "no-store"})
     except PostbridgeError as exc:
         return _failure(request, exc)
+
+
+@router.get(PATH + "/producer-context", include_in_schema=False)
+def read_ready_producer_context(task_id: UUID, request: Request,
+                                tenant_id: str = Depends(_authenticated_service_tenant),
+                                session: Session = Depends(get_db_session)):
+    try:
+        result = managed_editorial_output.producer_context(session, tenant_id, str(task_id))
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    except PostbridgeError as exc:
+        return _failure(request, exc, claim=True)
 
 
 @router.put(PATH, include_in_schema=False)
