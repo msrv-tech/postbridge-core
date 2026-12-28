@@ -793,7 +793,10 @@ def run_service_agent_task(
     from postbridge.agent import research
     from postbridge.services import editorial_fiction
 
+    from postbridge.services.editorial_writer_transition import require_current_writer
+
     config = EditorialExecutionService.parse_task_config(task.task_config_json)
+    require_current_writer(config)
     if research.RESEARCH in config:
         from postbridge.workers.tasks import run_agent_task_task
 
@@ -852,10 +855,6 @@ def run_service_agent_task(
         elif run.status == "queued":
             process_agent_material_run.delay(run.id)
         return {"task_id": task.id, "run": _agent_run_public_dict(run, session=session)}
-    photo_policy = None
-    if task_config.get("editorial_photo"):
-        from postbridge.services.editorial_photo import EditorialPhotoPolicy
-        photo_policy = EditorialPhotoPolicy.model_validate(task_config["editorial_photo"])
     result = orchestrator.run_once(
         tenant_id=tenant_id,
         channel_id=task.channel_id,
@@ -874,7 +873,6 @@ def run_service_agent_task(
         ),
         seed_urls=task_config.get("seed_urls") if isinstance(task_config.get("seed_urls"), list) else None,
         require_source_approval=bool(task_config.get("require_source_approval")),
-        editorial_photo_policy=photo_policy,
     )
     session.commit()
     run_payload = _agent_run_response_from_result(session, tenant_id=tenant_id, result=result)

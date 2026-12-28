@@ -317,19 +317,21 @@ def recover_stuck_jobs_task() -> int:
 def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None = None,
                         *, preparation_id: str | None = None, research_occurrence_id: str | None = None) -> dict:
     session = SESSION_LOCAL()
-    claimed_editorial_run_id = None
     try:
         task = get_agent_task(session, tenant_id=tenant_id, task_id=task_id)
         from postbridge.services import prepared_editorial_stock
 
+        orchestrator = EditorialExecutionService(session)
+        task_config = orchestrator.parse_task_config(task.task_config_json)
+        if "editorial_photo" in task_config:
+            return {"diagnostic": "VALIDATION_RETIRED_EDITORIAL_ALBUM"}
         preparation = None
         if preparation_id:
             preparation = prepared_editorial_stock.acquire(session, task, preparation_id)
             if preparation is None:
                 return {}
-        orchestrator = EditorialExecutionService(session)
-        task_config = orchestrator.parse_task_config(task.task_config_json)
         from postbridge.services import editorial_fiction
+
 
         if "research" in task_config and research_occurrence_id is None:
             return {}  # Discard earlier generic queue messages for this now-keyed task.
@@ -355,36 +357,6 @@ def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None 
             from postbridge.services.ready_release_buffer import enabled
             if original_editorial or task.content_item_id or enabled(session, task):
                 return schedule_ready_draft(session, tenant_id=tenant_id, task_id=task_id, scheduled_for=scheduled_for)
-        photo_policy = photo_slot = None
-        if research_occurrence_id is None and task_config.get("editorial_photo"):
-            from postbridge.agent.scheduling import next_run_at_from_cron
-            from postbridge.models.domain import AgentTaskOrm
-            from postbridge.services.editorial_photo import EditorialPhotoPolicy
-            task = session.scalar(select(AgentTaskOrm).where(AgentTaskOrm.id == task_id, AgentTaskOrm.tenant_id == tenant_id)
-                                  .with_for_update().execution_options(populate_existing=True))
-            due = task.next_run_at if task else None
-            if due and due.tzinfo is None:
-                due = due.replace(tzinfo=UTC)
-            now = datetime.now(UTC)
-            if not task or task.status != "active" or not due or scheduled_for != due.isoformat() or due > now:
-                return {}
-            task_config = orchestrator.parse_task_config(task.task_config_json)
-            if "editorial_photo" not in task_config:
-                return {}
-            photo_policy = EditorialPhotoPolicy.model_validate(task_config["editorial_photo"])
-            task.next_run_at = next_run_at_from_cron(task.schedule_cron, base=now, timezone=task.timezone)
-            if get_settings().postbridge_app_mode == "saas":
-                from postbridge.services.editorial_album_index import claimed_slot
-
-                photo_slot = claimed_slot(task, due)
-            from postbridge.agent.storage import create_agent_run
-
-            claim_run = create_agent_run(session, tenant_id=tenant_id, channel_id=task.channel_id,
-                graph_name=task.mode, trigger_type="scheduled", user_request=task.goal_text,
-                topic_definition=task.goal_text if task.mode == "topic_scout" else None,
-                agent_task_id=task.id, content_item_id=task.content_item_id, model=None, provider_type=None)
-            claimed_editorial_run_id = claim_run.id
-            session.commit()
         result = orchestrator.run_once(
             tenant_id=tenant_id,
             channel_id=task.channel_id,
@@ -400,12 +372,8 @@ def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None 
             ),
             search_image_mode=task_config.get("search_image_mode"),
             seed_urls=task_config.get("seed_urls") if isinstance(task_config.get("seed_urls"), list) else None,
-            editorial_photo_policy=photo_policy,
-            editorial_photo_slot=photo_slot,
-            editorial_photo_publish=bool(photo_policy),
             **({"editorial_preparation": preparation} if preparation is not None else {}),
             **({"research_occurrence_id": research_occurrence_id} if research_occurrence_id is not None else {}),
-            **({"claimed_editorial_run_id": claimed_editorial_run_id} if claimed_editorial_run_id else {}),
         )
         if preparation is not None:
             prepared_editorial_stock.bind_draft(session, task_id, preparation_id, result)
@@ -444,16 +412,6 @@ def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None 
                 usage_event_payload["event_id"],
             )
         return result
-    except PostbridgeError as exc:
-        if claimed_editorial_run_id:
-            from postbridge.agent.storage import mark_run_failed
-
-            session.rollback()
-            claim_run = get_agent_run(session, tenant_id=tenant_id, run_id=claimed_editorial_run_id)
-            if claim_run.status == "queued":
-                mark_run_failed(session, claim_run, error_code=exc.code, error_message="Scheduled editorial admission stopped")
-                session.commit()
-        raise
     finally:
         session.close()
 
@@ -489,7 +447,6 @@ def process_due_agent_tasks_task() -> int:
         from postbridge.services.video_schedules import enqueue_video_agent_run
         from postbridge.models.domain import AgentRunOrm, PublicationPlanOrm
         from postbridge.services.editorial_media import STRATEGY as MEDIA_STRATEGY
-        from postbridge.services.editorial_photo import PHOTO_STRATEGY
         from postbridge.services.reviewed_publication import STRATEGY as REVIEWED_STRATEGY
         from postbridge.services.material_selections import MATERIAL_GRAPHS, enqueue
         from postbridge.services.editorial_fiction import KEY as FICTION
@@ -499,6 +456,8 @@ def process_due_agent_tasks_task() -> int:
         video_count = 0
         for row in due:
             config = EditorialExecutionService.parse_task_config(getattr(row, "task_config_json", None))
+            if "editorial_photo" in config:
+                continue
             if research.RESEARCH in config:
                 research.enqueue(session, row.tenant_id, row.id, scheduled_for=row.next_run_at)
             elif config.get(INTENT) is True or FICTION in config:
@@ -511,8 +470,7 @@ def process_due_agent_tasks_task() -> int:
             else:
                 if config.get("materials"):
                     enqueue(session, row.id, row.tenant_id, scheduled=True)
-                elif config.get("editorial_photo") or ("editorial_media" in config and
-                                                        (row.content_item_id or enabled(session, row))):
+                elif "editorial_media" in config and (row.content_item_id or enabled(session, row)):
                     at = row.next_run_at
                     stamp = at if at.tzinfo else at.replace(tzinfo=UTC)
                     if "editorial_media" in config:
@@ -525,12 +483,12 @@ def process_due_agent_tasks_task() -> int:
         material_runs = session.scalars(select(AgentRunOrm.id).where(AgentRunOrm.graph_name.in_(MATERIAL_GRAPHS),
             AgentRunOrm.status == "queued").order_by(AgentRunOrm.updated_at, AgentRunOrm.id).limit(25)).all()
         publication_targets = session.execute(select(PublicationTargetOrm.id, PublicationPlanOrm.strategy).join(PublicationPlanOrm).where(
-            PublicationPlanOrm.strategy.in_((PHOTO_STRATEGY, MEDIA_STRATEGY, REVIEWED_STRATEGY)),
+            PublicationPlanOrm.strategy.in_((MEDIA_STRATEGY, REVIEWED_STRATEGY)),
             PublicationPlanOrm.status == "scheduled",
             PublicationTargetOrm.status == "pending").order_by(PublicationTargetOrm.created_at).limit(25)).all()
         session.commit()
         session.close()
-        prefixes = {PHOTO_STRATEGY: "editorial-photo", MEDIA_STRATEGY: "editorial-media",
+        prefixes = {MEDIA_STRATEGY: "editorial-media",
                     REVIEWED_STRATEGY: "reviewed-publication"}
         for target_id, strategy in publication_targets:
             process_publication_target_task.delay(target_id, f"{prefixes[strategy]}:{target_id}")

@@ -346,6 +346,9 @@ class PublicationTargetExecutor:
         if target.status == PUBLICATION_TARGET_PUBLISHED:
             return 0
 
+        plan = self.session.get(PublicationPlanOrm, target.publication_plan_id)
+        if plan is not None and plan.strategy == "editorial_photo":
+            return 0
         _assert_target_policy(self.session, target)
         from postbridge.services.video_publication import approval_for_plan, approved_payload
         video_approval = approval_for_plan(self.session, target.publication_plan_id)
@@ -394,7 +397,6 @@ class PublicationTargetExecutor:
         )
         from postbridge.services import reviewed_publication
 
-        plan = self.session.get(PublicationPlanOrm, target.publication_plan_id)
         reviewed = plan is not None and plan.strategy == reviewed_publication.STRATEGY
         tracking = None
         content: ContentItemOrm | None = None
@@ -429,12 +431,8 @@ class PublicationTargetExecutor:
                 post.link_url = reviewed_link
             from postbridge.services.editorial_media import verify_scheduled_target
             editorial_media_approval = not video_approval and verify_scheduled_target(self.session, target, content, post)
-            photo_approval = False
-            if target.platform == "telegram" and not video_approval:
-                from postbridge.services.editorial_photo import approved_album
-                photo_approval = approved_album(self.session, target, content, post)
-                if not photo_approval and post.article_media is None:
-                    _set_telegram_managed_image_type(self.session, target.tenant_id, post)
+            if target.platform == "telegram" and not video_approval and post.article_media is None:
+                _set_telegram_managed_image_type(self.session, target.tenant_id, post)
             slug = _resolve_target_channel_slug(channel)
             cred_row = load_channel_credential_row(self.session, channel.id, target.tenant_id)
             if target.platform == "x":
@@ -443,8 +441,6 @@ class PublicationTargetExecutor:
                 credentials = prepare_publish_credentials(self.session, channel, cred_row)
             else:
                 credentials = decode_publish_credentials_for_platform(target.platform, cred_row)
-            if photo_approval and (not credentials or not credentials.bot_token):
-                raise ValidationError(code="EDITORIAL_PHOTO_BRIDGE_CHANGED", message="Connect the selected album destination's Telegram bot")
             publisher = self._publisher or get_publisher(target.platform)
             if (target.platform == "instagram" and not video_approval and post.article_media
                     and content is not None and content.tenant_id == target.tenant_id):
@@ -560,7 +556,7 @@ class PublicationTargetExecutor:
                 reviewed_publication.record_delivery(self.session, tracking, external_id)
             if receipt:
                 target.external_url = receipt.url
-            elif (video_approval or photo_approval or (editorial_media_approval and target.platform == "telegram")) and external_id:
+            elif (video_approval or (editorial_media_approval and target.platform == "telegram")) and external_id:
                 raw_slug = slug.removeprefix("tg/").removeprefix("@")
                 import re
                 if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,}", raw_slug):
@@ -571,7 +567,7 @@ class PublicationTargetExecutor:
             enqueue_publication_target_status_changed(
                 self.session, target, correlation_id=correlation_id
             )
-            if (video_approval or photo_approval or editorial_media_approval) and content:
+            if (video_approval or editorial_media_approval) and content:
                 self.session.flush()
                 remaining = self.session.scalar(select(PublicationTargetOrm.id).where(
                     PublicationTargetOrm.publication_plan_id == target.publication_plan_id,

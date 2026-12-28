@@ -525,10 +525,11 @@ def validate_base_settings(settings: Settings) -> None:
         raise ConfigurationError(
             f"POSTBRIDGE_DEFAULT_TIMEZONE invalid: {settings.postbridge_default_timezone!r}"
         ) from exc
-    if settings.agent_search_backend not in {"disabled", "duckduckgo", "searxng"}:
-        raise ConfigurationError(
-            f"AGENT_SEARCH_BACKEND must be one of 'disabled', 'duckduckgo', 'searxng'; got {settings.agent_search_backend!r}"
-        )
+    supported_search_backends = {"disabled", "searxng"}
+    if settings.agent_search_backend not in supported_search_backends:
+        raise ConfigurationError("AGENT_SEARCH_BACKEND must be 'disabled' or 'searxng'.")
+    if any(backend not in supported_search_backends for backend in settings.agent_search_backends):
+        raise ConfigurationError("AGENT_SEARCH_BACKENDS may contain only 'disabled' or 'searxng'.")
     if settings.agent_search_max_results <= 0:
         raise ConfigurationError("AGENT_SEARCH_MAX_RESULTS must be > 0.")
     if settings.agent_search_max_source_age_hours <= 0:
@@ -557,8 +558,9 @@ def validate_base_settings(settings: Settings) -> None:
         raise ConfigurationError("AGENT_TRACE_COMPACTION_MODE must be one of: drop, summary.")
     if settings.agent_review_body_retention_days <= 0:
         raise ConfigurationError("AGENT_REVIEW_BODY_RETENTION_DAYS must be > 0.")
-    if settings.agent_search_backend == "searxng" and not settings.agent_search_searxng_base_url:
-        raise ConfigurationError("AGENT_SEARCH_SEARXNG_BASE_URL must be set when AGENT_SEARCH_BACKEND=searxng.")
+    search_backends = settings.agent_search_backends or (settings.agent_search_backend,)
+    if "searxng" in search_backends and not settings.agent_search_searxng_base_url:
+        raise ConfigurationError("AGENT_SEARCH_SEARXNG_BASE_URL must be set when SearXNG is enabled.")
     if settings.agent_cleanup_retention_days <= 0:
         raise ConfigurationError("AGENT_CLEANUP_RETENTION_DAYS must be > 0.")
     if settings.agent_trace_retention_days <= 0:

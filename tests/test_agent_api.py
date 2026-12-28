@@ -1594,112 +1594,54 @@ def test_collect_topic_sources_applies_max_age_filter(monkeypatch: pytest.Monkey
     assert ranked[0]["url"] == "https://news.example.com/fresh"
 
 
-def test_search_sources_uses_backend_failover_and_query_variants(monkeypatch: pytest.MonkeyPatch):
+def test_search_sources_uses_only_the_configured_backend_for_query_variants(monkeypatch: pytest.MonkeyPatch):
     from postbridge.agent import retrieval
 
-    monkeypatch.setenv("AGENT_SEARCH_BACKEND", "auto")
+    monkeypatch.setenv("AGENT_SEARCH_BACKENDS", "searxng")
+    monkeypatch.setenv("AGENT_SEARCH_SEARXNG_BASE_URL", "https://search.example.test")
     monkeypatch.setenv("AGENT_SEARCH_QUERY_VARIANTS", "3")
+    observed_queries = []
 
-    def fake_searxng(query: str, *, max_results: int, base_url: str, api_key: str | None, language: str | None):
-        raise retrieval.ExternalApiError(
-            code="EXTERNAL_SEARCH_HTTP_ERROR",
-            message="temporary search error",
-            source="agent_search",
-            retryable=True,
-            details={"backend": "searxng", "query": query},
-        )
-
-    observed_queries: list[str] = []
-
-    def fake_duckduckgo(query: str, *, max_results: int):
+    def search(query: str, *, max_results: int, base_url: str, api_key: str | None, language: str | None):
+        assert base_url == "https://search.example.test"
         observed_queries.append(query)
+        if len(observed_queries) == 1:
+            raise retrieval.ExternalApiError(
+                code="EXTERNAL_SEARCH_HTTP_ERROR", message="temporary search error",
+                source="agent_search", retryable=True,
+            )
         return [
-            {
-                "url": "https://news.example.com/shared",
-                "title": "Shared result",
-                "snippet": f"Variant for {query}",
-                "rank": 1,
-                "search_score": 0.82 if "latest news" in query else 0.9,
-                "backend": "duckduckgo",
-            }
+            {"url": "https://news.example.com/shared", "title": "Shared result", "snippet": f"Variant for {query}",
+             "rank": 1, "search_score": 0.9, "backend": "searxng"},
         ]
 
-    monkeypatch.setattr(retrieval, "_searxng_search", fake_searxng)
-    monkeypatch.setattr(retrieval, "_duckduckgo_search", fake_duckduckgo)
-
+    monkeypatch.setattr(retrieval, "_searxng_search", search)
     ranked = retrieval.search_sources("Novosibirsk transport", max_results=5)
-    assert ranked
     assert len(ranked) == 1
     assert ranked[0]["url"] == "https://news.example.com/shared"
-    assert ranked[0]["search_backends"] == ["duckduckgo"]
+    assert ranked[0]["search_backends"] == ["searxng"]
     assert ranked[0]["search_query_variant"]
     assert any("update" in query or "news" in query for query in observed_queries[1:])
-
-
-def test_normalize_duckduckgo_result_url_extracts_target():
-    from postbridge.agent import retrieval
-
-    assert (
-        retrieval._normalize_duckduckgo_result_url(
-            "//duckduckgo.com/l/?uddg=https%3A%2F%2Fngs.ru%2Fnews%2Fstory"
-        )
-        == "https://ngs.ru/news/story"
-    )
-    assert retrieval._normalize_duckduckgo_result_url("https://vn.ru/news/") == "https://vn.ru/news/"
-    assert retrieval._normalize_duckduckgo_result_url("javascript:void(0)") is None
-
-
-def test_duckduckgo_search_normalizes_redirect_result_urls(monkeypatch: pytest.MonkeyPatch):
-    from postbridge.agent import retrieval
-
-    class DummyResponse:
-        status_code = 200
-        text = """
-        <html>
-          <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fngs.ru%2F">NGS</a>
-          <a class="result__snippet">Fresh city news</a>
-        </html>
-        """
-
-    class DummyClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            return False
-
-        def get(self, url, params=None, headers=None):
-            return DummyResponse()
-
-    monkeypatch.setattr(retrieval.httpx, "Client", DummyClient)
-
-    results = retrieval._duckduckgo_search("Novosibirsk news", max_results=5)
-
-    assert len(results) == 1
-    assert results[0]["url"] == "https://ngs.ru/"
-    assert results[0]["backend"] == "duckduckgo"
 
 
 def test_collect_topic_sources_fetches_deduped_search_results(monkeypatch: pytest.MonkeyPatch):
     from postbridge.agent import retrieval
 
-    monkeypatch.setenv("AGENT_SEARCH_BACKEND", "duckduckgo")
+    monkeypatch.setenv("AGENT_SEARCH_BACKEND", "searxng")
+    monkeypatch.setenv("AGENT_SEARCH_SEARXNG_BASE_URL", "https://search.example.test")
     monkeypatch.setenv("AGENT_SEARCH_QUERY_VARIANTS", "2")
     monkeypatch.setenv("AGENT_SEARCH_FETCH_BUDGET", "5")
     monkeypatch.setattr(
         retrieval,
-        "_duckduckgo_search",
-        lambda query, max_results: [
+        "_searxng_search",
+        lambda query, max_results, **_: [
             {
                 "url": "https://news.example.com/shared",
                 "title": "Shared result",
                 "snippet": "Variant A",
                 "rank": 1,
                 "search_score": 0.91,
-                "backend": "duckduckgo",
+                "backend": "searxng",
             },
             {
                 "url": "https://news.example.com/shared",
@@ -1707,7 +1649,7 @@ def test_collect_topic_sources_fetches_deduped_search_results(monkeypatch: pytes
                 "snippet": "Variant B",
                 "rank": 2,
                 "search_score": 0.86,
-                "backend": "duckduckgo",
+                "backend": "searxng",
             },
         ],
     )
@@ -1728,26 +1670,27 @@ def test_collect_topic_sources_fetches_deduped_search_results(monkeypatch: pytes
     assert len(fetch_calls) == 1
     assert len(ranked) == 1
     assert ranked[0]["url"] == "https://news.example.com/shared"
-    assert "duckduckgo" in ranked[0]["retrieval_backends"]
+    assert "searxng" in ranked[0]["retrieval_backends"]
 
 
-def test_collect_topic_sources_fetches_normalized_duckduckgo_target_url(monkeypatch: pytest.MonkeyPatch):
+def test_collect_topic_sources_fetches_the_configured_search_result(monkeypatch: pytest.MonkeyPatch):
     from postbridge.agent import retrieval
 
-    monkeypatch.setenv("AGENT_SEARCH_BACKEND", "duckduckgo")
+    monkeypatch.setenv("AGENT_SEARCH_BACKEND", "searxng")
+    monkeypatch.setenv("AGENT_SEARCH_SEARXNG_BASE_URL", "https://search.example.test")
     monkeypatch.setenv("AGENT_SEARCH_QUERY_VARIANTS", "1")
     monkeypatch.setenv("AGENT_SEARCH_FETCH_BUDGET", "5")
     monkeypatch.setattr(
         retrieval,
-        "_duckduckgo_search",
-        lambda query, max_results: [
+        "_searxng_search",
+        lambda query, max_results, **_: [
             {
                 "url": "https://ngs.ru/",
                 "title": "Новости Новосибирска",
                 "snippet": "Fresh city news",
                 "rank": 1,
                 "search_score": 0.93,
-                "backend": "duckduckgo",
+                "backend": "searxng",
             }
         ],
     )

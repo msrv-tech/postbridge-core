@@ -16,17 +16,6 @@ from postbridge.agent.retrieval import (
 from postbridge.domain.errors import ExternalApiError
 
 
-def test_normalize_duckduckgo_result_url_supports_redirect_and_scheme_relative() -> None:
-    assert retrieval._normalize_duckduckgo_result_url("//example.com/a") == "https://example.com/a"
-    assert (
-        retrieval._normalize_duckduckgo_result_url(
-            "https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Ftarget"
-        )
-        == "https://example.com/target"
-    )
-    assert retrieval._normalize_duckduckgo_result_url("javascript:alert(1)") is None
-
-
 def test_extract_page_image_urls_normalizes_and_dedupes() -> None:
     html = """
     <html><head>
@@ -191,7 +180,8 @@ def test_rank_collected_sources_adds_reason_and_preferred_bonus() -> None:
 
 
 def test_search_sources_raises_last_error_when_all_backends_fail(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AGENT_SEARCH_BACKEND", "duckduckgo")
+    monkeypatch.setenv("AGENT_SEARCH_BACKEND", "searxng")
+    monkeypatch.setenv("AGENT_SEARCH_SEARXNG_BASE_URL", "https://search.example.test")
 
     def fail(backend: str, query: str, *, max_results: int) -> list[dict[str, Any]]:
         raise ExternalApiError(
@@ -227,3 +217,53 @@ def test_collect_topic_sources_returns_seed_sources_after_filters(monkeypatch: p
     out = collect_topic_sources("topic", seed_urls=["https://allowed.example/a"])
     assert len(out) == 1
     assert out[0]["url"] == "https://allowed.example/a"
+
+
+@pytest.mark.parametrize(("variable", "setting"), [
+    ("AGENT_SEARCH_BACKEND", "duckduckgo"),
+    ("AGENT_SEARCH_BACKEND", "auto"),
+    ("AGENT_SEARCH_BACKENDS", "searxng,duckduckgo"),
+])
+def test_retired_search_configuration_fails_startup(monkeypatch, variable, setting):
+    from postbridge.config import get_settings, validate_base_settings
+    from postbridge.domain.errors import ConfigurationError
+
+    monkeypatch.setenv("AGENT_SEARCH_SEARXNG_BASE_URL", "https://search.example.test")
+    monkeypatch.setenv(variable, setting)
+    with pytest.raises(ConfigurationError, match=rf"^{variable} "):
+        validate_base_settings(get_settings())
+
+
+def test_fresh_selfhost_enables_no_external_search(monkeypatch):
+    from pathlib import Path
+    from runpy import run_path
+    from postbridge.config import get_settings, validate_base_settings
+
+    template = Path(__file__).resolve().parents[1] / "scripts/init_self_host_env.py"
+    generated = run_path(str(template))["_env_text"]()
+    for line in generated.splitlines():
+        if line.startswith("AGENT_SEARCH_"):
+            key, value = line.split("=", 1)
+            monkeypatch.setenv(key, value)
+    monkeypatch.delenv("AGENT_SEARCH_BACKENDS", raising=False)
+    validate_base_settings(get_settings())
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A fresh installation must not reach a search provider")
+
+    monkeypatch.setattr(retrieval.httpx, "Client", unexpected)
+    assert search_sources("any topic") == []
+    assert not hasattr(retrieval, "_duckduckgo_search")
+
+
+def test_explicit_searxng_list_requires_an_endpoint(monkeypatch):
+    from postbridge.config import get_settings, validate_base_settings
+    from postbridge.domain.errors import ConfigurationError
+
+    monkeypatch.setenv("AGENT_SEARCH_BACKEND", "disabled")
+    monkeypatch.setenv("AGENT_SEARCH_BACKENDS", "searxng")
+    monkeypatch.delenv("AGENT_SEARCH_SEARXNG_BASE_URL", raising=False)
+    with pytest.raises(ConfigurationError, match=r"^AGENT_SEARCH_SEARXNG_BASE_URL "):
+        validate_base_settings(get_settings())
+    monkeypatch.setenv("AGENT_SEARCH_SEARXNG_BASE_URL", "https://search.example.test")
+    validate_base_settings(get_settings())

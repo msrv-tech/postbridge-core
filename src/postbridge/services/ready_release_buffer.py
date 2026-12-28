@@ -111,13 +111,6 @@ class ManagedOutputPolicy(BaseModel):
         return self
 
 
-class AlbumWriterTransition(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    expected_revision: str = Field(pattern=r"^[a-f0-9]{64}$")
-    expected_next_slot: AwareDatetime
-    paused_predecessors: list[UUID] = Field(max_length=32)
-
-
 class EditorialOutputWithdrawal(BaseModel):
     model_config = ConfigDict(extra="forbid")
     replacement_scene_id: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -140,7 +133,6 @@ class PreparedEditorialSettings(BaseModel):
     expected_fiction_review_hash: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     managed_output: ManagedOutputPolicy | None = None
     transition: EditorialOutputTransition | None = None
-    album_transition: AlbumWriterTransition | None = None
 
 
 class VerifiedMaterials(BaseModel):
@@ -189,7 +181,7 @@ def configure(session: Session, tenant_id: str, task_id: str, settings: ReadyBuf
     row = session.get(ReadyReleaseBufferOrm, task.id)
     from postbridge.services.editorial_writer_transition import RECEIPT
 
-    payload = settings.model_dump(mode="json", exclude={"transition", "album_transition"})
+    payload = settings.model_dump(mode="json", exclude={"transition"})
     if row and RECEIPT in row.settings:
         payload[RECEIPT] = row.settings[RECEIPT]
     if isinstance(settings, PreparedEditorialSettings):
@@ -234,10 +226,6 @@ def enabled(session: Session, task: AgentTaskOrm) -> bool:
 
 
 def configure_by_owner(session, tenant_id, task_id, actor, settings):
-    if isinstance(settings, PreparedEditorialSettings) and settings.album_transition:
-        from postbridge.services.editorial_writer_transition import apply
-
-        return apply(session, tenant_id, task_id, actor, settings)
     if isinstance(settings, PreparedEditorialSettings) and settings.transition:
         return transition_editorial_output(session, tenant_id, task_id, actor, settings)
     task = _task(session, tenant_id, task_id, lock=True)
@@ -362,11 +350,9 @@ def status(session: Session, tenant_id: str, task_id: str, *, include_outcome=Tr
     row = _buffer(session, task, refresh=False)
     fiction = {}
     if include_outcome:
-        from postbridge.services import editorial_fiction, editorial_writer_transition
+        from postbridge.services import editorial_fiction
 
         fiction = editorial_fiction.readback(task)
-        if writer := editorial_writer_transition.source(session, task):
-            fiction["writer_transition_source"] = writer
     if row is None:
         return {"enabled": False, **fiction}
     policy = _policy(task, row)

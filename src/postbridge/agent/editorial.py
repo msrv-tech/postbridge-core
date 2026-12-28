@@ -31,7 +31,6 @@ class EditorialCandidate(BaseModel):
     source_bundle: Any = Field(default_factory=dict)
     scores: dict[str, Any] = Field(default_factory=dict)
     risk_flags: list[str] = Field(default_factory=list)
-    layout: dict[str, Any] | None = None
 
 
 class PostSubmission(BaseModel):
@@ -143,7 +142,7 @@ class EditorialAdapter:
                 raise ValidationError(code="AGENT_CANDIDATE_LIMIT", message=f"Submit at most {self.max_candidates} candidates")
             state.update(operations["accept"](state, [item.model_dump() for item in arguments.candidates]))
             accepted = True
-            if state.get("editorial_photo") or len(state["candidate_pool"]) <= 1:
+            if len(state["candidate_pool"]) <= 1:
                 state.update(operations["rank"](state, []))
                 ranked = True
             keys = ("headline", "topic", "summary", "dedup_summary", "style_fit_summary", "risk_flags",

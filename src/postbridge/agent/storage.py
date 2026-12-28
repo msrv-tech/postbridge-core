@@ -75,7 +75,10 @@ def create_agent_task(
     created_by: str | None,
     preserve_material_instructions: bool = False,
 ) -> AgentTaskOrm:
-    if schedule_cron and ("editorial_photo" in task_config or "editorial_media" in task_config):
+    from postbridge.services.editorial_writer_transition import require_current_writer
+
+    require_current_writer(task_config)
+    if schedule_cron and "editorial_media" in task_config:
         from postbridge.services.editorial_writer_transition import ensure_new_writer
 
         ensure_new_writer(session, tenant_id, channel_id, schedule_cron, timezone, task_config)
@@ -96,16 +99,6 @@ def create_agent_task(
             config=task_config["materials"], created_by=created_by, mode=mode,
             autonomy_mode=autonomy_mode, content_item_id=content_item_id,
             preserve_editorial_instructions=preserve_material_instructions)
-    if "editorial_photo" in task_config:
-        from postbridge.services.editorial_photo import EditorialPhotoPolicy, photo_error, selected_bridge
-        if mode != "topic_scout" or not schedule_cron or not created_by or content_item_id:
-            raise photo_error("EDITORIAL_PHOTO_INVALID", "Choose a recurring editorial source task for the album")
-        try:
-            policy = EditorialPhotoPolicy.model_validate(task_config["editorial_photo"])
-        except ValueError:
-            raise photo_error("EDITORIAL_PHOTO_INVALID", "Confirm the reviewed Telegram bridge and passage settings") from None
-        selected_bridge(session, tenant_id, channel_id, policy, created_by)
-        task_config = {**task_config, "editorial_photo": policy.model_dump(mode="json")}
     row = AgentTaskOrm(
         id=str(uuid4()),
         tenant_id=tenant_id,
@@ -156,10 +149,11 @@ def pause_agent_task(session: Session, *, tenant_id: str, task_id: str) -> Agent
 
 
 def resume_agent_task(session: Session, *, tenant_id: str, task_id: str) -> AgentTaskOrm:
-    from postbridge.services.editorial_writer_transition import ensure_resumable
+    from postbridge.services.editorial_writer_transition import ensure_resumable, require_current_writer
 
     row = get_agent_task(session, tenant_id=tenant_id, task_id=task_id, lock=True)
     ensure_resumable(session, row)
+    require_current_writer(json.loads(row.task_config_json or "{}"))
     row.status = "active"
     if row.mode == "video_autopilot":
         from postbridge.services.video_schedules import VideoTaskConfig, next_production_at

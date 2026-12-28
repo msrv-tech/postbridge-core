@@ -35,19 +35,6 @@ def _stamp(value):
     return int((value if value.tzinfo else value.replace(tzinfo=UTC)).timestamp() * 1000) if value else None
 
 
-def _policy(task):
-    return sha256(compact([task.tenant_id, task.id, task.channel_id, task.created_by, task.mode, task.goal_text,
-                           task.editorial_instructions, task.task_config_json, task.schedule_cron, task.timezone,
-                           task.model_name, task.provider_config_id, task.autonomy_mode, task.content_item_id]).encode()).hexdigest()
-
-
-def claimed_slot(task, due):
-    """Call under the original scheduler claim, after advancing next_run_at."""
-    return {"tenant_id": task.tenant_id, "task_id": task.id, "channel_id": task.channel_id,
-            "actor_id": task.created_by, "slot_at_ms": _stamp(due), "next_slot_at_ms": _stamp(task.next_run_at),
-            "policy_hash": _policy(task)}
-
-
 def _current(db, run_id, slot, *, lock):
     task_stmt = select(AgentTaskOrm).where(AgentTaskOrm.tenant_id == slot["tenant_id"], AgentTaskOrm.id == slot["task_id"])
     run_stmt = select(AgentRunOrm).where(AgentRunOrm.tenant_id == slot["tenant_id"], AgentRunOrm.id == run_id)
@@ -60,13 +47,7 @@ def _current(db, run_id, slot, *, lock):
 
         verify_index_scope(db, task, run, slot)
         return task
-    if (task is None or run is None or run.status != "running" or run.trigger_type != "scheduled"
-            or run.agent_task_id != task.id or run.channel_id != slot["channel_id"] or task.status != "active"
-            or not slot["actor_id"] or _policy(task) != slot["policy_hash"]
-            or _stamp(task.next_run_at) != slot["next_slot_at_ms"]
-            or slot["next_slot_at_ms"] is None or not slot["slot_at_ms"] < slot["next_slot_at_ms"]):
-        raise OccurrenceStopped()
-    return task
+    raise OccurrenceStopped()
 
 
 def _step(db, tenant, run_id):

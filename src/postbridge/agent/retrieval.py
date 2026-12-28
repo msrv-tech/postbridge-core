@@ -5,7 +5,7 @@ import re
 from datetime import UTC, datetime
 from fnmatch import fnmatch
 from typing import Any
-from urllib.parse import parse_qs, urljoin, urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -216,81 +216,6 @@ def _normalize_image_url(raw: str, *, base_url: str) -> str | None:
     return absolute
 
 
-def _duckduckgo_search(query: str, *, max_results: int) -> list[dict[str, Any]]:
-    try:
-        with httpx.Client(timeout=httpx.Timeout(15.0), follow_redirects=True) as client:
-            response = client.get(
-                "https://html.duckduckgo.com/html/",
-                params={"q": query},
-                headers={"User-Agent": "postbridge-agent/1.0"},
-            )
-    except httpx.TimeoutException as exc:
-        raise ExternalApiError(
-            code="EXTERNAL_SEARCH_TIMEOUT",
-            message="search request timed out",
-            source="agent_search",
-            retryable=True,
-            details={"query": query},
-        ) from exc
-    except httpx.HTTPError as exc:
-        raise ExternalApiError(
-            code="EXTERNAL_SEARCH_TRANSPORT",
-            message="search transport error",
-            source="agent_search",
-            retryable=True,
-            details={"query": query, "reason": str(exc)},
-        ) from exc
-    if response.status_code >= 400:
-        raise ExternalApiError(
-            code="EXTERNAL_SEARCH_HTTP_ERROR",
-            message="search returned error status",
-            source="agent_search",
-            retryable=response.status_code >= 500 or response.status_code == 429,
-            details={"query": query, "status_code": response.status_code},
-        )
-    text = response.text
-    links = re.findall(
-        r'(?is)<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
-        text,
-    )
-    snippets = re.findall(r'(?is)<a[^>]+class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</a>', text)
-    out: list[dict[str, Any]] = []
-    for idx, (href, title_html) in enumerate(links[:max_results]):
-        title = _collapse_ws(_strip_tags(title_html))
-        snippet = _collapse_ws(_strip_tags(snippets[idx])) if idx < len(snippets) else None
-        normalized_url = _normalize_duckduckgo_result_url(html.unescape(href))
-        if not normalized_url:
-            continue
-        out.append(
-            {
-                "url": normalized_url,
-                "title": title,
-                "snippet": snippet,
-                "rank": idx + 1,
-                "search_score": round(max(0.0, 1.0 - idx * 0.08), 4),
-                "backend": "duckduckgo",
-            }
-        )
-    return out
-
-
-def _normalize_duckduckgo_result_url(raw: str) -> str | None:
-    value = (raw or "").strip()
-    if not value:
-        return None
-    if value.startswith("//"):
-        value = f"https:{value}"
-    parsed = urlparse(value)
-    if parsed.netloc.endswith("duckduckgo.com") and parsed.path.startswith("/l/"):
-        target = parse_qs(parsed.query).get("uddg", [None])[0]
-        if isinstance(target, str) and target.strip():
-            value = target.strip()
-            parsed = urlparse(value)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        return None
-    return value
-
-
 def _searxng_search(
     query: str,
     *,
@@ -369,8 +294,6 @@ def _search_with_backend(backend: str, query: str, *, max_results: int) -> list[
     settings = get_settings()
     if backend == "disabled":
         return []
-    if backend == "duckduckgo":
-        return _duckduckgo_search(query, max_results=max_results)
     if backend == "searxng":
         if not settings.agent_search_searxng_base_url:
             return []
@@ -525,13 +448,7 @@ def _matches_blocked_url_pattern(url: str, patterns: list[str] | tuple[str, ...]
 
 
 def _search_backends(settings: Any) -> list[str]:
-    explicit = [item for item in settings.agent_search_backends if item]
-    if explicit:
-        return explicit
-    backend = settings.agent_search_backend
-    if backend == "auto":
-        return ["searxng", "duckduckgo"]
-    return [backend]
+    return list(settings.agent_search_backends) or [settings.agent_search_backend]
 
 
 def _expand_search_queries(query: str, *, max_variants: int) -> list[str]:

@@ -24,13 +24,16 @@ import { editableMaterialRules, materialEditorCapabilities, materialRequestKey }
 import { customMcpSourcesUpdatedEvent } from '../adapters/customMcp'
 import ReadyReleaseBuffer, { supportsReadyReleaseBuffer } from '../components/ReadyReleaseBuffer'
 import { isBillingEnabled } from '../adapters/billing'
-import { getVideoScheduleBridges } from '../adapters/video'
 import { useI18n } from '../i18n'
 import './TopicScout.css'
 import { isSelfhostMode } from '../adapters/runtime'
 
 function isAgentEditorialChannel(channel) {
   return channel?.platform === 'postbridge'
+}
+
+function isLegacyAlbumTask(task) {
+  return Object.hasOwn(task?.task_config || {}, 'editorial_photo')
 }
 
 function formatDate(value, locale) {
@@ -189,10 +192,6 @@ export default function TopicScout() {
   const [maxCandidatesPerRun, setMaxCandidatesPerRun] = useState(5)
   const [autonomyMode, setAutonomyMode] = useState('guarded_auto_publish')
   const [searchImageMode, setSearchImageMode] = useState('none')
-  const [photoEnabled, setPhotoEnabled] = useState(false)
-  const [photoBridgeId, setPhotoBridgeId] = useState('')
-  const [photoBridges, setPhotoBridges] = useState([])
-  const [minimumPassage, setMinimumPassage] = useState('70')
   const [seedUrls, setSeedUrls] = useState('')
   const [isCreateTaskExpanded, setIsCreateTaskExpanded] = useState(true)
   const [selectedTaskId, setSelectedTaskId] = useState('')
@@ -209,17 +208,6 @@ export default function TopicScout() {
   const autonomyModeOptions = getAutonomyModeOptions(t)
   const scheduleModeOptions = getScheduleModeOptions(t)
   const weekdayOptions = getWeekdayOptions(t)
-  const photoBridge = photoBridges.find((bridge) => bridge.id === photoBridgeId)
-
-  useEffect(() => {
-    setPhotoBridges([]); setPhotoBridgeId('')
-    if (!photoEnabled || !workspaceId || !channelId) return
-    let current = true
-    getVideoScheduleBridges(workspaceId, channelId).then((result) => {
-      if (current) setPhotoBridges((result.items || []).filter((bridge) => bridge.platform === 'telegram'))
-    }).catch((err) => { if (current) setError(err.message) })
-    return () => { current = false }
-  }, [channelId, photoEnabled, workspaceId])
 
   const handleLogout = () => {
     clearToken()
@@ -365,7 +353,7 @@ export default function TopicScout() {
   }, [location.hash, latestReviewItems.length])
 
   useWorkspaceSwitchGuard({
-    dirty: isCreateTaskExpanded && Boolean(goalText.trim() || editorialInstructions.trim() || seedUrls.trim() || scheduleMode !== 'daily' || scheduleTime !== '07:00' || scheduleWeekday !== '1' || maxCandidatesPerRun !== 5 || autonomyMode !== 'guarded_auto_publish' || searchImageMode !== 'none' || photoEnabled),
+    dirty: isCreateTaskExpanded && Boolean(goalText.trim() || editorialInstructions.trim() || seedUrls.trim() || scheduleMode !== 'daily' || scheduleTime !== '07:00' || scheduleWeekday !== '1' || maxCandidatesPerRun !== 5 || autonomyMode !== 'guarded_auto_publish' || searchImageMode !== 'none'),
     busy: saving || Boolean(runningTaskId || updatingTaskId),
   })
 
@@ -383,11 +371,6 @@ export default function TopicScout() {
       setError(t('topicScout.errors.invalidSchedule'))
       return
     }
-    if (photoEnabled && (!photoBridge || !scheduleCron || !Number.isInteger(Number(minimumPassage))
-        || Number(minimumPassage) < 70 || Number(minimumPassage) > 150)) {
-      setError(t('topicScout.photo.required'))
-      return
-    }
     setSaving(true)
     setError('')
     try {
@@ -397,16 +380,10 @@ export default function TopicScout() {
         goal_text: goalText.trim(),
         editorial_instructions: editorialInstructions.trim() || null,
         schedule_cron: scheduleCron.trim() || null,
-        max_candidates_per_run: photoEnabled ? 1 : maxCandidatesPerRun,
-        autonomy_mode: photoEnabled ? 'draft_approval' : autonomyMode,
-        search_image_mode: photoEnabled ? 'none' : searchImageMode,
-        ...(photoEnabled && {
-          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-          task_config: { editorial_photo: {
-            confirmed: true, bridge_id: photoBridge.id, settings_hash: photoBridge.settings_hash,
-            minimum_passage_cm: Number(minimumPassage), language: locale === 'en' ? 'en' : 'ru',
-          } },
-        }),
+        max_candidates_per_run: maxCandidatesPerRun,
+        autonomy_mode: autonomyMode,
+        search_image_mode: searchImageMode,
+        ...(isSelfhostMode() && { created_by: actorId || 'selfhost' }),
         seed_urls: seedUrls
           .split('\n')
           .map((item) => item.trim())
@@ -422,7 +399,8 @@ export default function TopicScout() {
   }
 
   const handleRunTask = async (taskId) => {
-    if (!workspaceId) return
+    const task = tasks.find(item => item.id === taskId)
+    if (!workspaceId || !task || isLegacyAlbumTask(task)) return
     if (!canUseAgentSearch) {
       setError(t('topicScout.errors.paidOnly'))
       return
@@ -430,7 +408,7 @@ export default function TopicScout() {
     setRunningTaskId(taskId)
     setError('')
     try {
-      const hasResearch = Object.hasOwn(tasks.find((task) => task.id === taskId)?.task_config || {}, 'research')
+      const hasResearch = Object.hasOwn(task.task_config || {}, 'research')
       const attempt = JSON.stringify([workspaceId, actorId, taskId])
       if (hasResearch && !researchRunKeys.current.has(attempt)) {
         researchRunKeys.current.set(attempt, crypto.randomUUID())
@@ -460,7 +438,7 @@ export default function TopicScout() {
   }
 
   const handleResumeTask = async (taskId) => {
-    if (!workspaceId) return
+    if (!workspaceId || isLegacyAlbumTask(tasks.find(task => task.id === taskId))) return
     setUpdatingTaskId(taskId)
     setError('')
     try {
@@ -678,7 +656,7 @@ export default function TopicScout() {
                 </select>
               </div>
 
-              {!photoEnabled && <div className="form-group" style={{ marginBottom: 0 }}>
+              <div className="form-group" style={{ marginBottom: 0 }}>
                 <label htmlFor="scout-autonomy">{t('topicScout.form.autonomy')}</label>
                 <select
                   id="scout-autonomy"
@@ -695,9 +673,9 @@ export default function TopicScout() {
                 <p className="muted" style={{ margin: '0.35rem 0 0 0' }}>
                   <strong>{selectedAutonomyMode.label}:</strong> {selectedAutonomyMode.hint}
                 </p>
-              </div>}
+              </div>
 
-              {!photoEnabled && <div className="form-group" style={{ marginBottom: 0 }}>
+              <div className="form-group" style={{ marginBottom: 0 }}>
                 <label>{t('topicScout.form.searchImageMode')}</label>
                 <div className="segmented-control topic-scout-image-mode" role="radiogroup" aria-label={t('topicScout.form.searchImageMode')}>
                   {SEARCH_IMAGE_MODES.map((mode) => (
@@ -716,25 +694,9 @@ export default function TopicScout() {
                 <p className="muted" style={{ margin: '0.35rem 0 0 0' }}>
                   {t(`topicScout.form.searchImageModeHint.${searchImageMode}`)}
                 </p>
-              </div>}
+              </div>
 
-              {isBillingEnabled(user) && <div className="form-group">
-                <label>
-                  <input type="checkbox" checked={photoEnabled} onChange={(event) => setPhotoEnabled(event.target.checked)} />
-                  {' '}{t('topicScout.photo.enable')}
-                </label>
-                {photoEnabled && <>
-                  <label htmlFor="scout-photo-bridge">{t('topicScout.photo.bridge')}</label>
-                  <select id="scout-photo-bridge" className="form-control" value={photoBridgeId}
-                    onChange={(event) => setPhotoBridgeId(event.target.value)}>
-                    <option value="">{t('topicScout.photo.selectBridge')}</option>
-                    {photoBridges.map((bridge) => <option key={bridge.id} value={bridge.id}>{bridge.title}</option>)}
-                  </select>
-                  <label htmlFor="scout-photo-width">{t('topicScout.photo.min')}</label>
-                  <input id="scout-photo-width" className="form-control" type="number" min="70" max="150"
-                    value={minimumPassage} onChange={(event) => setMinimumPassage(event.target.value)} />
-                </>}
-              </div>}
+
 
               <div className="form-group" style={{ marginBottom: 0 }}>
                 <label htmlFor="scout-seeds">{t('topicScout.form.seedUrls')}</label>
@@ -810,26 +772,33 @@ export default function TopicScout() {
                           </p>
                         ) : null}
                         <p className="muted" style={{ margin: '0.3rem 0 0 0' }}>
-                          {humanizeCron(task.schedule_cron, weekdayOptions, t)} · {task.task_config?.editorial_photo
-                            ? t('topicScout.photo.enable')
+                          {humanizeCron(task.schedule_cron, weekdayOptions, t)} · {isLegacyAlbumTask(task)
+                            ? t('topicScout.legacyAlbum.history')
                             : `${autonomyModeLabel(task.autonomy_mode, t)} · ${t(`topicScout.imageMode.short.${task.task_config?.search_image_mode || 'none'}`)}`}
                         </p>
                       </div>
                     </button>
                     <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', marginTop: '0.85rem' }}>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-small"
-                        onClick={() => handleRunTask(task.id)}
-                        disabled={!canUseAgentSearch || runningTaskId === task.id || updatingTaskId === task.id}
-                      >
-                        {runningTaskId === task.id ? t('topicScout.actions.running') : t('topicScout.actions.runNow')}
-                      </button>
-                      {!canUseAgentSearch && billingEnabled && (
-                        <Link to={upgradeLink} className="btn btn-secondary btn-small">
-                          {t('common.upgrade')}
+                      {isLegacyAlbumTask(task) ? <>
+                        <p className="muted" style={{ margin: 0 }}>{t('topicScout.legacyAlbum.reason')}</p>
+                        <Link to={`/workspaces/${encodeURIComponent(workspaceId)}/content`} className="btn btn-secondary btn-small">
+                          {t('topicScout.legacyAlbum.openContent')}
                         </Link>
-                      )}
+                      </> : <>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-small"
+                          onClick={() => handleRunTask(task.id)}
+                          disabled={!canUseAgentSearch || runningTaskId === task.id || updatingTaskId === task.id}
+                        >
+                          {runningTaskId === task.id ? t('topicScout.actions.running') : t('topicScout.actions.runNow')}
+                        </button>
+                        {!canUseAgentSearch && billingEnabled && (
+                          <Link to={upgradeLink} className="btn btn-secondary btn-small">
+                            {t('common.upgrade')}
+                          </Link>
+                        )}
+                      </>}
                       {task.status === 'active' ? (
                         <button
                           type="button"
@@ -839,7 +808,7 @@ export default function TopicScout() {
                         >
                           {updatingTaskId === task.id ? t('common.savingShort') : t('common.pause')}
                         </button>
-                      ) : (
+                      ) : !isLegacyAlbumTask(task) && (
                         <button
                           type="button"
                           className="btn btn-secondary btn-small"
