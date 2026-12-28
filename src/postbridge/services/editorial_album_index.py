@@ -17,7 +17,7 @@ from postbridge.models.domain import AgentRunOrm, AgentRunStepOrm, AgentTaskOrm
 from postbridge.services.material_mcp_context import now_ms
 from postbridge.services.material_selections import _assert_actor
 from postbridge.services.material_topic_index import (
-    MAX_NETWORK_SECONDS, MAX_RESPONSE_BYTES, _model, _select_digests, _vectors, store_vectors,
+    MAX_ENTRIES, MAX_NETWORK_SECONDS, MAX_RESPONSE_BYTES, _model, _select_digests, _vectors, store_vectors,
 )
 from postbridge.services.topic_novelty import Topic, TopicHistory, exact_text_digest, lock_channel
 
@@ -105,6 +105,8 @@ def context(db, tenant, task_id, run_id, body):
         _current(db, run_id, slot, lock=False)
         entries = _entries(db, slot["channel_id"], tenant, batch)
     return {**{key: slot[key] for key in ("tenant_id", "task_id", "channel_id", "actor_id", "slot_at_ms", "policy_hash")},
+            **({"managed_topic_index": True} if slot.get("managed_topic_index") is True
+                and len(batch["digests"]) > MAX_ENTRIES else {}),
             "run_id": run_id, "batch": {**{key: batch[key] for key in ("id", "model", "deadline_at_ms")},
                                        "entries": entries}}
 

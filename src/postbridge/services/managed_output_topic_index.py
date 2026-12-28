@@ -16,11 +16,23 @@ from postbridge.integrations.material_mcp import OccurrenceStopped, compact
 from postbridge.models.domain import AgentRunOrm
 from postbridge.services import editorial_album_index as broker, editorial_media, managed_editorial_output as output
 from postbridge.services import prepared_editorial_stock as stock, ready_release_buffer as buffer
-from postbridge.services.material_topic_index import _model, _select_digests, _vectors, store_vectors
+from postbridge.services.material_topic_index import MAX_ENTRIES, MAX_TEXT_BYTES, _model, _select_digests, _vectors, store_vectors
 from postbridge.services.topic_novelty import exact_text_digest, lock_channel
 from postbridge.services.video_schedules import utc
 
 GRAPH = "managed_output_topic_index"
+EXTENDED_MODEL = "text-embedding-3-small"
+EXTENDED_MAX_ENTRIES = 16
+EXTENDED_MAX_TEXT_BYTES = 18_000
+EXTENDED_DIMENSIONS = 1536
+
+
+def _select_managed_digests(texts, model, count):
+    if model == EXTENDED_MODEL and count > MAX_ENTRIES:
+        return _select_digests(texts, max_entries=EXTENDED_MAX_ENTRIES, max_text_bytes=EXTENDED_MAX_TEXT_BYTES)
+    return _select_digests(texts, max_text_bytes=MAX_TEXT_BYTES)
+
+
 TERMINAL_CODES = {
     "MATERIAL_TOPIC_INDEX_OUTCOME_UNKNOWN",
     "MATERIAL_TOPIC_INDEX_BUDGET_DENIED",
@@ -104,7 +116,7 @@ def _entries(history, topic, batch):
     if any(digest not in texts for digest in batch["digests"]):
         raise OccurrenceStopped("MATERIAL_PROBE_STALE")
     entries = [{"digest": digest, "text": texts[digest]} for digest in batch["digests"]]
-    if _select_digests(entry["text"] for entry in entries) != batch["digests"]:
+    if _select_managed_digests((entry["text"] for entry in entries), batch["model"], len(entries)) != batch["digests"]:
         raise OccurrenceStopped("MATERIAL_PROBE_STALE")
     return entries
 
@@ -132,7 +144,11 @@ def _finish(db, step, run_id, *, count=0, code=None):
     run.status, run.completed_at, run.error_code = ("failed" if code else "completed"), now, code
 
 
-def execute(db, tenant, task_id, body):
+def operation_id(tenant, task_id, scheduled_for):
+    return str(uuid5(NAMESPACE_URL, compact([GRAPH, tenant, task_id, broker._stamp(scheduled_for)])))
+
+
+def execute(db, tenant, task_id, body, *, expected_standing=None):
     task = buffer._task(db, tenant, task_id, lock=False)
     if task.created_by != body.actor_user_id:
         raise buffer._error("CONSENT_REQUIRED", "The current schedule owner is required")
@@ -140,11 +156,13 @@ def execute(db, tenant, task_id, body):
     db.rollback()
     task = buffer._task(db, tenant, task_id, lock=body.op != "preview")
     scope, history, topic = _scope(db, task, body)
+    if expected_standing is not None and (scope["policy_hash"], scope["draft_hash"]) != expected_standing:
+        raise buffer._error("ISSUE_CHANGED", "The approved producer policy or draft changed before indexing")
     digest = scope["topic_sha256"]
     decision, plan = history.index_plan(topic)
     if body.op == "preview":
         return _response(decision, digest)
-    run_id = str(uuid5(NAMESPACE_URL, compact([GRAPH, tenant, task_id, scope["slot_at_ms"]])))
+    run_id = operation_id(tenant, task_id, body.scheduled_for)
     step = broker._step(db, tenant, run_id)
     if step is not None:
         saved = json.loads(step.input_json)
@@ -161,7 +179,7 @@ def execute(db, tenant, task_id, body):
         return _response(decision, digest)
     else:
         model, texts = plan
-        digests = _select_digests(texts)
+        digests = _select_managed_digests(texts, model, len(texts))
         if len(digests) != len(texts) or not digests:
             return _response(decision, digest, code="MATERIAL_TOPIC_INDEX_LIMIT")
         batch = {"id": sha256(compact([broker.VERSION, run_id, model, digests]).encode()).hexdigest(),
@@ -186,6 +204,9 @@ def execute(db, tenant, task_id, body):
         if receipt is None and op == "ensure":
             receipt = broker._request(scope, run_id, batch, "read")
         vectors, code = _vectors(batch, receipt, version=broker.VERSION)
+        if vectors is not None and len(batch["digests"]) > MAX_ENTRIES and any(
+                len(vector) != EXTENDED_DIMENSIONS for vector in vectors.values()):
+            vectors, code = None, "MATERIAL_TOPIC_INDEX_RESULT_INVALID"
         broker._check_actor(scope)
         task, _, _ = _current(db, run_id, scope, batch, lock=True)
         lock_channel(db, tenant, task.channel_id)

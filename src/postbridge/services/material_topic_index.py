@@ -46,15 +46,15 @@ def _model(db, tenant):
     return model if isinstance(model, str) and 1 <= len(model) <= 128 else None
 
 
-def _select_digests(texts):
+def _select_digests(texts, *, max_entries=MAX_ENTRIES, max_text_bytes=MAX_TEXT_BYTES):
     digests, total = [], 0
     for text in texts:
         size = len(text.encode("utf-8"))
-        if not 1 <= len(text) <= MAX_ENTRY_CHARS or total + size > MAX_TEXT_BYTES:
+        if not 1 <= len(text) <= MAX_ENTRY_CHARS or total + size > max_text_bytes:
             continue
         digests.append(exact_text_digest(text))
         total += size
-        if len(digests) == MAX_ENTRIES:
+        if len(digests) == max_entries:
             break
     return digests
 

@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from types import SimpleNamespace
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
@@ -10,7 +11,7 @@ from typing import Literal
 
 from postbridge.domain.models import PostPayload
 from postbridge.integrations.media_download import media_urls, read_article_media
-from postbridge.models.domain import ContentItemOrm, PublicationPlanOrm
+from postbridge.models.domain import AgentRunOrm, ContentItemOrm, PublicationPlanOrm
 from postbridge.models.ready_release import ReadyReleaseOrm
 from postbridge.services import editorial_media, ready_release_buffer as buffer
 from postbridge.services.postbridge_workspace_content import SOURCE_TYPE, _load_extra
@@ -152,11 +153,10 @@ def producer_context(db, tenant, task_id, *, now=None):
             "producer": policy.producer.model_dump(mode="json", exclude_none=True)}
 
 
-def stage(db, tenant, task_id, body, *, now=None):
-    from postbridge.services.prepared_editorial_stock import occurrence, stage_or_observe
+def _stage_context(db, tenant, task_id, body, *, now, lock):
+    from postbridge.services.prepared_editorial_stock import occurrence
 
-    now = now or datetime.now(UTC)
-    task = buffer._task(db, tenant, task_id, lock=True)
+    task = buffer._task(db, tenant, task_id, lock=lock)
     row, policy = _current(db, task)
     if body.expected_policy_hash is not None and (
         policy.producer is None or body.expected_policy_hash != buffer._policy(task, row)
@@ -177,14 +177,67 @@ def stage(db, tenant, task_id, body, *, now=None):
     item = db.get(ReadyReleaseOrm, slot_id, populate_existing=True)
     if item is not None and item.policy_hash != buffer._policy(task, row):
         raise buffer._error("POLICY_CHANGED", "The preparation has another policy")
-    editorial_media._route(db, task)
     if item is not None and item.material.get(KEY):
         if item.issue["production_receipt"] != candidate:
             raise buffer._error("ISSUE_CHANGED", "The slot already has a different prepared artifact")
-        return _response(item)
+        return task, row, policy, slot_id, item, candidate
     due = utc(task.next_run_at)
     if requested != due or not due - timedelta(minutes=row.settings["lead_minutes"]) <= now < due:
         raise buffer._error("DEADLINE_MISSED", "Choose the current preparation window")
+    return task, row, policy, slot_id, item, candidate
+
+
+def _index_standing_output(db, tenant, task_id, body, now):
+    from postbridge.services import managed_output_topic_index as index
+    from postbridge.services.prepared_editorial_stock import draft_hash
+    from postbridge.services.topic_novelty import exact_text_digest
+
+    task, row, policy, _, item, candidate = _stage_context(db, tenant, task_id, body, now=now, lock=False)
+    if item is not None and item.material.get(KEY):
+        return
+    window = body.scheduled_for.astimezone(UTC).isoformat()
+    content, _ = _draft(db, task, str(body.content_item_id))
+    history, topic = topic_context(db, task, content, window)
+    decision = history.compare(topic)["decision"]
+    if decision == "repeat":
+        return
+
+    policy_hash = buffer._policy(task, row)
+    expected_draft = draft_hash(content)
+    if decision == "fresh":
+        # Fresh vectors cannot erase an outstanding or unknown result on this exact slot.
+        prior = db.get(AgentRunOrm, index.operation_id(tenant, task_id, body.scheduled_for), populate_existing=True)
+        if prior is None:
+            return
+    else:
+        frozen_input = SimpleNamespace(task_id=task.id, policy_hash=policy_hash,
+            material={"scheduled_for": window}, issue={"production_receipt": candidate})
+        frozen = _snapshot(db, task, frozen_input, verify_frames=True)
+        _assert_standing_output(db, frozen_input, policy, frozen)
+        expected_draft = frozen["draft_hash"]
+
+    request = index.ManagedTopicIndexRequest(actor_user_id=body.actor_user_id, content_item_id=body.content_item_id,
+        scheduled_for=body.scheduled_for, expected_topic_sha256=exact_text_digest(topic.embedding_text),
+        op="ensure" if decision == "pending" else "read")
+    result = index.execute(db, tenant, task_id, request, expected_standing=(policy_hash, expected_draft))
+    # Persist the index receipt before stage, including terminal UNKNOWN with no target.
+    db.commit()
+    if result["decision"] != "fresh" or result.get("code"):
+        code = "TOPIC_REPEAT" if result["decision"] == "repeat" else "TOPIC_INDEX_PENDING"
+        raise buffer._error(code, "Wait for a fresh editorial output")
+
+
+def stage(db, tenant, task_id, body, *, now=None):
+    from postbridge.services.prepared_editorial_stock import stage_or_observe
+
+    if body.producer_artifact_sha256 is not None:
+        _index_standing_output(db, tenant, task_id, body, now or datetime.now(UTC))
+    # Recheck the window and exact standing scope under the ordinary stage lock.
+    now = now or datetime.now(UTC)
+    task, row, policy, slot_id, item, candidate = _stage_context(db, tenant, task_id, body, now=now, lock=True)
+    editorial_media._route(db, task)
+    if item is not None and item.material.get(KEY):
+        return _response(item)
     with db.begin_nested():
         stage_or_observe(db, task, row, now)
         item = db.get(ReadyReleaseOrm, slot_id, populate_existing=True)
