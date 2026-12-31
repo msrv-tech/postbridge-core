@@ -1,6 +1,7 @@
 """Make a staged MP4 compatible with Instagram Reel URL delivery."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+from dataclasses import dataclass
 from fractions import Fraction
 from itertools import groupby
 import json
@@ -14,9 +15,21 @@ from tempfile import TemporaryFile
 from time import monotonic
 
 MAX_REEL_BYTES = 300_000_000
+_MAX_AAC_BIT_RATE = 128_000
+# The native AAC encoder targets an average. Verify the actual rate after encoding.
+_AAC_TARGET_BIT_RATE = 120_000
+_AAC_PRIMING_SAMPLES = 1024
 _PACKET_OUTPUT_LIMIT = 64 * 1024 * 1024
 _PROBE_INPUT = ("-protocol_whitelist", "file,pipe", "-format_whitelist", "mov")
 _PACKET_FIELD = re.compile(rb'packets\.packet\.(\d+)\.(stream_index|pts_time|duration_time|data_hash)=(.+)')
+
+
+@dataclass(frozen=True)
+class _AudioTrack:
+    sample_rate: int
+    channels: int
+    bit_rate: int
+    time_base: Fraction
 
 
 def _boxes(handle, start, end):
@@ -77,12 +90,12 @@ def _probe(path: Path, *fields: str, deadline: float) -> dict:
     return json.loads(result.stdout)
 
 
-def _validate_reel(path: Path, deadline: float) -> None:
+def _validate_reel(path: Path, deadline: float) -> _AudioTrack | None:
     if not 0 < path.stat().st_size <= MAX_REEL_BYTES:
         raise ValueError("Reel exceeds the MP4 size limit")
     media = _probe(path, "-show_entries",
                    "format=duration:stream=codec_type,codec_name,width,height,field_order,avg_frame_rate,"
-                   "sample_rate,channels,bit_rate", deadline=deadline)
+                   "sample_rate,channels,bit_rate,time_base", deadline=deadline)
     streams = media["streams"]
     video = [s for s in streams if s["codec_type"] == "video"]
     audio = [s for s in streams if s["codec_type"] == "audio"]
@@ -96,19 +109,21 @@ def _validate_reel(path: Path, deadline: float) -> None:
             or int(picture.get("bit_rate", 0)) > 25_000_000
             or not 3 <= float(media["format"]["duration"]) <= 900):
         raise ValueError("Video falls outside the Reel format requirements")
-    if audio:
-        sound = audio[0]
-        # Compare AAC bitrate at the precision of the published 128 kbps specification.
-        if (sound["codec_name"] != "aac" or not 0 < int(sound["sample_rate"]) <= 48_000
-                or sound["channels"] not in {1, 2} or round(int(sound.get("bit_rate", 0)) / 1000) > 128):
-            raise ValueError("Audio falls outside the Reel format requirements")
+    if not audio:
+        return None
+    sound = audio[0]
+    track = _AudioTrack(int(sound["sample_rate"]), sound["channels"],
+                        int(sound.get("bit_rate", 0)), Fraction(sound["time_base"]))
+    if (sound["codec_name"] != "aac" or not 0 < track.sample_rate <= 48_000
+            or track.channels not in {1, 2} or track.bit_rate <= 0 or track.time_base <= 0):
+        raise ValueError("Audio falls outside the Reel format requirements")
+    return track
 
 
-def _packet_lines(path: Path, deadline: float):
+def _probe_lines(path: Path, deadline: float, *options: str):
     command = [
-        "ffprobe", "-v", "error", "-max_alloc", "67108864", *_PROBE_INPUT,
-        "-show_packets", "-show_data_hash", "sha256", "-show_entries",
-        "packet=stream_index,pts_time,duration_time,data_hash", "-of", "flat", str(path),
+        "ffprobe", "-v", "error", "-threads", "1", "-max_alloc", "67108864",
+        *_PROBE_INPUT, *options, str(path),
     ]
     deadline = min(deadline, monotonic() + 30)
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child, DefaultSelector() as io:
@@ -119,27 +134,31 @@ def _packet_lines(path: Path, deadline: float):
         try:
             while True:
                 if not io.select(_remaining(deadline)):
-                    raise TimeoutError("Packet inspection timed out")
+                    raise TimeoutError("Reel timeline inspection timed out")
                 chunk = os.read(fd, 65536)
                 if not chunk:
                     break
                 size += len(chunk)
                 if size > _PACKET_OUTPUT_LIMIT:
-                    raise ValueError("MP4 packet witness exceeds its budget")
+                    raise ValueError("MP4 timeline witness exceeds its budget")
                 *lines, pending = (pending + chunk).split(b"\n")
                 if len(pending) > 4096:
-                    raise ValueError("Invalid packet witness line")
+                    raise ValueError("Invalid timeline witness line")
                 yield from lines
             if pending or child.wait(timeout=_remaining(deadline)) != 0:
-                raise ValueError("Incomplete MP4 packet witness")
+                raise ValueError("Incomplete MP4 timeline witness")
         finally:
             if child.poll() is None:
                 child.kill()
                 child.wait()
 
 
-def _packets(path: Path, deadline: float):
-    lines = _packet_lines(path, deadline)
+def _packets(path: Path, deadline: float, *, video_only: bool):
+    selection = ("-select_streams", "v:0") if video_only else ()
+    lines = _probe_lines(
+        path, deadline, *selection, "-show_packets", "-show_data_hash", "sha256", "-show_entries",
+        "packet=stream_index,pts_time,duration_time,data_hash", "-of", "flat",
+    )
     try:
         fields = (match.groups() for line in lines if (match := _PACKET_FIELD.fullmatch(line)))
         for _, group in groupby(fields, key=lambda match: match[0]):
@@ -155,15 +174,19 @@ def _track_rates(path: Path, deadline: float) -> dict:
     return {s["index"]: (s["codec_type"], int(s.get("sample_rate", 0))) for s in metadata["streams"]}
 
 
-def _verify_timing(source: Path, output: Path, *, deadline: float | None = None) -> None:
+def _verify_timing(
+    source: Path, output: Path, *, deadline: float | None = None, video_only: bool = False,
+) -> None:
     deadline = deadline if deadline is not None else monotonic() + 75
     rates = _track_rates(source, deadline)
     if rates != _track_rates(output, deadline):
         raise ValueError("Reel remux changed the tracks")
+    if video_only:
+        rates = {index: info for index, info in rates.items() if info[0] == "video"}
     # Remuxing can change cross-track interleaving. Keep a small disk witness per track.
     with ExitStack() as stack:
         witnesses = {index: stack.enter_context(TemporaryFile(dir=source.parent)) for index in rates}
-        original_packets = _packets(source, deadline)
+        original_packets = _packets(source, deadline, video_only=video_only)
         stack.callback(original_packets.close)
         for index, values in original_packets:
             witnesses[index].write(values + b"\n")
@@ -171,14 +194,14 @@ def _verify_timing(source: Path, output: Path, *, deadline: float | None = None)
             if not witness.tell():
                 raise ValueError("Reel track has no packets")
             witness.seek(0)
-        rewritten_packets = _packets(output, deadline)
+        rewritten_packets = _packets(output, deadline, video_only=video_only)
         stack.callback(rewritten_packets.close)
         for index, values in rewritten_packets:
             pts, duration, digest = values.split()
             old_pts, old_duration, old_digest = witnesses[index].readline().split()
             _, rate = rates[index]
             # AAC priming/padding can move presentation by at most one packet.
-            tolerance = 1024 / rate + 0.000002 if rate else 0.0001
+            tolerance = _AAC_PRIMING_SAMPLES / rate + 0.000002 if rate else 0.0001
             if (old_digest != digest or abs(float(old_pts) - float(pts)) > tolerance
                     or abs(float(old_duration) - float(duration)) > tolerance):
                 raise ValueError("Reel remux would change the content or timing")
@@ -186,22 +209,70 @@ def _verify_timing(source: Path, output: Path, *, deadline: float | None = None)
             raise ValueError("Reel remux removed packets")
 
 
+def _decoded_audio_span(path: Path, track: _AudioTrack, deadline: float) -> tuple[Fraction, Fraction]:
+    # Decoded frame timestamps account for the original container's skip-sample metadata.
+    frames = _probe_lines(
+        path, deadline, "-select_streams", "a:0", "-show_frames", "-show_entries",
+        "frame=best_effort_timestamp,nb_samples", "-of", "csv=p=0",
+    )
+    samples_per_tick = track.time_base * track.sample_rate
+    start = end = None
+    with closing(frames):
+        for frame in frames:
+            pts, samples = map(int, frame.split(b","))
+            position = pts * samples_per_tick
+            if start is None:
+                start = end = position
+            if samples <= 0 or abs(position - end) > 1:
+                raise ValueError("Reel audio has an invalid or discontinuous timeline")
+            end += samples
+    if start is None:
+        raise ValueError("Reel audio contains no decoded frames")
+    return start, end
+
+
+def _verify_normalized_audio(
+    source: Path, output: Path, original: _AudioTrack, rewritten: _AudioTrack | None, deadline: float,
+) -> None:
+    if rewritten is None or (original.sample_rate, original.channels) != (rewritten.sample_rate, rewritten.channels):
+        raise ValueError("Reel AAC normalization changed the audio track")
+    start, end = _decoded_audio_span(source, original, deadline)
+    new_start, new_end = _decoded_audio_span(output, rewritten, deadline)
+    # Keep both the decoded span and the signal behind the exposed AAC priming in sync.
+    tolerance = _AAC_PRIMING_SAMPLES + 1
+    if (abs(start - new_start) > tolerance or abs(start - (new_start + _AAC_PRIMING_SAMPLES)) > tolerance
+            or abs(end - new_end) > tolerance or abs((end - start) - (new_end - new_start)) > tolerance):
+        raise ValueError("Reel AAC normalization would change the audio timing")
+
+
 def prepare_reel_file(source: Path, output: Path) -> bool:
     """Write a verified derivative, or return False when the source is compatible."""
     if source.resolve() == output.resolve():
         raise ValueError("The Reel derivative must use a separate path")
     deadline = monotonic() + 120
-    _validate_reel(source, deadline)
-    if not _needs_remux(source):
+    audio = _validate_reel(source, deadline)
+    normalize_audio = audio is not None and audio.bit_rate > _MAX_AAC_BIT_RATE
+    remux_layout = _needs_remux(source)
+    if not remux_layout and not normalize_audio:
         return False
+    decode_options = ("-err_detect", "explode") if normalize_audio else ()
+    audio_options = ("-c:a", "aac", "-b:a", str(_AAC_TARGET_BIT_RATE), "-threads:a", "1") if normalize_audio else ()
+    # Keep an already compatible track's positive composition offsets when only changing AAC.
+    layout_options = ("-movflags", "+faststart+negative_cts_offsets") if remux_layout else (
+        "-movflags", "+faststart", "-avoid_negative_ts", "disabled",
+    )
     subprocess.run(
         ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-max_alloc", "67108864",
-         *_PROBE_INPUT, "-i", str(source), "-map", "0", "-c", "copy", "-movflags",
-         "+faststart+negative_cts_offsets", "-use_editlist", "0", "-fs", str(MAX_REEL_BYTES), str(output)],
+         "-threads", "1", *decode_options, *_PROBE_INPUT, "-i", str(source), "-map", "0", "-c", "copy",
+         *audio_options, *layout_options, "-use_editlist", "0", "-fs", str(MAX_REEL_BYTES), str(output)],
         check=True, capture_output=True, timeout=min(60, _remaining(deadline)),
     )
-    _validate_reel(output, deadline)
+    output_audio = _validate_reel(output, deadline)
+    if output_audio is not None and output_audio.bit_rate > _MAX_AAC_BIT_RATE:
+        raise ValueError("Reel output AAC bitrate exceeds the provider limit")
     if _needs_remux(output):
         raise ValueError("Reel remux did not produce the required MP4 layout")
-    _verify_timing(source, output, deadline=deadline)
+    _verify_timing(source, output, deadline=deadline, video_only=normalize_audio)
+    if audio is not None and normalize_audio:
+        _verify_normalized_audio(source, output, audio, output_audio, deadline)
     return True

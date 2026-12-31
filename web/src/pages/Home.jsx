@@ -1,6 +1,6 @@
 import PlatformLogo from '../components/PlatformLogo'
 import { useEffect, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useLocation } from 'react-router-dom'
 import PublicLayout from '../components/PublicLayout'
 import HomeConnectors from '../components/HomeConnectors'
 import HomePlatforms from '../components/HomePlatforms'
@@ -8,6 +8,7 @@ import { NewsMedia, NewsReadMore } from '../components/NewsContent'
 import { newsMedia, newsText } from '../adapters/newsPresentation'
 import { listNews } from '../adapters/news'
 import { useI18n } from '../i18n'
+import { publicRuHomeCopy } from '../i18n/catalogs'
 import { getPublicMarket } from '../branding'
 import { isSelfhostMode } from '../adapters/runtime'
 
@@ -218,6 +219,7 @@ function formatNewsDate(value, locale, t) {
 
 export default function Home() {
   const { locale, t } = useI18n()
+  const { pathname } = useLocation()
   const landingRegion = getPublicMarket()
   const demoVideo = `${demoBase}coffee-video-${locale === 'en' ? 'en' : 'ru'}`
   const [newsItems, setNewsItems] = useState([])
@@ -275,6 +277,12 @@ export default function Home() {
               <a href="#examples" className="btn btn-secondary">{t('home.hero.examples')}</a>
             </div>
             <p className="studio-hero-note">{t('home.hero.note')}</p>
+            {landingRegion === 'ru' && !selfhost && pathname === '/' && (
+              <div className="studio-hero-note" lang="ru">
+                <p>{publicRuHomeCopy.intro}</p>
+                <p>{publicRuHomeCopy.youtube} <a href="/privacy">{publicRuHomeCopy.privacy}</a>.</p>
+              </div>
+            )}
           </div>
 
           <div className="studio-showcase" id="examples" aria-label={t('home.examples.title')}>

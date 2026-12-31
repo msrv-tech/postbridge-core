@@ -1026,6 +1026,20 @@ class VideoPublicationApprovalOrm(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
 
 
+class VideoTargetRecoveryOrm(Base):
+    """One recovery per original approval, with a receipt that survives channel deletion."""
+
+    __tablename__ = "video_target_recoveries"
+    approval_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("video_publication_approvals.id", ondelete="CASCADE"), primary_key=True
+    )
+    actor_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    key_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    receipt: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
+
+
 class VideoAgentExecutionOrm(Base):
     """A durable video-production intent belonging to an existing agent run."""
     __tablename__ = "video_agent_executions"

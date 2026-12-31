@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
+import { publicRuHomeCopy } from './src/i18n/catalogs.js'
 
 // In Docker (environments/dev): VITE_API_PROXY_TARGET=http://saas-api:8001.
 // Local host-dev SaaS API listens on :8001 by default.
@@ -48,6 +49,29 @@ const publicBaseUrlPlugin = {
   },
 }
 
+const ruPublicHome = {
+  name: 'postbridge-ru-public-home',
+  apply: 'build',
+  generateBundle: {
+    order: 'post',
+    handler(_options, bundle) {
+      if (process.env.VITE_POSTBRIDGE_APP_MODE !== 'saas' || base !== '/' || publicHostname !== 'postbridge.ru') return
+
+      const { source: index } = bundle['index.html']
+      const { intro, youtube, privacy } = publicRuHomeCopy
+      this.emitFile({
+        type: 'asset',
+        fileName: 'public-home.html',
+        source: index.replace('<nav>', `<div lang="ru">
+          <p>${intro}</p>
+          <p>${youtube} <a href="/privacy">${privacy}</a>.</p>
+        </div>
+        <nav>`),
+      })
+    },
+  },
+}
+
 const publicGa4Entry = {
   name: 'postbridge-public-ga4',
   apply: 'build',
@@ -63,7 +87,7 @@ const publicGa4Entry = {
 
 export default defineConfig({
   base,
-  plugins: [publicBaseUrlPlugin, publicGa4Entry, react()],
+  plugins: [publicBaseUrlPlugin, ruPublicHome, publicGa4Entry, react()],
   build: {
     rollupOptions: {
       output: {

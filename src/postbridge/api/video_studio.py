@@ -3,9 +3,10 @@
 import asyncio
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Header, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -25,6 +26,7 @@ from postbridge.services.video_speech import VoiceVariantRequest, create_voice_v
 from postbridge.services.video_library import MaterialUpdate, list_materials, update_material, get_material
 from postbridge.services import video_batches as batches
 from postbridge.services import video_schedules as schedules
+from postbridge.services import video_target_recovery as recovery
 
 
 def selfhost_tenant(request: Request, session: Session = Depends(get_db_session)) -> str:
@@ -209,6 +211,48 @@ def build_router(prefix, tenant_dependency):
         return batches.create_voice_batch(session, tenant_id, str(project_id), payload, policy=batch_policy(request))
 
     if tenant_dependency is require_service_tenant:
+        def recovery_response(request, operation):
+            headers = {"Cache-Control": "no-store"}
+            try:
+                if not get_settings().core_service_token:
+                    raise video_error("AUTH_UNAUTHORIZED", "Core service authentication is required")
+                tenant_id = require_service_tenant(request)
+                if str(UUID(tenant_id)) != tenant_id:
+                    raise ValueError
+            except ValueError:
+                return JSONResponse({"code": "VIDEO_POST_NOT_FOUND"}, status_code=404, headers=headers)
+            except PostbridgeError as exc:
+                status = 401 if exc.code == "AUTH_UNAUTHORIZED" else 404
+                return JSONResponse(exc.to_dict(correlation_id=request.state.correlation_id), status_code=status,
+                                    headers=headers)
+            try:
+                return JSONResponse(operation(tenant_id), headers=headers)
+            except PostbridgeError as exc:
+                return JSONResponse(exc.to_dict(correlation_id=request.state.correlation_id),
+                                    status_code=404 if exc.code.endswith("_NOT_FOUND") else 409, headers=headers)
+
+        @router.post("/posts/{content_id}/publication/recovery/preview", include_in_schema=False)
+        def preview_target_recovery(content_id: UUID, payload: recovery.RecoveryPreview, request: Request,
+                                    session: Session = Depends(get_db_session)):
+            return recovery_response(request, lambda tenant: recovery.preview_recovery(session, tenant, str(content_id), payload))
+
+        @router.get("/posts/{content_id}/publication/recovery", include_in_schema=False)
+        def read_target_recovery(content_id: UUID, request: Request, actor_user_id: recovery.Scope,
+                                 key: Annotated[recovery.Key, Header(alias="Idempotency-Key")],
+                                 session: Session = Depends(get_db_session)):
+            return recovery_response(request, lambda tenant: recovery.read_recovery(session, tenant, str(content_id), actor_user_id, key))
+
+        @router.post("/posts/{content_id}/publication/recovery", include_in_schema=False)
+        def restore_video_target(content_id: UUID, payload: recovery.RecoverTarget, request: Request,
+                                 key: Annotated[recovery.Key, Header(alias="Idempotency-Key")],
+                                 session: Session = Depends(get_db_session)):
+            def restore(tenant):
+                result = recovery.restore_target(session, tenant, str(content_id), payload, key)
+                session.commit()
+                return result
+
+            return recovery_response(request, restore)
+
         @router.get("/posts/{content_id}/publication-provenance", include_in_schema=False)
         def provenance(content_id: UUID, request: Request, session: Session = Depends(get_db_session)):
             from postbridge.services.video_publication import publication_provenance

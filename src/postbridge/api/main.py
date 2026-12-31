@@ -349,6 +349,9 @@ async def http_exception_handler(request: Request, exc: HTTPException):
     )
 
 
+_PUBLIC_HOME_DOCUMENT = "public-home.html"
+
+
 def _web_dist_dir() -> Path | None:
     """Return the built Core frontend directory when it is available."""
     candidates = [
@@ -384,7 +387,7 @@ def web_asset_or_route(path: str):
     if web_dir is None:
         raise HTTPException(status_code=404, detail="error.http.not_found")
     full = (web_dir / path).resolve()
-    if str(full).startswith(str(web_dir.resolve())) and full.is_file():
+    if str(full).startswith(str(web_dir.resolve())) and full.is_file() and full.name != _PUBLIC_HOME_DOCUMENT:
         return FileResponse(full)
     return FileResponse(
         web_dir / "index.html",
@@ -463,13 +466,16 @@ def _root_frontend_response(path: str = ""):
     if web_dir is None:
         raise HTTPException(status_code=404, detail="error.http.not_found")
     full = (web_dir / path).resolve()
-    if path and str(full).startswith(str(web_dir.resolve())) and full.is_file():
+    if path and str(full).startswith(str(web_dir.resolve())) and full.is_file() and full.name != _PUBLIC_HOME_DOCUMENT:
         return FileResponse(full)
     if path and first_segment not in _ROOT_FRONTEND_ROUTE_PREFIXES:
         return _frontend_not_found()
     headers = {"Cache-Control": "no-store"}
     if first_segment in _ROOT_FRONTEND_NOINDEX_PREFIXES:
         headers["X-Robots-Tag"] = "noindex, nofollow"
+    public_home = web_dir / _PUBLIC_HOME_DOCUMENT
+    if not path and public_home.is_file():
+        return FileResponse(public_home, headers=headers)
     return FileResponse(web_dir / "index.html", headers=headers)
 
 

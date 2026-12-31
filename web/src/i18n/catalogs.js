@@ -2,6 +2,12 @@ import { ioCaseCatalog } from './ioCaseCatalog'
 
 export const DEFAULT_LOCALE = 'en'
 
+export const publicRuHomeCopy = {
+  intro: 'Postbridge RU — российская версия Postbridge для подготовки контента и публикации в подключённых каналах.',
+  youtube: 'Подключение YouTube позволяет выбрать канал, запланировать загрузку согласованного ролика и проверить статус публикации. Доступ к YouTube запрашивается отдельно от входа в Postbridge. Какие сведения использует сервис и как отозвать доступ, описано в',
+  privacy: 'политике конфиденциальности',
+}
+
 export const supportedLocales = [
   { code: 'ru', label: 'Русский', shortLabel: 'RU' },
   { code: 'en', label: 'English', shortLabel: 'EN' },

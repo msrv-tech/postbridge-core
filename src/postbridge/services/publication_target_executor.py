@@ -434,13 +434,23 @@ class PublicationTargetExecutor:
             if target.platform == "telegram" and not video_approval and post.article_media is None:
                 _set_telegram_managed_image_type(self.session, target.tenant_id, post)
             slug = _resolve_target_channel_slug(channel)
-            cred_row = load_channel_credential_row(self.session, channel.id, target.tenant_id)
+            from postbridge.services.video_target_recovery import requires_active_recovered_grant
+
+            active_grant_required = video_approval is not None and requires_active_recovered_grant(
+                self.session, video_approval, target,
+            )
+            if active_grant_required:
+                cred_row = load_channel_credential_row(self.session, channel.id, target.tenant_id, active_only=True)
+            else:
+                cred_row = load_channel_credential_row(self.session, channel.id, target.tenant_id)
             if target.platform == "x":
                 from postbridge.integrations.x.oauth import prepare_publish_credentials
 
                 credentials = prepare_publish_credentials(self.session, channel, cred_row)
             else:
                 credentials = decode_publish_credentials_for_platform(target.platform, cred_row)
+            if active_grant_required and (not credentials or credentials.channel_id != slug.removeprefix("youtube/")):
+                raise ValidationError("VIDEO_DESTINATION_UNAVAILABLE", "The recovered YouTube grant is unavailable")
             publisher = self._publisher or get_publisher(target.platform)
             if (target.platform == "instagram" and not video_approval and post.article_media
                     and content is not None and content.tenant_id == target.tenant_id):

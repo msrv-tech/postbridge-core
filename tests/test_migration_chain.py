@@ -214,3 +214,30 @@ def test_material_source_pause_adds_nullable_json_without_rewriting_task_configu
         assert connection.exec_driver_sql(
             "SELECT task_config_json, material_source_backoff FROM agent_tasks WHERE id = 'migration-pause-task'"
         ).one() == ('{"original":true}', None)
+
+
+def test_video_recovery_adds_ledger_to_existing_database(migration_database):
+    config, engine = migration_database
+    command.upgrade(config, "20261225_publication_media")
+    existing = seed_assets(engine)
+    with engine.begin() as connection:
+        connection.exec_driver_sql("DROP TABLE IF EXISTS video_target_recoveries")
+    command.upgrade(config, "head")
+    inspector = inspect(engine)
+    assert inspector.get_pk_constraint("video_target_recoveries")["constrained_columns"] == ["approval_id"]
+    foreign, = inspector.get_foreign_keys("video_target_recoveries")
+    assert foreign["referred_table"] == "video_publication_approvals" and foreign["options"]["ondelete"] == "CASCADE"
+    with Session(engine) as session:
+        assert all(session.get(MediaAssetOrm, asset).byte_size == 10 for asset in existing)
+
+
+def test_partial_recovery_ledger_blocks_migration(migration_database):
+    config, engine = migration_database
+    previous = "20261225_publication_media"
+    command.upgrade(config, previous)
+    with engine.begin() as connection:
+        connection.exec_driver_sql("ALTER TABLE video_target_recoveries DROP COLUMN key_hash")
+    with pytest.raises(RuntimeError, match="Incompatible video_target_recoveries table"):
+        command.upgrade(config, "head")
+    with engine.connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == previous
