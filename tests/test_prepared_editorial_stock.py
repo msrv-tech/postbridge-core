@@ -150,7 +150,8 @@ def test_original_editorial_one_paid_attempt_and_one_exact_slot(ready_database, 
         billing_calls.append(action)
         assert payload["tenant_id"] == tenant
         if action == "authorize":
-            return httpx.Response(200, json={"job_id": job_id, "authorized": True})
+            return httpx.Response(200, json={"job_id": job_id, "authorized": True,
+                "generation_mode": {"mode": "gemini", "revision": 1}})
         charge_key = f"core-media-generation-job:{job_id}"
         posted_charges.setdefault(charge_key, 240)
         return httpx.Response(200, json={"job_id": job_id, "status": "completed",

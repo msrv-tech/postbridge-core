@@ -223,6 +223,8 @@ def test_early_editorial_waits_for_exact_image_job_and_settlement_then_claims_ne
     monkeypatch.setenv("POSTBRIDGE_APP_MODE", "saas")
     monkeypatch.setenv("SAAS_BASE_URL", "https://saas.test")
     monkeypatch.setenv("STATUS_EVENT_WEBHOOK_TOKEN", "test-event")
+    monkeypatch.setenv("AI_GATEWAY_BASE_URL", "https://gitsell.tech/api/v1")
+    monkeypatch.setenv("AI_GATEWAY_API_KEY", "synthetic-gateway-token")
     monkeypatch.setattr(material_selections, "_assert_actor", lambda task: None)
     catalogue = setup_catalogue(monkeypatch, "fixture-library", {"garden": (1920, "Lisbon")})
     with SESSION_LOCAL() as db:
@@ -272,12 +274,19 @@ def test_early_editorial_waits_for_exact_image_job_and_settlement_then_claims_ne
 
     def billing_api(_, job, *, action):
         billing.append((job, action))
-        return httpx.Response(200, json={"job_id": job, "authorized": True, "status": "completed",
+        if action == "authorize":
+            return httpx.Response(200, json={"job_id": job, "authorized": True,
+                "generation_mode": {"mode": "gemini", "revision": 1}})
+        return httpx.Response(200, json={"job_id": job, "status": "completed",
             "usage_tokens_charged": 7, "idempotency_key": f"core-media-generation-job:{job}"})
 
+    def generate_fixture(*, request_key, payload, **_):
+        assert request_key == job_id and payload["model"] == "gemini-2.5-flash-image"
+        generated.append(request_key)
+        return ImageGenerationResult(PNG, "image/png", 7)
+
     monkeypatch.setattr(media_generation_tasks.editorial_image_billing, "_call", billing_api)
-    monkeypatch.setattr(media_generation_tasks, "generate_image_bytes", lambda *args, **kw: (
-        generated.append(kw["correlation_id"]) or ImageGenerationResult(PNG, "image/png", 7)))
+    monkeypatch.setattr(media_generation_tasks.hosted_image_generation, "generate_image", generate_fixture)
     assert media_generation_tasks.process_media_generation_job_task.run(job_id)["status"] == "completed"
     assert media_generation_tasks.process_media_generation_job_task.run(job_id)["status"] == "completed"
     _cycle(SESSION_LOCAL, tenant, schedule_id, due + timedelta(minutes=1))

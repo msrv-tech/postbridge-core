@@ -2,6 +2,7 @@
 
 import base64
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 import json
 from uuid import uuid4
 
@@ -41,7 +42,9 @@ def stock(speech, publication, monkeypatch):
     monkeypatch.setattr(video_schedule_tasks, "SESSION_LOCAL", factory)
     for key, value in {"CORE_SERVICE_TOKEN": "fixture-stock-service", "POSTBRIDGE_APP_MODE": "saas",
                        "SAAS_BASE_URL": "https://saas.fixture.test",
-                       "STATUS_EVENT_WEBHOOK_TOKEN": "fixture-stock-event"}.items():
+                       "STATUS_EVENT_WEBHOOK_TOKEN": "fixture-stock-event",
+                       "AI_GATEWAY_BASE_URL": "https://gitsell.tech/api/v1",
+                       "AI_GATEWAY_API_KEY": "fixture-stock-gateway"}.items():
         monkeypatch.setenv(key, value)
 
     def test_db():
@@ -52,29 +55,61 @@ def stock(speech, publication, monkeypatch):
     memberships, grants, providers = set(), [], []
     parent_client = httpx.Client
 
-    def fake_saas(request):
-        assert request.url.host == "saas.fixture.test"
+    drawings = Catalogue({})
+
+    def exchange(request):
+        assert request.method == "POST"
+        path = request.url.path
         payload = json.loads(request.content)
+        if request.url.host == "gitsell.tech":
+            assert path == "/api/v1/bounded/images/generations"
+            assert request.headers["Authorization"] == "Bearer fixture-stock-gateway"
+            assert (payload["model"], payload["n"], payload["response_format"]) == (
+                "gemini-2.5-flash-image", 1, "b64_json",
+            )
+            assert 0 < payload["max_units"] <= 1000
+            key = request.headers["X-Correlation-Id"]
+            assert key.startswith("video:") and ":image:" in key
+            providers.append(path)
+            data, _ = drawings.download(type("Fixture", (), {"reference": key})())
+            return httpx.Response(200, json={
+                "id": sha256(key.encode()).hexdigest()[:32], "request_key": key, "status": "succeeded", "billed_gt": 2,
+                "artifact": {"status": "available", "mime_type": "image/png", "size_bytes": len(data),
+                             "sha256": sha256(data).hexdigest()},
+                "data": [{"b64_json": base64.b64encode(data).decode(), "mime_type": "image/png"}],
+            })
+
+        assert request.url.host == "saas.fixture.test"
+        assert request.headers["X-Core-Event-Token"] == "fixture-stock-event"
         assert payload["tenant_id"] == tenant
-        if request.url.path == "/internal/agent/authorize-material-run":
+        if path == "/internal/video/generation-mode/resolve":
+            with factory() as worker:
+                execution = worker.get(VideoAgentExecutionOrm, payload["execution_id"])
+                assert execution is not None and execution.tenant_id == tenant and execution.task_id == payload["task_id"]
+                snapshot = execution.input_snapshot
+                assert snapshot["media_generation_mode_required"] and snapshot["created_by"] == "actor"
+                assert worker.get(AgentRunOrm, execution.id).status == "running"
+                fingerprint = sha256(json.dumps(snapshot, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                                                allow_nan=False).encode()).hexdigest()
+                assert payload["input_sha256"] == fingerprint
+            if snapshot["created_by"] in memberships:
+                return httpx.Response(403)
+            return httpx.Response(200, json={"managed": True, "mode": "gemini", "revision": 1})
+        if path == "/internal/agent/authorize-material-run":
             assert payload["actor_id"] == "actor"
             return httpx.Response(200 if "actor" not in memberships else 403)
-        if request.url.path in {"/internal/video/reserve-agent-run", "/internal/video/reserve-batch-item"}:
-            grants.append((request.url.path, payload))
+        if path in {"/internal/video/reserve-agent-run", "/internal/video/reserve-batch-item"}:
+            grants.append((path, payload))
             return httpx.Response(200, json={"reservation_id": str(uuid4()), "limit_units": 1000})
-        if request.url.path == "/internal/video/authorize":
+        if path == "/internal/video/authorize":
             return httpx.Response(200, json={"authorized": True})
-        raise AssertionError(request.url.path)
+        raise AssertionError(path)
 
-    monkeypatch.setattr(httpx, "Client", lambda **kwargs: parent_client(transport=httpx.MockTransport(fake_saas), **kwargs))
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: parent_client(transport=httpx.MockTransport(exchange), **kwargs))
     prior_provider = video_autopilot.gateway_json
-    drawings = Catalogue({})
 
     def fake_video(path, body, correlation):
         providers.append(path)
-        if path.endswith("/images/generations"):
-            data, _ = drawings.download(type("Fixture", (), {"reference": correlation})())
-            return {"usage": {"total_tokens": 2}, "data": [{"b64_json": base64.b64encode(data).decode()}]}
         if path.endswith("/completions"):
             content = json.loads(body["messages"][-1]["content"])
             if "materials" in content:
