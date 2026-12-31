@@ -148,7 +148,9 @@ def _preview(session, project, payload):
     intent = fingerprint([operation.model_dump(mode="json", exclude_unset=True) for operation in payload.operations])
     modified = _apply_operations(before, payload.operations, revision_id=revision.id, intent=intent)
     options = revision.production_options or {}
-    inherited_keys = ("language", "duration_seconds", "style", "template", "brand_name", "brand_color", "outro", "generation_profile", "voice", "voice_style")
+    inherited_keys = ("language", "duration_seconds", "style", "template", "brand_name", "brand_color", "outro", "voice", "voice_style")
+    if studio.get_settings().postbridge_app_mode != "saas":
+        inherited_keys += ("generation_profile",)
     try:
         # Use the same input validation as normal revisions, including the total duration limit.
         production = studio.VideoCreate(
@@ -195,7 +197,7 @@ def preview_scene_edits(session: Session, tenant_id: str, project_id: str, paylo
     return preview
 
 
-def apply_scene_edits(session: Session, tenant_id: str, project_id: str, payload: ApplySceneEdits) -> dict:
+def apply_scene_edits(session: Session, tenant_id: str, project_id: str, payload: ApplySceneEdits, *, platform_mode=None) -> dict:
     studio.require_enabled()
     if payload.request_key.startswith("agent-video:"):
         raise video_error("VIDEO_REQUEST_CONFLICT", "Agent video request keys belong to their scheduled run")
@@ -220,7 +222,7 @@ def apply_scene_edits(session: Session, tenant_id: str, project_id: str, payload
         "request_key": payload.request_key, "billing_reservation_id": payload.billing_reservation_id,
         "billing_budget_units": payload.billing_budget_units,
     })
-    revision, job = studio._add_revision(session, project, production, frame_sources=frame_sources)
+    revision, job = studio._add_revision(session, project, production, frame_sources=frame_sources, platform_mode=platform_mode, scene_edit=True)
     result = {"project_id": project.id, "revision_id": revision.id, "version": revision.version,
               "job_id": job.id, "preview": preview, "idempotent_replay": False}
     revision.production_options = {**revision.production_options, "scene_edit_receipt": {"intent": intent, "result": result}}

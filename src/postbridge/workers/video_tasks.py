@@ -95,6 +95,8 @@ def process_video_job(job_id: str):
         scenes, tenant_id = [{**scene, "scene_id": scene.get("scene_id") or str(uuid5(NAMESPACE_URL, f"video:{revision.id}:scene:{index}"))}
             for index, scene in enumerate(revision.scenes)], job.tenant_id
         options = dict(revision.production_options or {})
+        if "platform_media_generation" in (job.progress_json or {}):
+            options["generation_profile"] = (job.progress_json["platform_media_generation"] or {}).get("generation_profile")
         revision_id = revision.id
         openai_started = any(step.get("kind") == OPENAI_MEDIA_KIND
                              for step in (job.progress_json or {}).get("steps", {}).values())

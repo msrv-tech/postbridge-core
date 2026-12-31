@@ -8,6 +8,7 @@ from uuid import NAMESPACE_URL, uuid5
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import func, select
 
+from postbridge.config import get_settings
 from postbridge.models.domain import (TenantOrm, VideoBatchOrm, VideoBatchItemOrm,
     VideoProductionJobOrm, VideoRevisionOrm)
 from postbridge.services.video_media import video_error
@@ -50,7 +51,7 @@ class ProjectBatchCreate(BatchBase):
     def validate_template(self):
         if self.video.billing_reservation_id or self.video.billing_budget_units:
             raise ValueError("Batch templates cannot supply billing credentials")
-        profile = self.video.generation_profile
+        profile = self.video.generation_profile if get_settings().postbridge_app_mode != "saas" else None
         if profile and profile.speech and any(v.language not in profile.speech.voices_by_language for v in self.variants):
             raise video_error("VIDEO_GENERATION_PROFILE_INCOMPATIBLE", "Choose an explicit speech voice for every variant language")
         if self.count > 1 and self.video.mode != "autopilot":
@@ -127,11 +128,23 @@ def _create(session, tenant_id, payload, kind, *, project_id=None, policy=None, 
             VideoBatchOrm.tenant_id == tenant_id, VideoBatchOrm.status.in_(["queued", "running"])))
         if active >= 3:
             raise video_error("VIDEO_QUEUE_FULL", "Wait for an existing video batch or cancel it")
+    platform_mode = (policy or {}).get("platform_media_mode")
+    if platform_mode is not None:
+        from postbridge.services.video_generation_mode import generation_needs, select_profile
+
+        if kind == "projects":
+            variants = [variant.model_dump() for variant in payload.variants]
+            needs = generation_needs(payload.video, variants=variants)
+            if any(needs):
+                select_profile(payload.video, platform_mode.get("mode"), needs, variants=variants)
+        elif platform_mode.get("mode") not in {"openai", "gemini"}:
+            raise video_error("VIDEO_GENERATION_PROFILE_UNAVAILABLE", "The administrator media mode could not be verified")
     if kind == "voices" or payload.variants:
         if not capabilities()["speech_enabled"]:
             raise video_error("VIDEO_SPEECH_UNAVAILABLE", "Google speech generation is not configured")
     if kind == "projects":
-        require_video_generation_profile(payload.video.generation_profile)
+        if platform_mode is None:
+            require_video_generation_profile(payload.video.generation_profile)
         _check_assets(session, tenant_id, [scene.model_dump() for scene in payload.video.scenes])
         if (payload.video.generated_visuals == "video" or any(s.regenerate_video or not s.asset_id and s.generation_kind == "video" for s in payload.video.scenes)) and not capabilities()["video_generation_enabled"]:
             raise video_error("VIDEO_GENERATION_UNAVAILABLE", "AI video generation is not configured")
@@ -151,7 +164,7 @@ def _create(session, tenant_id, payload, kind, *, project_id=None, policy=None, 
         if not job or job.status != "succeeded":
             raise video_error("VIDEO_NOT_READY", "Choose a completed video version")
         selection = (revision.production_options or {}).get("generation_profile") or {}
-        if speech := selection.get("speech"):
+        if (speech := selection.get("speech")) and platform_mode is None:
             if any(v.language not in speech["voices_by_language"] for v in payload.variants):
                 raise video_error("VIDEO_GENERATION_PROFILE_INCOMPATIBLE", "Choose a speech voice for every variant language")
         if project.current_version + len(payload.variants) > 100:
@@ -167,6 +180,8 @@ def _create(session, tenant_id, payload, kind, *, project_id=None, policy=None, 
         payload.video.model_dump(exclude={"billing_reservation_id", "billing_budget_units"}) for _ in range(payload.count)]
     for index, value in enumerate(values):
         value = dict(value)
+        if platform_mode is not None:
+            value.pop("generation_profile", None)
         if kind == "projects" and payload.count > 1:
             value["brief"] = (value["brief"] +
                 f"\nVariation {index + 1} of {payload.count}: choose a distinct hook and angle; preserve all product facts.")

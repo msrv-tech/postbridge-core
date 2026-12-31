@@ -520,7 +520,7 @@ export default function SupportAssistantWidget({ workspaceId }) {
               <p>{t(`videoAssistant.mode.${answer.video_action.summary.mode || 'autopilot'}`)}</p>
               {answer.video_action.summary.generated_visuals && <p>{t(`videoGeneration.${answer.video_action.summary.generated_visuals}`)}</p>}
               <p>{t('videoSchedule.agentOutput', { count: answer.video_action.summary.count || 1, language: t(`videoVoice.language.${answer.video_action.summary.language || 'ru'}`) })}</p>
-              {answer.video_action.summary.variants?.map((v, i) => <p key={i}>{t(`videoVoice.language.${v.language}`)} · {v.voice} · {t(`videoVoice.style.${v.voice_style}`)}</p>)}
+              {answer.video_action.summary.variants?.map((v, i) => <p key={i}>{[t(`videoVoice.language.${v.language}`), v.voice, v.voice_style && t(`videoVoice.style.${v.voice_style}`)].filter(Boolean).join(' · ')}</p>)}
               {answer.video_action.summary.voice && <p>{answer.video_action.summary.voice} · {answer.video_action.summary.duration_seconds} s</p>}
               <VideoScheduleBranding copy={answer.video_action.summary.publication_copy}
                 outro={answer.video_action.summary.outro} sceneCount={answer.video_action.summary.storyboard_scene_count} />
@@ -535,7 +535,7 @@ export default function SupportAssistantWidget({ workspaceId }) {
             </> : answer.video_action.kind === 'schedule_control' ? <p>{t(`videoAssistant.control.${answer.video_action.summary.action}`)} · {answer.video_action.summary.timezone}</p>
               : answer.video_action.kind === 'video_batch' ? <>
                 <p>{t('videoSchedule.agentOutput', { count: answer.video_action.summary.count, language: '' })}</p>
-                {answer.video_action.summary.variants?.map((v, i) => <p key={i}>{v.language} · {v.voice} · {v.voice_style}</p>)}
+                {answer.video_action.summary.variants?.map((v, i) => <p key={i}>{[t(`videoVoice.language.${v.language}`), v.voice, v.voice_style && t(`videoVoice.style.${v.voice_style}`)].filter(Boolean).join(' · ')}</p>)}
               </> : answer.video_action.kind === 'video_delivery' ? <>
                 <p>{t(`videoAssistant.delivery.${answer.video_action.summary.action}`)}</p>
                 {answer.video_action.summary.output_url && <details><summary>{t("video.preview")}</summary><video src={answer.video_action.summary.output_url} controls preload="none" style={{ maxHeight: 240, maxWidth: '100%' }} /></details>}

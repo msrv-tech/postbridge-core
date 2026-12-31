@@ -104,7 +104,7 @@ class VideoCreate(BaseModel):
             if not self.outro.fits(planned_seconds):
                 raise PydanticCustomError("video_outro_duration_limit", "Leave room for the outro within {maximum} seconds",
                                           {"maximum": MAX_DURATION})
-        profile = self.generation_profile
+        profile = self.generation_profile if get_settings().postbridge_app_mode != "saas" else None
         if profile and profile.image and (self.generated_visuals == "video" or any(
                 scene.regenerate_video or not scene.asset_id and scene.generation_kind == "video" for scene in self.scenes)):
             raise video_error("VIDEO_GENERATION_PROFILE_INCOMPATIBLE", "An explicit image profile requires still visual generation")
@@ -125,9 +125,14 @@ def capabilities(*, check_gateway=False) -> dict:
                      or settings.postbridge_app_mode == "selfhost" and settings.video_ai_selfhost_budget_units > 0))
     autopilot = bool(funded and settings.video_image_model == GOOGLE_IMAGE)
     speech = bool(funded and settings.video_speech_enabled and settings.video_speech_model == GOOGLE_SPEECH)
+    profiles = generation_profiles(
+        settings, image_enabled=autopilot, speech_enabled=speech, funded=funded, check_gateway=check_gateway,
+    )
+    if settings.postbridge_app_mode == "saas":
+        autopilot = autopilot or bool(profiles["image"])
+        speech = speech or bool(profiles["speech"])
     return {"enabled": settings.video_studio_enabled, "generated_media": autopilot, "autopilot_enabled": autopilot,
-            "speech_enabled": speech, "generation_profiles": generation_profiles(
-                settings, image_enabled=autopilot, speech_enabled=speech, funded=funded, check_gateway=check_gateway),
+            "speech_enabled": speech, "generation_profiles": profiles,
             "video_generation_enabled": bool(funded and settings.video_generation_enabled and settings.video_generation_model in {
                 "veo-3.1-fast-generate-001", "veo-3.1-fast-generate-001:720p"}),
             "speech_languages": ["ru", "en"], "speech_voices": list(GOOGLE_VOICES),
@@ -222,6 +227,9 @@ def project_payload(session: Session, project: VideoProjectOrm) -> dict:
         public_scenes = []
         progress = (job.progress_json or {}) if job else {}
         image_operations = operation_payloads(progress)
+        generation_profile = (revision.production_options or {}).get("generation_profile")
+        if "platform_media_generation" in progress:
+            generation_profile = (progress["platform_media_generation"] or {}).get("generation_profile")
         cover = session.get(MediaAssetOrm, (progress.get("cover") or {}).get("asset_id")) if progress.get("cover") else None
         effective_scenes = editable_revision_scenes(session, revision, progress)
         for index, scene in enumerate(effective_scenes):
@@ -255,8 +263,7 @@ def project_payload(session: Session, project: VideoProjectOrm) -> dict:
                       **{key: (revision.production_options or {}).get(key) for key in ("template", "brand_name", "brand_color")},
                       **({"outro": revision.production_options["outro"]} if (revision.production_options or {}).get("outro") else {}),
                       "created_at": revision.created_at, "mode": (revision.production_options or {}).get("mode", "manual"),
-                      **({"generation_profile": revision.production_options["generation_profile"]}
-                         if (revision.production_options or {}).get("generation_profile") else {}),
+                      **({"generation_profile": generation_profile} if generation_profile else {}),
                       **({"storyboard_scene_count": count} if
                          (count := (revision.production_options or {}).get("storyboard_scene_count")) is not None else {}),
                       "language": (revision.production_options or {}).get("language", "ru"),
@@ -327,8 +334,12 @@ def project_by_request(session: Session, tenant_id: str, request_key: str) -> di
     return result
 
 
-def _add_revision(session: Session, project: VideoProjectOrm, payload: VideoCreate, *, material_selection=None, frame_sources=None):
-    require_video_generation_profile(payload.generation_profile)
+def _add_revision(session: Session, project: VideoProjectOrm, payload: VideoCreate, *,
+                  material_selection=None, frame_sources=None, platform_mode=None, scene_edit=False):
+    from postbridge.services.video_generation_mode import bind_manual_video, generation_needs
+
+    if platform_mode is None:
+        require_video_generation_profile(payload.generation_profile)
     scenes = [s.model_dump(exclude_none=True) for s in payload.scenes]
     # Serialize admission with media deletion and other submissions in this tenant.
     session.scalar(select(TenantOrm).where(TenantOrm.id == project.tenant_id).with_for_update())
@@ -344,12 +355,17 @@ def _add_revision(session: Session, project: VideoProjectOrm, payload: VideoCrea
     if autopilot and any(scene.get("speech_asset_id") for scene in scenes):
         raise video_error("VIDEO_SPEECH_ASSET_INVALID", "Reuse narrated scenes in manual assembly or create a voice variant")
     if payload.narration_enabled and not capabilities()["speech_enabled"]:
-        raise video_error("VIDEO_SPEECH_UNAVAILABLE", "Google speech generation is not configured")
+        raise video_error("VIDEO_SPEECH_UNAVAILABLE", "Speech generation is not configured")
     if (autopilot or generated) and not capabilities()["autopilot_enabled"]:
         raise video_error("VIDEO_AUTOPILOT_UNAVAILABLE", "Video autopilot is not configured")
     settings = get_settings()
     if paid and settings.postbridge_app_mode == "saas" and (not payload.billing_reservation_id or payload.billing_budget_units <= 0):
         raise video_error("VIDEO_BUDGET_NOT_AUTHORIZED", "Autopilot requires a budget reservation")
+    needs = None
+    if scene_edit and platform_mode is not None:
+        images, _ = generation_needs(payload, material_selection=material_selection)
+        needs = (images, any(scene.narration_text and not scene.speech_asset_id for scene in payload.scenes))
+    pinned = bind_manual_video(payload, platform_mode, material_selection=material_selection, needs=needs)
     if scenes or autopilot:
         active = session.scalar(select(func.count()).select_from(VideoProductionJobOrm).where(
             VideoProductionJobOrm.tenant_id == project.tenant_id,
@@ -366,6 +382,8 @@ def _add_revision(session: Session, project: VideoProjectOrm, payload: VideoCrea
                    "limit_units": payload.billing_budget_units if settings.postbridge_app_mode == "saas" else
                        min(settings.video_ai_selfhost_budget_units, payload.billing_budget_units or settings.video_ai_selfhost_budget_units)}
         progress = {"billing": billing, "steps": {}} if paid else {}
+        if platform_mode is not None:
+            progress["platform_media_generation"] = pinned
         if material_selection:
             progress["material_selection"] = material_selection
         job = VideoProductionJobOrm(id=str(uuid4()), tenant_id=project.tenant_id, revision_id=revision.id,
@@ -379,7 +397,7 @@ def _add_revision(session: Session, project: VideoProjectOrm, payload: VideoCrea
 
 
 def create_project(session: Session, tenant_id: str, payload: VideoCreate, *, agent_run_id: str | None = None,
-                   commit: bool = True, material_selection=None) -> dict:
+                   commit: bool = True, material_selection=None, platform_mode=None) -> dict:
     require_enabled()
     if payload.request_key.startswith("agent-video:") and payload.request_key != f"agent-video:{agent_run_id}":
         raise video_error("VIDEO_REQUEST_CONFLICT", "Agent video request keys belong to their scheduled run")
@@ -398,7 +416,7 @@ def create_project(session: Session, tenant_id: str, payload: VideoCreate, *, ag
     try:
         session.add(row)
         session.flush()
-        _add_revision(session, row, payload, material_selection=material_selection)
+        _add_revision(session, row, payload, material_selection=material_selection, platform_mode=platform_mode)
         session.commit() if commit else session.flush()
     except IntegrityError:
         session.rollback()
@@ -421,7 +439,7 @@ def _check_replay(session: Session, project: VideoProjectOrm, payload: VideoCrea
         raise video_error("VIDEO_REQUEST_CONFLICT", "This request was already used with different inputs")
 
 
-def revise_project(session: Session, tenant_id: str, project_id: str, payload: VideoRevise) -> dict:
+def revise_project(session: Session, tenant_id: str, project_id: str, payload: VideoRevise, *, platform_mode=None) -> dict:
     require_enabled()
     if payload.request_key.startswith("agent-video:"):
         raise video_error("VIDEO_REQUEST_CONFLICT", "Agent video requests create their own projects")
@@ -443,7 +461,7 @@ def revise_project(session: Session, tenant_id: str, project_id: str, payload: V
         [scene.model_dump(exclude_none=True) for scene in payload.scenes], previous_frames)
     project.current_version += 1
     project.updated_at = datetime.now(UTC)
-    _add_revision(session, project, payload, frame_sources=frame_sources)
+    _add_revision(session, project, payload, frame_sources=frame_sources, platform_mode=platform_mode)
     session.commit()
     return project_by_request(session, tenant_id, payload.request_key)
 

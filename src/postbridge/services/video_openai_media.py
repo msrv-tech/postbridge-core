@@ -3,6 +3,8 @@
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 
+from sqlalchemy import select
+
 from postbridge.config import get_settings
 from postbridge.domain.errors import ExternalApiError
 from postbridge.integrations.gitsell import openai_media as gateway
@@ -101,10 +103,15 @@ def require_hosted_scope(db, tenant_id, revision_id, settings):
     if settings.postbridge_app_mode == "saas":
         from postbridge.services.video_provenance import schedule_execution
 
+        job = db.scalar(select(VideoProductionJobOrm).where(
+            VideoProductionJobOrm.tenant_id == tenant_id, VideoProductionJobOrm.revision_id == revision_id,
+        ))
+        if job and ((job.progress_json or {}).get("platform_media_generation") or {}).get("mode") == "openai":
+            return
         execution = schedule_execution(db, tenant_id, revision_id)
         if (not execution or not execution.input_snapshot.get("media_generation_mode_required")
                 or (execution.input_snapshot.get("media_generation") or {}).get("mode") != "openai"):
-            raise video_error("VIDEO_GENERATION_PROFILE_UNAVAILABLE", "OpenAI media requires an enrolled hosted schedule")
+            raise video_error("VIDEO_GENERATION_PROFILE_UNAVAILABLE", "OpenAI media requires a committed Hosted platform decision")
 
 
 def paid_media_step(engine, *, name, stage, payload, artifact_id, consume, restore):

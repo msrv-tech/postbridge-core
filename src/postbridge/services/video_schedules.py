@@ -13,7 +13,7 @@ from postbridge.config import get_settings
 from postbridge.models.domain import (AgentRunOrm, AgentTaskOrm, ChannelOrm, TenantOrm,
     VideoAgentExecutionOrm, VideoProductionJobOrm, VideoRevisionOrm)
 from postbridge.services.video_media import video_error
-from postbridge.services.video_studio import VideoCreate, _check_assets, capabilities, require_enabled, require_video_generation_profile
+from postbridge.services.video_studio import VideoCreate, VideoScene, _check_assets, capabilities, require_enabled, require_video_generation_profile
 from postbridge.services.video_batches import ProjectBatchCreate, VoiceChoice
 
 
@@ -104,7 +104,8 @@ def create_video_agent_task(session, *, tenant_id, channel_id, goal_text, schedu
                             task_config, created_by, autonomy_mode, max_candidates_per_run):
     require_enabled()
     config = validate_template(task_config, goal_text)
-    require_video_generation_profile(config.video.generation_profile)
+    if get_settings().postbridge_app_mode != "saas":
+        require_video_generation_profile(config.video.generation_profile)
     if autonomy_mode != "draft_approval" or max_candidates_per_run != 1:
         raise video_error("VIDEO_SCHEDULE_INVALID", "Video tasks create one bounded draft batch per run")
     if not capabilities()["supports_schedules"]:
@@ -112,7 +113,7 @@ def create_video_agent_task(session, *, tenant_id, channel_id, goal_text, schedu
     if config.video.mode == "autopilot" and not capabilities()["autopilot_enabled"]:
         raise video_error("VIDEO_AUTOPILOT_UNAVAILABLE", "Video autopilot is not configured")
     if (config.variants or config.video.narration_enabled) and not capabilities()["speech_enabled"]:
-        raise video_error("VIDEO_SPEECH_UNAVAILABLE", "Google speech generation is not configured")
+        raise video_error("VIDEO_SPEECH_UNAVAILABLE", "Speech generation is not configured")
     if (config.video.generated_visuals == "video" or any(s.regenerate_video or not s.asset_id and s.generation_kind == "video" for s in config.video.scenes)) and not capabilities()["video_generation_enabled"]:
         raise video_error("VIDEO_GENERATION_UNAVAILABLE", "AI video generation is not configured")
     try:
@@ -192,7 +193,8 @@ def update_video_agent_task(session, *, tenant_id, task_id, expected_hash, goal_
         return task  # Lost acknowledgement of this exact edit.
     if template_hash(task) != expected_hash:
         raise video_error("VIDEO_VERSION_CONFLICT", "This schedule changed; reload before editing")
-    require_video_generation_profile(config.video.generation_profile)
+    if get_settings().postbridge_app_mode != "saas":
+        require_video_generation_profile(config.video.generation_profile)
     # Reuse creation validation without creating a second schedule or changing its owner.
     from croniter import croniter
     try:
@@ -315,6 +317,17 @@ def enqueue_video_agent_run(session, *, tenant_id, task_id, occurrence_key=None,
         if publish_at <= now and not active:
             run.status, run.error_code, run.completed_at = "failed", "VIDEO_DELIVERY_MISSED", now
 
+    platform_policy = {}
+    if get_settings().postbridge_app_mode == "saas" and run.status == "queued":
+        from postbridge.services.video_generation_mode import generation_needs
+
+        production.pop("generation_profile", None)
+        effective_video = config.video.model_copy(update={
+            "scenes": [VideoScene.model_validate(scene) for scene in production["scenes"]],
+        })
+        if any(generation_needs(effective_video, material_selection=selection, variants=config.variants)):
+            platform_policy = {"media_generation_mode_required": True, "platform_generation_policy": 1}
+
     session.add(VideoAgentExecutionOrm(id=run_id, tenant_id=tenant_id, task_id=task.id, occurrence_key=key,
         input_snapshot={"video": production, "created_by": task.created_by,
             "count": config.count, "variants": [v.model_dump() for v in config.variants],
@@ -328,8 +341,7 @@ def enqueue_video_agent_run(session, *, tenant_id, task_id, occurrence_key=None,
                if buffer_material is not None else {}),
             **prepared,
             "auto_publication": config.auto_publication.model_dump() if config.auto_publication else None,
-            **({"media_generation_mode_required": True} if get_settings().postbridge_app_mode == "saas"
-               and task.id in get_settings().video_generation_mode_task_ids else {}),
+            **platform_policy,
         }, notification_acknowledged=1 if active else 0))
     if buffer_material is None:
         task.last_run_at = now

@@ -41,22 +41,48 @@ class CancelVideo(BaseModel):
 def build_router(prefix, tenant_dependency):
     router = APIRouter(prefix=prefix, tags=["video-studio"])
 
-    def batch_policy(request: Request) -> dict | None:
+    def platform_mode(request: Request) -> dict | None:
+        if tenant_dependency is not require_service_tenant or get_settings().postbridge_app_mode != "saas":
+            return None
+        if not get_settings().core_service_token:
+            return {}
+        mode = request.headers.get("X-Postbridge-Video-Generation-Mode", "")
+        revision = request.headers.get("X-Postbridge-Video-Generation-Revision", "")
+        if mode not in {"openai", "gemini"} or not revision.isascii() or not revision.isdecimal() or len(revision) > 19:
+            return {}
+        return {"mode": mode, "revision": int(revision)}
+
+    def batch_policy(request: Request) -> dict:
+        policy = {}
         if (tenant_dependency is require_service_tenant and get_settings().core_service_token
                 and request.headers.get("X-Video-Workspace-Quota-Bypass") == "true"):
-            return {"workspace_quota_bypass": True}
-        return None
+            policy["workspace_quota_bypass"] = True
+        if (mode := platform_mode(request)) is not None:
+            policy["platform_media_mode"] = mode
+        return policy
 
     @router.get("/capabilities")
-    def capabilities(tenant_id: str = Depends(tenant_dependency)):
+    def capabilities(request: Request, tenant_id: str = Depends(tenant_dependency)):
         hosted = get_settings().postbridge_app_mode == "saas"
         result = service.capabilities(check_gateway=not hosted)
         if hosted:
-            # In the hosted rollout the admin mode selects OpenAI for enrolled schedules.
-            result["generation_profiles"] = {
-                stage: [choice for choice in choices if choice["provider"] != "openai"]
+            scope = platform_mode(request) or {}
+            provider = {"openai": "openai", "gemini": "google"}.get(scope.get("mode"))
+            profiles = {
+                stage: [entry for entry in choices if entry["provider"] == provider]
                 for stage, choices in result["generation_profiles"].items()
             }
+            speech = profiles["speech"]
+            result.update(
+                generation_profiles=profiles,
+                generated_media=bool(profiles["image"]),
+                speech_enabled=bool(speech),
+                speech_languages=[language for language in result["speech_languages"]
+                                  if any(entry["voices_by_language"].get(language) for entry in speech)],
+                speech_voices=([voice for voice in result["speech_voices"]
+                                if any(voice in voices for entry in speech for voices in entry["voices_by_language"].values())]
+                               if provider == "google" else []),
+            )
         return result
 
     @router.get("/generation-price")
@@ -95,9 +121,9 @@ def build_router(prefix, tenant_dependency):
         return service.list_projects(session, tenant_id, limit, offset)
 
     @router.post("", status_code=201)
-    def create(payload: service.VideoCreate, tenant_id: str = Depends(tenant_dependency),
+    def create(payload: service.VideoCreate, request: Request, tenant_id: str = Depends(tenant_dependency),
                session: Session = Depends(get_db_session)):
-        return service.create_project(session, tenant_id, payload)
+        return service.create_project(session, tenant_id, payload, platform_mode=platform_mode(request))
 
     from postbridge.services import video_auto_publication as automatic
 
@@ -234,9 +260,9 @@ def build_router(prefix, tenant_dependency):
         return service.get_project(session, tenant_id, str(project_id))
 
     @router.post("/{project_id}/revisions", status_code=201)
-    def revise(project_id: UUID, payload: service.VideoRevise, tenant_id: str = Depends(tenant_dependency),
+    def revise(project_id: UUID, payload: service.VideoRevise, request: Request, tenant_id: str = Depends(tenant_dependency),
                session: Session = Depends(get_db_session)):
-        return service.revise_project(session, tenant_id, str(project_id), payload)
+        return service.revise_project(session, tenant_id, str(project_id), payload, platform_mode=platform_mode(request))
 
     @router.post("/{project_id}/scene-edits/preview")
     def preview_scene_edit(project_id: UUID, payload: scene_edits.SceneEdits,
@@ -244,9 +270,9 @@ def build_router(prefix, tenant_dependency):
         return scene_edits.preview_scene_edits(session, tenant_id, str(project_id), payload)
 
     @router.post("/{project_id}/scene-edits", status_code=201)
-    def apply_scene_edit(project_id: UUID, payload: scene_edits.ApplySceneEdits,
+    def apply_scene_edit(project_id: UUID, payload: scene_edits.ApplySceneEdits, request: Request,
                          tenant_id: str = Depends(tenant_dependency), session: Session = Depends(get_db_session)):
-        return scene_edits.apply_scene_edits(session, tenant_id, str(project_id), payload)
+        return scene_edits.apply_scene_edits(session, tenant_id, str(project_id), payload, platform_mode=platform_mode(request))
 
     @router.post("/{project_id}/cancel")
     def cancel(project_id: UUID, payload: CancelVideo, tenant_id: str = Depends(tenant_dependency),
@@ -254,9 +280,9 @@ def build_router(prefix, tenant_dependency):
         return service.cancel_project(session, tenant_id, str(project_id), payload.expected_version, payload.source_version)
 
     @router.post("/{project_id}/voice-variants", status_code=201)
-    def voice_variant(project_id: UUID, payload: VoiceVariantRequest, tenant_id: str = Depends(tenant_dependency),
+    def voice_variant(project_id: UUID, payload: VoiceVariantRequest, request: Request, tenant_id: str = Depends(tenant_dependency),
                       session: Session = Depends(get_db_session)):
-        return create_voice_variant(session, tenant_id, str(project_id), payload)
+        return create_voice_variant(session, tenant_id, str(project_id), payload, platform_mode=platform_mode(request))
 
     @router.post("/{project_id}/post-draft")
     def prepare_post(project_id: UUID, payload: PrepareVideoPost, tenant_id: str = Depends(tenant_dependency),

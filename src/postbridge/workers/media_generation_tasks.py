@@ -17,7 +17,7 @@ from postbridge.infrastructure.crypto.credentials import decrypt_credential_secr
 from postbridge.models.domain import ContentItemOrm, InstallationSecretOrm, MediaGenerationJobOrm, TenantOrm
 from postbridge.integrations.gitsell.image_generation import PENDING, UNKNOWN, is_gitsell_image_gateway, read_image
 from postbridge.services.ai_image_generation import build_post_image_prompt, generate_image_bytes
-from postbridge.services import editorial_image_billing
+from postbridge.services import editorial_image_billing, hosted_image_generation
 from postbridge.services.media_assets import store_media_asset
 from postbridge.services.postbridge_workspace_content import update_postbridge_content_item
 from postbridge.workers.celery_app import celery_app
@@ -77,6 +77,13 @@ def _record_failure(job: MediaGenerationJobOrm, exc: Exception, *, reconcile: bo
         job.error_code = exc.code
         job.error_message = exc.message
         job.error_payload = {"details": exc.details, "source": exc.source, "retryable": exc.retryable}
+        if (job.request_payload or {}).get(hosted_image_generation.DECISION_KEY):
+            # Keep the first known operation id even after later transport failures.
+            previous = (job.request_payload or {}).get("_platform_image_receipt") or {}
+            if exc.details.get("gateway_operation_id") and not previous.get("gateway_operation_id"):
+                job.request_payload = {**job.request_payload, "_platform_image_receipt": {
+                    **previous, "gateway_operation_id": exc.details["gateway_operation_id"],
+                }}
         usage = exc.details.get("billed_gt")
         if type(usage) is int and usage >= 0:
             job.usage_tokens_charged = usage
@@ -129,7 +136,7 @@ def _gateway_options(session, tenant_id):
 
 
 def _base_url(options):
-    return (options["base_url"] or get_settings().ai_gateway_base_url or "").strip().rstrip("/")
+    return (options.get("base_url") or get_settings().ai_gateway_base_url or "").strip().rstrip("/")
 
 
 def _gateway_hash(base_url):
@@ -144,6 +151,8 @@ def _running_job(session, job_id, *, skip_locked=False):
 
 def _finish(session, job, result):
     job.usage_tokens_charged = result.usage_tokens_charged
+    if result.audit:
+        job.request_payload = {**job.request_payload, "_platform_image_receipt": result.audit}
     stored = store_media_asset(session, tenant_id=job.tenant_id, data=result.data,
                               content_type=result.content_type, deduplicate=True, commit=False)
     _patch_content_item(session, job, stored["url"])
@@ -163,6 +172,8 @@ def _finish_or_hold(session, job_id, result, *, reconcile):
         job = _running_job(session, job_id)
         if job is not None:
             job.usage_tokens_charged = result.usage_tokens_charged
+            if result.audit:
+                job.request_payload = {**job.request_payload, "_platform_image_receipt": result.audit}
             # A known charged result may be read again; generation is never reissued.
             _record_failure(job, exc, reconcile=reconcile and getattr(exc, "code", None) != "VALIDATION_FILE_TOO_LARGE")
             session.commit()
@@ -204,27 +215,45 @@ def process_media_generation_job_task(job_id: str, correlation_id: str | None = 
                 user_prompt=payload.get("prompt"), title=payload.get("title"), summary=payload.get("summary"),
                 content_md=payload.get("content_md"), style_prompt=payload.get("style_prompt") or tenant.image_style_prompt,
             )
-            options = _gateway_options(session, job.tenant_id)
-            options["model"] = payload.get("model") or options["model"]
-            base = _base_url(options)
-            gitsell = is_gitsell_image_gateway(base)
-            if get_settings().postbridge_app_mode == "saas" and editorial_image_billing.is_scheduled_editorial_job(session, job):
-                payload = {**payload, editorial_image_billing.ORIGIN_KEY: editorial_image_billing.ORIGIN}
+            settings = get_settings()
+            governed = settings.postbridge_app_mode == "saas" and payload.get(editorial_image_billing.PLATFORM_IMAGE_POLICY) == 1
+            scheduled = settings.postbridge_app_mode == "saas" and editorial_image_billing.is_scheduled_editorial_job(session, job)
+            if governed or scheduled:
+                origin = editorial_image_billing.ORIGIN if scheduled else editorial_image_billing.INTERACTIVE_ORIGIN
+                payload = {**payload, editorial_image_billing.ORIGIN_KEY: origin}
                 job.request_payload = payload
                 tenant_id, requester_id = job.tenant_id, job.requester_user_id
                 session.commit()
-                editorial_image_billing.authorize(tenant_id, job_id, requester_id)
+                receipt = editorial_image_billing.authorize(tenant_id, job_id, requester_id)
                 payload = {**payload, _BILLING_AUTHORIZED: True}
-            if gitsell:
-                payload = {**payload, "_gitsell_image": _gateway_hash(base)}
-                options["base_url"] = base
-            job.request_payload = payload
             prompt = job.prompt
-            correlation = correlation_id or job.correlation_id
-            # Persist the original key (job ID) and gateway binding before the one paid POST.
-            session.commit()
-            result = generate_image_bytes(prompt, **options, correlation_id=correlation,
-                                          **({"request_key": key} if gitsell else {}))
+            if governed:
+                decision, body = hosted_image_generation.prepare(receipt, prompt)
+                job.prompt = body["prompt"]
+                quota_bypass = receipt.get("workspace_quota_bypass") is True
+                if quota_bypass and (scheduled or not payload.get("_workspace_quota_bypass_requested")):
+                    raise ValidationError(code="MEDIA_GENERATION_BUDGET_DENIED", message="Image budget authority did not match the request")
+                base = _base_url({})
+                gitsell = True
+                job.request_payload = {**payload, "_gitsell_image": _gateway_hash(base),
+                                       "_workspace_quota_bypass": quota_bypass, hosted_image_generation.DECISION_KEY: decision}
+                job.updated_at = datetime.now(UTC)
+                session.commit()
+                result = hosted_image_generation.exchange(key, decision, base, body=body)
+            else:
+                options = _gateway_options(session, job.tenant_id)
+                options["model"] = payload.get("model") or options["model"]
+                base = _base_url(options)
+                gitsell = is_gitsell_image_gateway(base)
+                if gitsell:
+                    payload = {**payload, "_gitsell_image": _gateway_hash(base)}
+                    options["base_url"] = base
+                job.request_payload = payload
+                correlation = correlation_id or job.correlation_id
+                # Preserve the original paid operation key and gateway before dispatch.
+                session.commit()
+                result = generate_image_bytes(prompt, **options, correlation_id=correlation,
+                                              **({"request_key": key} if gitsell else {}))
         except Exception as exc:
             session.rollback()
             job = _running_job(session, job_id)
@@ -252,12 +281,18 @@ def reconcile_media_generation_job_task(job_id: str) -> dict[str, str]:
             session.commit()
             return {"status": "failed"}
         try:
-            options = _gateway_options(session, job.tenant_id)
+            decision = (job.request_payload or {}).get(hosted_image_generation.DECISION_KEY)
+            options = {} if decision else _gateway_options(session, job.tenant_id)
             base = _base_url(options)
             if not is_gitsell_image_gateway(base) or _gateway_hash(base) != gateway:
                 raise ValidationError(code=UNKNOWN, message="The original image gateway is unavailable for reconciliation")
-            result = read_image(base_url=base, api_key=options["api_key"] or get_settings().ai_gateway_api_key,
-                                request_key=job.id)
+            if decision:
+                prior_receipt = (job.request_payload or {}).get("_platform_image_receipt") or {}
+                result = hosted_image_generation.exchange(job.id, decision, base, known_units=job.usage_tokens_charged,
+                                                           operation_id=prior_receipt.get("gateway_operation_id"))
+            else:
+                result = read_image(base_url=base, api_key=options["api_key"] or get_settings().ai_gateway_api_key,
+                                    request_key=job.id)
         except Exception as exc:
             _record_failure(job, exc, reconcile=getattr(exc, "code", None) in {UNKNOWN, PENDING}
                             and _utc(job.created_at) > now - _RECONCILE_LIMIT)

@@ -13,6 +13,7 @@ const media = new Set(['social', 'organic_social', 'organic_video', 'email', 're
 
 export const publicPageTitles = new Map([
   ['/', 'Postbridge'],
+  ['/home', 'Postbridge'],
   ['/news', 'News'],
   ['/news/article', 'News article'],
   ['/pricing', 'Pricing'],
@@ -25,6 +26,7 @@ export function publicPageView(path, entryUrl, referrer, campaigns) {
   const title = publicPageTitles.get(path)
   if (!title) return null
   const url = new URL(entryUrl)
+  if (path === '/home' && url.origin !== 'https://postbridge.io') return null
   let referer = ''
   try {
     const previous = new URL(referrer)

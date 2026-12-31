@@ -33,7 +33,7 @@ class VoiceVariantRequest(BaseModel):
     billing_budget_units: int = Field(default=0, ge=0, le=100_000_000)
 
 
-def create_voice_variant(session, tenant_id: str, project_id: str, payload: VoiceVariantRequest, *, commit=True):
+def create_voice_variant(session, tenant_id: str, project_id: str, payload: VoiceVariantRequest, *, commit=True, platform_mode=None):
     from postbridge.services.video_studio import (_project, _add_revision, VideoCreate, VideoScene, capabilities,
         project_by_request, require_enabled)
     require_enabled()
@@ -67,18 +67,19 @@ def create_voice_variant(session, tenant_id: str, project_id: str, payload: Voic
               for scene in (job.progress_json or {}).get("scenes", source.scenes)]
     source_options = source.production_options or {}
     check_outro_duration({**source_options, "language": payload.language}, scenes)
-    profile = source_options.get("generation_profile") or {}
+    profile = (source_options.get("generation_profile") or {}) if platform_mode is None else {}
     if (speech := profile.get("speech")) and payload.language not in speech["voices_by_language"]:
         raise video_error("VIDEO_GENERATION_PROFILE_INCOMPATIBLE", "Choose a speech voice for the variant language")
     create = VideoCreate(brief=project.brief, request_key=payload.request_key, mode="manual",
         language=payload.language, narration_enabled=True, voice=payload.voice, voice_style=payload.voice_style,
         scenes=scenes, billing_reservation_id=payload.billing_reservation_id, billing_budget_units=payload.billing_budget_units,
-        **{key: source_options[key] for key in ("template", "brand_name", "brand_color", "outro", "generation_profile") if key in source_options})
+        **{key: source_options[key] for key in ("template", "brand_name", "brand_color", "outro", "generation_profile")
+           if key in source_options and (key != "generation_profile" or platform_mode is None)})
     project.current_version += 1
     from datetime import UTC, datetime
     project.updated_at = datetime.now(UTC)
     _add_revision(session, project, create, material_selection=(job.progress_json or {}).get("material_selection"),
-                  frame_sources=source_options.get("frame_sources"))
+                  frame_sources=source_options.get("frame_sources"), platform_mode=platform_mode)
     revision = session.scalar(select(VideoRevisionOrm).where(VideoRevisionOrm.project_id == project.id,
         VideoRevisionOrm.version == project.current_version))
     revision.production_options = {**revision.production_options, "source_version": source.version,

@@ -113,15 +113,16 @@ def _lock(db, task_id, tenant_id):
 
 
 def _editorial_prepare(db, task, item, settings, snapshot):
-    from postbridge.services.editorial_image_billing import ORIGIN, ORIGIN_KEY
+    from postbridge.services.editorial_image_billing import ORIGIN, ORIGIN_KEY, PLATFORM_IMAGE_POLICY
 
     draft = material_selections.create_verified_draft(db, task, snapshot, settings.editorial_language)
     receipt = {"kind": "editorial", "content_item_id": draft.id}
     if settings.generate_image:
         job_id = str(uuid5(NAMESPACE_URL, f"postbridge:ready-image:{item.id}"))
+        policy = {PLATFORM_IMAGE_POLICY: 1} if get_settings().postbridge_app_mode == "saas" else {}
         db.add(MediaGenerationJobOrm(id=job_id, tenant_id=task.tenant_id, requester_user_id=task.created_by,
             content_item_id=draft.id, target="media", status="pending", correlation_id=f"ready-buffer:{item.id}",
-            request_payload={ORIGIN_KEY: ORIGIN, "target": "media", "title": draft.title,
+            request_payload={**policy, ORIGIN_KEY: ORIGIN, "target": "media", "title": draft.title,
                              "content_md": draft.body_markdown, "content_item_id": draft.id,
                              "ready_buffer_release_id": item.id}))
         receipt["media_job_id"] = job_id

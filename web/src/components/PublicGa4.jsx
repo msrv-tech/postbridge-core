@@ -6,15 +6,16 @@ import { useI18n } from '../i18n'
 import { loadPublicGa4Config } from '../ga4/config'
 import { createPublicGa4 } from '../ga4/controller'
 
-const staticPages = new Set(['/', '/pricing', '/agents/help', '/integrations/yandex-market', '/news'])
+const staticPages = new Set(['/pricing', '/agents/help', '/integrations/yandex-market', '/news'])
 const casePages = new Set(listPublicCaseLandings().map(({ slug }) => '/cases/' + slug))
 const initialOAuthHash = /(?:^#|&)\b(?:token|access_token|id_token)=/.test(window.location.hash)
 
 function pageFor(path, search, { article, loading, user }) {
   if (article) return '/news/article'
-  if (path === '/') {
+  if (path === '/' || (path === '/home' && window.location.origin === 'https://postbridge.io')) {
     const params = new URLSearchParams(search)
     if (loading || user || initialOAuthHash || (params.has('code') && params.has('state'))) return null
+    return path
   }
   if (staticPages.has(path)) return path
   return casePages.has(path) ? '/cases/detail' : null

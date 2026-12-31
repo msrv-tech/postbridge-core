@@ -178,9 +178,10 @@ def advance_video_batch(batch_id):
             item = db.get(VideoBatchItemOrm, item.id)
             body = {**item.payload_json, "billing_reservation_id": grant.get("reservation_id"),
                 "billing_budget_units": grant.get("limit_units", 0)}
+            platform_mode = row.policy_json.get("platform_media_mode")
             if row.kind == "voices":
                 result = create_voice_variant(db, row.tenant_id, row.source_project_id,
-                    VoiceVariantRequest.model_validate(body), commit=False)
+                    VoiceVariantRequest.model_validate(body), commit=False, platform_mode=platform_mode)
                 row.expected_project_version = result["current_version"]
             else:
                 from postbridge.models.domain import VideoAgentExecutionOrm
@@ -188,7 +189,7 @@ def advance_video_batch(batch_id):
                 execution = db.get(VideoAgentExecutionOrm, run_id) if run_id else None
                 selection = execution.input_snapshot.get("material_selection") if execution else None
                 result = create_project(db, row.tenant_id, VideoCreate.model_validate(body), commit=False,
-                    material_selection=selection)
+                    material_selection=selection, platform_mode=platform_mode)
             revision = result.get("requested_revision", result["current"])
             item.project_id, item.revision_id, item.status = result["id"], revision["id"], "running"
             row.lease_until = None

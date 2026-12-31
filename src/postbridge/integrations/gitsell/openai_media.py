@@ -88,7 +88,7 @@ def _exchange(method, path, *, base, token, timeout, limit, key=None, body=None)
         raise _error("VIDEO_AI_RECONCILIATION_REQUIRED", "The GitSell media response could not be verified") from None
 
 
-def available_profiles(settings):
+def _capability_profiles(settings):
     if not settings.video_openai_media_enabled:
         return {}
     try:
@@ -100,9 +100,23 @@ def available_profiles(settings):
     if (status != 200 or receipt.get("contract_version") != VERSION or receipt.get("upstream") != "openai"
             or not isinstance(profiles, dict)):
         return {}
+    return profiles
+
+
+def available_profiles(settings):
+    profiles = _capability_profiles(settings)
     return {stage: model for stage, model in (("image", IMAGE_MODEL), ("speech", SPEECH_MODEL))
             if isinstance(profiles.get(stage), dict) and profiles[stage].get("available") is True
             and profiles[stage].get("model") == model}
+
+
+def image_upper_bound(settings):
+    image = _capability_profiles(settings).get("image")
+    if isinstance(image, dict) and image.get("available") is True and image.get("model") == IMAGE_MODEL:
+        bound = image.get("upper_bound_units")
+        if type(bound) is int and 1 <= bound <= 100_000_000:
+            return bound
+    raise _error("VIDEO_GENERATION_PROFILE_UNAVAILABLE", "OpenAI image generation has no verified operation limit")
 
 
 def _usd(value):

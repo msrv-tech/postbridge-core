@@ -982,10 +982,13 @@ def _maybe_queue_generated_media_job(
         MediaGenerationJobOrm.tenant_id == tenant_id, MediaGenerationJobOrm.correlation_id == correlation,
     ).order_by(MediaGenerationJobOrm.created_at, MediaGenerationJobOrm.id).limit(1))
     if job is None:
-        from postbridge.services.editorial_image_billing import ORIGIN, ORIGIN_KEY
+        from postbridge.services.editorial_image_billing import INTERACTIVE_ORIGIN, ORIGIN, ORIGIN_KEY, PLATFORM_IMAGE_POLICY
         run = session.get(AgentRunOrm, candidate.agent_run_id)
         if run is not None and run.tenant_id == tenant_id and run.trigger_type == "scheduled":
             payload[ORIGIN_KEY] = ORIGIN
+        if get_settings().postbridge_app_mode == "saas":
+            payload.setdefault(ORIGIN_KEY, INTERACTIVE_ORIGIN)
+            payload[PLATFORM_IMAGE_POLICY] = 1
         job = MediaGenerationJobOrm(
             id=str(uuid5(NAMESPACE_URL, f"postbridge:image:{tenant_id}:{candidate.id}")),
             tenant_id=tenant_id,

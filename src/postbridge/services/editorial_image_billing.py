@@ -9,6 +9,8 @@ from postbridge.models.domain import AgentRunOrm, ContentCandidateOrm
 
 ORIGIN_KEY = "_origin"
 ORIGIN = "editorial_schedule"
+INTERACTIVE_ORIGIN = "workspace_interactive"
+PLATFORM_IMAGE_POLICY = "_platform_image_policy"
 
 
 def is_scheduled_editorial_job(session, job) -> bool:
@@ -52,7 +54,7 @@ def _receipt(response: httpx.Response, job_id: str) -> dict:
     return body if isinstance(body, dict) and body.get("job_id") == job_id else {}
 
 
-def authorize(tenant_id: str, job_id: str, requester_user_id: str | None) -> None:
+def authorize(tenant_id: str, job_id: str, requester_user_id: str | None) -> dict:
     if not requester_user_id:
         raise ValidationError(
             code="MEDIA_GENERATION_BUDGET_DENIED",
@@ -60,8 +62,9 @@ def authorize(tenant_id: str, job_id: str, requester_user_id: str | None) -> Non
         )
     try:
         response = _call(tenant_id, job_id, action="authorize")
-        if _receipt(response, job_id).get("authorized") is True:
-            return
+        receipt = _receipt(response, job_id)
+        if receipt.get("authorized") is True:
+            return receipt
         if response.status_code in {402, 403, 404, 409}:
             raise ValidationError(
                 code="MEDIA_GENERATION_BUDGET_DENIED",

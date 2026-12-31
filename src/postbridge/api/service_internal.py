@@ -7,7 +7,8 @@ import os
 from typing import Any, Literal
 import secrets
 from datetime import UTC, datetime
-from uuid import UUID, uuid4
+import re
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
@@ -749,7 +750,10 @@ class ServiceMediaGenerationJobResponse(BaseModel):
     id: str
     tenant_id: str
     requester_user_id: str | None = None
-    origin: Literal["editorial_schedule"] | None = None
+    platform_image_policy: int | None = None
+    workspace_quota_bypass_requested: bool | None = None
+    workspace_quota_bypass: bool | None = None
+    origin: Literal["editorial_schedule", "workspace_interactive"] | None = None
     content_item_id: str | None = None
     target: str
     status: str
@@ -1631,6 +1635,8 @@ def service_generate_media(
     tenant_id: str = Depends(require_service_tenant),
     session: Session = Depends(get_db_session),
 ) -> dict[str, object]:
+    if get_settings().postbridge_app_mode == "saas":
+        raise ValidationError(code="MEDIA_GENERATION_JOB_REQUIRED", message="Use a durable Hosted image generation job")
     _require_ai_enabled()
     correlation_id = getattr(request.state, "correlation_id", None) or "unknown"
     if not any(
@@ -1691,13 +1697,18 @@ def service_generate_media(
 
 
 def _media_generation_job_response(job: MediaGenerationJobOrm) -> ServiceMediaGenerationJobResponse:
-    from postbridge.services.editorial_image_billing import ORIGIN, ORIGIN_KEY
+    from postbridge.services.editorial_image_billing import INTERACTIVE_ORIGIN, ORIGIN, ORIGIN_KEY, PLATFORM_IMAGE_POLICY
 
+    payload = job.request_payload or {}
+    origin = payload.get(ORIGIN_KEY)
     return ServiceMediaGenerationJobResponse(
         id=job.id,
         tenant_id=job.tenant_id,
         requester_user_id=job.requester_user_id,
-        origin=ORIGIN if (job.request_payload or {}).get(ORIGIN_KEY) == ORIGIN else None,
+        platform_image_policy=payload.get(PLATFORM_IMAGE_POLICY),
+        workspace_quota_bypass_requested=payload.get("_workspace_quota_bypass_requested"),
+        workspace_quota_bypass=payload.get("_workspace_quota_bypass"),
+        origin=origin if origin in {ORIGIN, INTERACTIVE_ORIGIN} else None,
         content_item_id=job.content_item_id,
         target=job.target,
         status=job.status,
@@ -1746,8 +1757,33 @@ def create_service_media_generation_job(
                 details={"content_item_id": body.content_item_id},
             )
     payload = body.model_dump(exclude_none=True)
+    job_id = str(uuid4())
+    if get_settings().postbridge_app_mode == "saas":
+        from postbridge.services.editorial_image_billing import INTERACTIVE_ORIGIN, ORIGIN_KEY, PLATFORM_IMAGE_POLICY
+
+        if not get_settings().core_service_token:
+            raise ValidationError(code="AUTH_UNAUTHORIZED", message="Hosted image generation requires service authentication")
+        payload.pop("model", None)
+        payload.update({ORIGIN_KEY: INTERACTIVE_ORIGIN, PLATFORM_IMAGE_POLICY: 1})
+        if request.headers.get("X-Postbridge-Image-Quota-Bypass") == "true":
+            payload["_workspace_quota_bypass_requested"] = True
+        request_key = request.headers.get("X-Postbridge-Image-Request-Key")
+        if request_key is not None:
+            if not body.requester_user_id or not re.fullmatch(r"[a-zA-Z0-9._:-]{8,128}", request_key):
+                raise ValidationError(code="MEDIA_GENERATION_REQUEST_KEY_INVALID", message="A valid image request key and requester are required")
+            _require_tenant(session, tenant_id)
+            session.scalar(select(TenantOrm.id).where(TenantOrm.id == tenant_id).with_for_update())
+            identity = json.dumps([tenant_id, body.requester_user_id, request_key], separators=(",", ":"))
+            job_id = str(uuid5(NAMESPACE_URL, f"postbridge:hosted-image:{identity}"))
+            existing = session.get(MediaGenerationJobOrm, job_id)
+            if existing is not None:
+                saved = existing.request_payload or {}
+                submitted = {key: value for key, value in saved.items() if not key.startswith("_")}
+                if submitted != {key: value for key, value in payload.items() if not key.startswith("_")}:
+                    raise ValidationError(code="MEDIA_GENERATION_REQUEST_KEY_CONFLICT", message="This image request was already used with different inputs")
+                return _media_generation_job_response(existing)
     job = MediaGenerationJobOrm(
-        id=str(uuid4()),
+        id=job_id,
         tenant_id=tenant_id,
         requester_user_id=body.requester_user_id,
         content_item_id=body.content_item_id,

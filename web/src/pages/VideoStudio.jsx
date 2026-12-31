@@ -1,4 +1,4 @@
-import VoicePreview from '../components/VoicePreview'
+import { VideoVoiceChoice } from '../components/VoicePreview'
 import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import AppShell from '../components/AppShell'
@@ -13,12 +13,13 @@ import VideoMaterialPicker from '../components/VideoMaterialPicker'
 
 import { createVideoVoiceVariant, createVideoVoiceBatch, createVideoBatch } from '../adapters/video'
 import VideoVariantChoices from '../components/VideoVariantChoices'
+import { hasDuplicateVoiceVariants, narrationStyles, speechVoices, voiceSelection, voiceVariant } from '../videoSpeechPreferences'
 import VideoBatches from '../components/VideoBatches'
 import { videoSceneInput as sceneInput } from '../videoSceneInput'
 const displaySeconds = (value) => typeof value === 'number' ? Number(value.toFixed(3)) : value
 const working = (project) => ['queued', 'running'].includes(project?.current?.status)
 const failureKey = (current) => current.usage?.uncertain ? 'video.reconciliationHint'
-  : ['VIDEO_BUDGET_EXHAUSTED', 'VIDEO_BUDGET_NOT_AUTHORIZED', 'VIDEO_RENDERER_UNAVAILABLE', 'VIDEO_SPEECH_TOO_LONG', 'VIDEO_SPEECH_UNAVAILABLE', 'VIDEO_SPEECH_ASSET_INVALID', 'VIDEO_INVALID_TRANSLATION'].includes(current.error_code)
+  : ['VIDEO_BUDGET_EXHAUSTED', 'VIDEO_BUDGET_NOT_AUTHORIZED', 'VIDEO_RENDERER_UNAVAILABLE', 'VIDEO_SPEECH_TOO_LONG', 'VIDEO_SPEECH_UNAVAILABLE', 'VIDEO_SPEECH_ASSET_INVALID', 'VIDEO_INVALID_TRANSLATION', 'VIDEO_GENERATION_PROFILE_UNAVAILABLE'].includes(current.error_code)
     ? `api.error.${current.error_code}` : 'video.failedHint'
 
 export default function VideoStudio() {
@@ -67,6 +68,9 @@ export default function VideoStudio() {
     return () => { currentRoute.current = null }
   }, [route])
   const requestKey = useRef(null)
+  const voices = speechVoices(capabilities)
+  const speechLanguages = capabilities?.speech_languages ?? ['ru', 'en']
+  const invalidVariants = batchVoices && hasDuplicateVoiceVariants(variants, voices)
   const base = `/workspaces/${workspaceId}/content/videos`
   const isNew = projectId === 'new'
   const current = project?.revisions.find((revision) => revision.version === selectedVersion) || project?.current
@@ -218,20 +222,21 @@ export default function VideoStudio() {
 
   const submit = (event, { stayOnPage = false } = {}) => {
     event?.preventDefault()
+    if (isNew && invalidVariants) return
     return run(async () => {
       const body = { brief: isNew ? brief.trim() : project.brief, scenes: (isNew ? materials : scenes).map(sceneInput),
         ...(brandName.trim() ? { brand_name: brandName.trim(), brand_color: brandColor } : {}),
-        ...(!isNew ? { language: current.language || 'ru', voice: current.voice || 'Kore', voice_style: current.voice_style || 'neutral',
+        ...(!isNew ? { language: current.language || 'ru', ...voiceSelection(voices, current.voice), voice_style: current.voice_style || 'neutral',
           ...(scenes.some((scene) => scene.narration_text?.trim() && !scene.speech_asset_id) ? { narration_enabled: true } : {}) } : {}),
         ...(isNew && capabilities.autopilot_enabled && !manual ? {
           mode: 'autopilot', language: locale === 'en' ? 'en' : 'ru', duration_seconds: Number(duration), style, template,
           ...(generatedVisuals === 'video' ? { generated_visuals: 'video' } : {}),
-          ...(capabilities.speech_enabled && narration ? { narration_enabled: true, voice, voice_style: voiceStyle } : {}),
+          ...(capabilities.speech_enabled && narration ? { narration_enabled: true, ...voiceSelection(voices, voice), voice_style: voiceStyle } : {}),
         } : {}) }
       // Reuse the same key after network errors, but never for changed inputs.
       const batch = isNew && ((body.mode === 'autopilot' && batchCount > 1) || batchVoices && variants.length > 0)
       const batchOptions = { count: body.mode === 'autopilot' ? Number(batchCount) : 1,
-        variants: batchVoices ? variants : [] }
+        variants: batchVoices ? variants.map(variant => voiceVariant(variant, voices)) : [] }
       const fingerprint = JSON.stringify({ body, ...(batch ? batchOptions : {}) })
       if (requestKey.current?.fingerprint !== fingerprint) requestKey.current = { fingerprint, key: crypto.randomUUID() }
       body.request_key = requestKey.current.key
@@ -251,10 +256,11 @@ export default function VideoStudio() {
   const updateScene = (index, change) => setScenes((old) => old.map((s, i) => i === index ? { ...s, ...change } : s))
   const submitVoice = (event) => {
     event.preventDefault()
+    if (invalidVariants) return
     run(async () => {
       const body = { expected_version: project.current_version, source_version: current.version,
-        ...(batchVoices ? { variants }
-          : { language: voiceLanguage, voice, voice_style: voiceStyle }) }
+        ...(batchVoices ? { variants: variants.map(variant => voiceVariant(variant, voices)) }
+          : { language: voiceLanguage, ...voiceSelection(voices, voice), voice_style: voiceStyle }) }
       const fingerprint = JSON.stringify(body)
       if (requestKey.current?.fingerprint !== fingerprint) requestKey.current = { fingerprint, key: crypto.randomUUID() }
       const value = await (batchVoices ? createVideoVoiceBatch : createVideoVoiceVariant)(workspaceId, project.id, { ...body, request_key: requestKey.current.key })
@@ -302,7 +308,7 @@ export default function VideoStudio() {
       ? Boolean(brief.trim() || materials.length || brandName.trim() || style.trim() || manual || duration !== 20 || !narration || template !== 'product_demo' || generatedVisuals !== 'images' || batchCount !== 1 || variants.length)
       : Boolean(unsavedChanges || voiceForm || editRequest.trim() || postCaption.trim())),
     busy,
-    onSave: capabilities?.enabled && (isNew ? Boolean(brief.trim() && (materials.length || capabilities.autopilot_enabled && !manual)) : unsavedChanges && !voiceForm && !editRequest.trim() && !postCaption.trim())
+    onSave: capabilities?.enabled && (isNew ? Boolean(!invalidVariants && brief.trim() && (materials.length || capabilities.autopilot_enabled && !manual)) : unsavedChanges && !voiceForm && !editRequest.trim() && !postCaption.trim())
       ? () => submit(null, { stayOnPage: true }) : undefined,
     saveLabel: t(isNew ? 'workspace.createVideoAndSwitch' : 'workspace.assembleAndSwitch'),
   })
@@ -330,17 +336,17 @@ export default function VideoStudio() {
               <label>{t('video.style')}<input type="text" value={style} maxLength={500} onChange={(e) => setStyle(e.target.value)} disabled={busy} /></label>
               {capabilities.speech_enabled && <>
                 <label><input type="checkbox" checked={narration} onChange={(e) => setNarration(e.target.checked)} disabled={busy} />{t('videoVoice.enabled')}</label>
-                {narration && <><label>{t('videoVoice.voice')}<select value={voice} onChange={(e) => setVoice(e.target.value)}>{capabilities.speech_voices.map((name) => <option key={name} value={name}>{t(`videoVoice.voice.${name}`)}</option>)}</select></label><VoicePreview language={locale === 'en' ? 'en' : 'ru'} voice={voice} /></>}
+                {narration && <VideoVoiceChoice voices={voices} voice={voice} language={locale === 'en' ? 'en' : 'ru'} disabled={busy} onChange={setVoice} />}
               </>}
             </>}
             {!manual && <label>{t('videoBatch.count')}<input type="number" min="1" max="5" value={batchCount} disabled={busy} onChange={(e) => setBatchCount(Number(e.target.value))} /></label>}
             {capabilities.speech_enabled && <>
-              <label><input type="checkbox" checked={batchVoices} disabled={busy} onChange={(e) => setBatchVoices(e.target.checked)} />{t('videoBatch.extraVoices')}</label>
-              {batchVoices && <VideoVariantChoices value={variants} onChange={setVariants} disabled={busy} />}
+              <label><input type="checkbox" checked={batchVoices} disabled={busy} onChange={(e) => setBatchVoices(e.target.checked)} />{t(voices.length ? 'videoBatch.extraVoices' : 'videoBatch.extraNarrationVariants')}</label>
+              {batchVoices && <VideoVariantChoices value={variants} onChange={setVariants} disabled={busy} voices={voices} languages={speechLanguages} />}
             </>}
           </details>}
           {(!manual && batchCount > 1 || batchVoices && variants.length > 0) && <p>{t('videoAuto.count', { count: (!manual ? batchCount : 1) * (batchVoices ? variants.length + 1 : 1) })}</p>}
-          <button className="btn" disabled={busy || !brief.trim()}>{busy ? t('video.working') : capabilities.autopilot_enabled && !manual ? t('video.createAuto') : materials.length ? t('video.assemble') : t('video.saveIdea')}</button>
+          <button className="btn" disabled={busy || invalidVariants || !brief.trim()}>{busy ? t('video.working') : capabilities.autopilot_enabled && !manual ? t('video.createAuto') : materials.length ? t('video.assemble') : t('video.saveIdea')}</button>
         </form> : project ? <div className="video-project-layout">
           <section className="card video-preview">
             <h2>{project.brief}</h2>
@@ -393,12 +399,12 @@ export default function VideoStudio() {
                 <p className="muted">{t('videoVoice.reuseHint')}</p>
                 <label><input type="checkbox" checked={batchVoices} onChange={(e) => setBatchVoices(e.target.checked)} />{t('videoBatch.multiple')}</label>
                 {batchVoices ? <>
-                  <VideoVariantChoices value={variants} onChange={setVariants} disabled={busy} />
-                </> : <><label>{t('videoVoice.language')}<select value={voiceLanguage} onChange={(e) => setVoiceLanguage(e.target.value)} disabled={busy}>{capabilities.speech_languages.map((language) => <option key={language} value={language}>{t(`videoVoice.language.${language}`)}</option>)}</select></label>
-                <label>{t('videoVoice.voice')}<select value={voice} onChange={(e) => setVoice(e.target.value)} disabled={busy}>{capabilities.speech_voices.map((name) => <option key={name} value={name}>{t(`videoVoice.voice.${name}`)}</option>)}</select></label><VoicePreview language={voiceLanguage} voice={voice} />
-                <label>{t('videoVoice.style')}<select value={voiceStyle} onChange={(e) => setVoiceStyle(e.target.value)} disabled={busy}>{['neutral', 'warm', 'energetic'].map((style) => <option key={style} value={style}>{t(`videoVoice.style.${style}`)}</option>)}</select></label>
+                  <VideoVariantChoices value={variants} onChange={setVariants} disabled={busy} voices={voices} languages={speechLanguages} />
+                </> : <><label>{t('videoVoice.language')}<select value={voiceLanguage} onChange={(e) => setVoiceLanguage(e.target.value)} disabled={busy}>{speechLanguages.map((language) => <option key={language} value={language}>{t(`videoVoice.language.${language}`)}</option>)}</select></label>
+                <VideoVoiceChoice voices={voices} voice={voice} language={voiceLanguage} disabled={busy} onChange={setVoice} />
+                <label>{t('videoVoice.style')}<select value={voiceStyle} onChange={(e) => setVoiceStyle(e.target.value)} disabled={busy}>{narrationStyles.map((style) => <option key={style} value={style}>{t(`videoVoice.style.${style}`)}</option>)}</select></label>
                 </>}
-                <div className="inline-actions"><button className="btn" disabled={busy || unsavedChanges || batchVoices && !variants.length}>{t(batchVoices ? 'videoBatch.create' : 'videoVoice.create')}</button><button className="btn btn-secondary" type="button" disabled={busy} onClick={() => setVoiceForm(false)}>{t('common.cancel')}</button></div>
+                <div className="inline-actions"><button className="btn" disabled={busy || unsavedChanges || invalidVariants || batchVoices && !variants.length}>{t(batchVoices ? 'videoBatch.create' : 'videoVoice.create')}</button><button className="btn btn-secondary" type="button" disabled={busy} onClick={() => setVoiceForm(false)}>{t('common.cancel')}</button></div>
               </form>}
             </div>}
             {capabilities.supports_campaigns && current.status === 'succeeded' && <Link to={`/workspaces/${workspaceId}/content/video-campaigns?project=${project.id}&version=${current.version}`}>{t('videoCampaign.addCurrent')}</Link>}

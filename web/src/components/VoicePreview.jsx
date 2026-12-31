@@ -1,4 +1,17 @@
 import { useI18n } from '../i18n'
+import { supportedVoice } from '../videoSpeechPreferences'
+
+export function VideoVoiceChoice({ voices, voice, language, disabled, onChange }) {
+  const { t } = useI18n()
+  if (!voices.length) return null
+  const selected = supportedVoice(voices, voice)
+  return <>
+    <label>{t('videoVoice.voice')}<select value={selected} disabled={disabled} onChange={(event) => onChange(event.target.value)}>
+      {voices.map((value) => <option key={value} value={value}>{t(`videoVoice.voice.${value}`, { defaultValue: value })}</option>)}
+    </select></label>
+    <VoicePreview language={language} voice={selected} />
+  </>
+}
 
 export default function VoicePreview({ language, voice }) {
   const { t } = useI18n()

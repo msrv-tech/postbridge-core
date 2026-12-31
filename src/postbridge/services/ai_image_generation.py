@@ -24,6 +24,7 @@ class ImageGenerationResult:
     content_type: str
     usage_tokens_charged: int
     external_request_id: str | None = None
+    audit: dict[str, Any] | None = None
 
 
 DEFAULT_POST_IMAGE_STYLE_PROMPT = """

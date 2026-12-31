@@ -14,6 +14,7 @@
     ['/pricing', 'Pricing'], ['/cases/detail', 'Use case'], ['/agents/help', 'Agent FAQ'],
     ['/integrations/yandex-market', 'Yandex Market integration'],
   ])
+  if (parentOrigin === 'https://postbridge.io') publicPaths.set('/home', 'Postbridge')
   const referrers = new Set([
     '', 'https://www.google.com/', 'https://www.google.ru/', 'https://yandex.ru/',
     'https://ya.ru/', 'https://www.bing.com/', 'https://duckduckgo.com/',
