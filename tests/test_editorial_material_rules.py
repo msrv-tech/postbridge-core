@@ -116,6 +116,8 @@ def test_rules_on_normal_replenishment_and_video_admission(speech, publication, 
         config=video_config(source, language="ru", narration=True, variants=[{"language": "en", "voice": "Charon"}],
                             auto_publication=approval, production_lead_minutes=5))
     instant = datetime.now(UTC).replace(second=0, microsecond=0)
+    # Refill owns this test window. The independent source stays outside it.
+    source.next_run_at = instant + timedelta(days=1)
     schedule.next_run_at = instant + timedelta(minutes=2)
     schedule_id = schedule.id
     buffer.configure_by_owner(db, tenant, schedule_id, "actor",
