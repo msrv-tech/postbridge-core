@@ -256,7 +256,6 @@ class AgentTaskCreateBody(BaseModel):
     seed_urls: list[str] = Field(default_factory=list, max_length=20)
     require_source_approval: bool = False
     created_by: str = Field(min_length=1, max_length=64)
-    editorial_fiction_contract: Literal["reviewed_scenes_v1"] | None = None
 
 
 class AgentRunCreateBody(BaseModel):
@@ -488,9 +487,9 @@ def create_service_agent_task(
     }
     if body.search_image_mode is not None and body.mode != "video_autopilot":
         task_config["search_image_mode"] = body.search_image_mode
-    from postbridge.services import editorial_fiction
+    from postbridge.services.prepared_editorial_stock import require_current_editorial
 
-    editorial_fiction.validate_create(body, task_config)
+    require_current_editorial(task_config)
     row = create_agent_task(
         session,
         tenant_id=tenant_id,
@@ -791,12 +790,12 @@ def run_service_agent_task(
 ) -> dict[str, Any]:
     task = get_agent_task(session, tenant_id=tenant_id, task_id=task_id)
     from postbridge.agent import research
-    from postbridge.services import editorial_fiction
-
     from postbridge.services.editorial_writer_transition import require_current_writer
+    from postbridge.services.prepared_editorial_stock import require_current_editorial
 
     config = EditorialExecutionService.parse_task_config(task.task_config_json)
     require_current_writer(config)
+    require_current_editorial(config)
     if research.RESEARCH in config:
         from postbridge.workers.tasks import run_agent_task_task
 
@@ -807,8 +806,6 @@ def run_service_agent_task(
         if run.status == "queued":
             run_agent_task_task.delay(task_id, tenant_id, research_occurrence_id=run.id)
         return {"task_id": task.id, "run": _agent_run_public_dict(run, session=session)}
-    if editorial_fiction.KEY in config:
-        raise editorial_fiction.failure("REVIEW_REQUIRED", "Fiction is prepared only for its configured occurrence")
     if task.mode == "video_autopilot":
         from postbridge.services.video_schedules import enqueue_video_agent_run
         try:

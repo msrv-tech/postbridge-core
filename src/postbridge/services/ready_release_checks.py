@@ -178,16 +178,11 @@ def _editorial_snapshot(session, task, receipt, material):
     editorial_media._check_image(post)
     media_ids = material["asset_ids"]
     if material.get("source_mode") == "prepared_editorial":
-        from postbridge.services import editorial_fiction
-        from postbridge.services.ready_release_buffer import _buffer
+        from postbridge.services.prepared_editorial_stock import FICTION_RETIRED, require_current_editorial
 
-        if receipt.get("fiction"):
-            item = session.get(ReadyReleaseOrm, receipt.get("fiction_release_id"))
-            if not item or item.task_id != task.id or item.material != material or item.issue["production_receipt"] != receipt:
-                raise editorial_fiction.failure("REVIEW_REQUIRED", "The reviewed occurrence is unavailable")
-            editorial_fiction.current_scene(session, task, _buffer(session, task), item, content)
-        elif editorial_fiction.profile_for(task) is not None:
-            raise editorial_fiction.failure("REVIEW_REQUIRED", "The draft lacks a reviewed scene")
+        require_current_editorial(json.loads(task.task_config_json or "{}"))
+        if receipt.get("fiction") or receipt.get("fiction_index"):
+            raise ValidationError(FICTION_RETIRED, "Choose the reviewed managed editorial output")
     if job_id := receipt.get("media_job_id"):
         job = session.get(MediaGenerationJobOrm, job_id, populate_existing=True)
         if (not job or job.tenant_id != task.tenant_id or job.content_item_id != content.id

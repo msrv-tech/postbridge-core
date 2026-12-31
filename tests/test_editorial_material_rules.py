@@ -10,10 +10,11 @@ from pydantic import ValidationError
 from sqlalchemy import func, select
 
 from postbridge.agent.tools import fingerprint_text, upsert_content_embedding
-from postbridge.integrations import cleveland_materials
-from postbridge.integrations.material_catalog import CatalogError
+from postbridge.api import agent_internal
+from postbridge.domain.errors import ValidationError as MaterialValidationError
+from postbridge.integrations.material_catalog import CatalogError, CatalogueScope
 from postbridge.models.domain import (
-    AgentRunOrm, ContentItemOrm, MediaAssetOrm, PublicationTargetOrm, VideoAgentExecutionOrm,
+    AgentRunOrm, ChannelOrm, ContentItemOrm, MaterialSelectionOrm, MediaAssetOrm, PublicationTargetOrm, VideoAgentExecutionOrm,
     VideoProductionJobOrm,
 )
 from postbridge.models.ready_release import ReadyReleaseOrm
@@ -37,8 +38,6 @@ OBJECT_RULES = dict(material_type="catalogued_object", group_by="object", date_p
 
 
 class OpenCollections:
-    met_available = False
-
     def __init__(self):
         self.requests = []
         self.downloads = []
@@ -48,21 +47,13 @@ class OpenCollections:
         self.requests.append((url, params))
         if url.endswith("/v1.1/search"):
             assert params["q"] == "sculpture" and "departmentId" not in params
-            if not self.met_available:
-                raise CatalogError("MATERIAL_CATALOG_UNAVAILABLE", "Fixture catalogue unavailable")
             return {"objectIDs": [101]}
         if url.endswith("/v1/objects/101"):
             return {"objectID": 101, "title": "Small horse", "objectName": "Figurine", "medium": "Bronze",
                 "objectURL": "https://www.metmuseum.org/art/collection/search/101", "objectDate": "ca. 330–320 BCE",
                 "objectBeginDate": -330, "objectEndDate": -320, "isPublicDomain": True,
                 "primaryImageSmall": "https://images.metmuseum.org/CRDImages/gr/fixture.jpg"}
-        assert url == cleveland_materials.API + "/" and params["q"] == "sculpture"
-        base = {"id": 102, "title": "Small horse", "type": "Sculpture", "creation_date": "1672–1675",
-                "creation_date_earliest": 1672, "creation_date_latest": 1675, "share_license_status": "CC0",
-                "images": {"web": {"url": "https://openaccess-cdn.clevelandart.org/fixture/web/fixture.jpg"}},
-                "url": "https://www.clevelandart.org/art/fixture-102"}
-        return {"data": [{**base, "id": 201, "share_license_status": "Copyrighted"},
-                         {**base, "id": 202, "creation_date": "Undated"}, base]}
+        pytest.fail(f"Unexpected catalogue call: {url}")
 
     def image(self, url):
         self.downloads.append(url)
@@ -74,18 +65,13 @@ class OpenCollections:
         return nullcontext(materials.CATALOGUES[name](self, scope))
 
 
-@pytest.mark.parametrize(
-    ("profile", "met_available"),
-    [("archival", False), ("object", False), ("object", True)],
-    ids=["archival-two-localized-editions", "legacy-cleveland-fallback", "legacy-met"],
-)
-def test_rules_on_normal_replenishment_and_video_admission(speech, publication, monkeypatch, profile, met_available):
+@pytest.mark.parametrize("profile", ["archival", "object"], ids=["archival-two-localized-editions", "legacy-met"])
+def test_rules_on_normal_replenishment_and_video_admission(speech, publication, monkeypatch, profile):
     db, tenant, _, _, channels = publication
     factory = video_tasks.SESSION_LOCAL
     monkeypatch.setattr(video_batch_tasks, "SESSION_LOCAL", factory)
     monkeypatch.setattr(video_schedule_tasks, "SESSION_LOCAL", factory)
     collections = OpenCollections()
-    collections.met_available = met_available
     monkeypatch.setattr(materials, "open_catalogue", collections.open)
     first, second = [video_bridge(db, tenant, channel) for channel in channels]
     second.source_channel_id = first.source_channel_id
@@ -98,9 +84,9 @@ def test_rules_on_normal_replenishment_and_video_admission(speech, publication, 
         "language_bridge_ids": {"ru": [first.id], "en": [second.id]}}
     if profile == "object":
         source = task(db, tenant, first.source_channel_id, config={"materials": {"request_key": str(uuid4()),
-            "source": {"providers": ["the_met", "cleveland_art"], "queries": ["sculpture"], "rules": OBJECT_RULES}}})
-        probes = [{"source_id": key, "query": "sculpture"} for key in ("the_met", "cleveland_art")]
-        expected_dates = ["ca. 330–320 BCE"] if met_available else ["1672–1675"]
+            "source": {"providers": ["the_met"], "queries": ["sculpture"], "rules": OBJECT_RULES}}})
+        probes = [{"source_id": "the_met", "query": "sculpture"}]
+        expected_dates = ["ca. 330–320 BCE"]
     else:
         source = selector(db, tenant, first.source_channel_id, provider="the_met",
                           queries=["garden", "station"], place="Paris")
@@ -174,16 +160,8 @@ def test_rules_on_normal_replenishment_and_video_admission(speech, publication, 
         selection_ids.add(bundle["edition_key"])
         if profile == "object":
             subject = bundle["subject"]
-            if met_available:
-                assert subject["id"] == "the_met:101"
-                assert subject["date"] == {"text": date, "start_year": -330, "end_year": -320, "precision": "approximate"}
-            else:
-                assert subject["id"] == "cleveland_art:102"
-                assert subject["date"] == {"text": date, "start_year": 1672, "end_year": 1675, "precision": "range"}
-                source_run = db.get(AgentRunOrm, bundle["version"])
-                attempts = json.loads(source_run.trace_json)["result"]["catalogue_attempts"]
-                assert [entry["status"] for entry in attempts] == ["MATERIAL_CATALOG_UNAVAILABLE", "ready"]
-                assert attempts[1]["rejections"] == {"MATERIAL_FACTS_UNVERIFIED": 1, "MATERIAL_IMAGE_RIGHTS_UNVERIFIED": 1}
+            assert subject["id"] == "the_met:101"
+            assert subject["date"] == {"text": date, "start_year": -330, "end_year": -320, "precision": "approximate"}
             assert all(frame["subject_id"] == subject["id"] and frame["rights_evidence"] for frame in bundle["frames"])
             assert "verified_materials" not in bundle
             job_count = select(func.count()).select_from(VideoProductionJobOrm).where(VideoProductionJobOrm.tenant_id == tenant)
@@ -254,16 +232,51 @@ def test_rules_reject_partial_or_mixed_profiles_and_incompatible_sources():
         with pytest.raises(ValidationError):
             materials.SelectionPolicy.model_validate({**base, "rules": rules})
     assert not materials.supports_material_type("wikimedia_commons", "catalogued_object")
-    assert not materials.supports_material_type("cleveland_art", "archival_photo")
+    assert materials.supports_material_type("wikimedia_commons", "archival_photo")
+    assert materials.supports_material_type("the_met", "catalogued_object")
 
 
-def test_file_rights_and_dating_rejection_codes():
-    base = {"id": 4, "title": "Fixture", "type": "Engraving", "creation_date": "1800–1805",
-        "creation_date_earliest": 1800, "creation_date_latest": 1805, "share_license_status": "CC0",
-        "images": {"web": {"url": "https://openaccess-cdn.clevelandart.org/fixture.jpg"}},
-        "url": "https://www.clevelandart.org/art/fixture"}
-    for row, code in (({**base, "share_license_status": "Copyrighted"}, "MATERIAL_IMAGE_RIGHTS_UNVERIFIED"),
-                      ({**base, "creation_date": "Undated"}, "MATERIAL_FACTS_UNVERIFIED"),
-                      ({**base, "creation_date_earliest": 1900}, "MATERIAL_FACTS_UNVERIFIED")):
-        with pytest.raises(cleveland_materials.CatalogItemRejected, match=code):
-            cleveland_materials.parse_object(row)
+def test_retired_builtin_cleveland_cannot_search_and_keeps_saved_history(state, monkeypatch):
+    from importlib.util import find_spec
+
+    db, tenant, _, material, _ = state
+    assert find_spec("postbridge.integrations.cleveland_materials") is None
+    catalogues = agent_internal.list_material_catalogues(tenant)["items"]
+    assert {item["id"] for item in catalogues} == {"the_met", "wikimedia_commons"}
+    with pytest.raises(CatalogError) as unavailable:
+        with materials.open_catalogue("cleveland_art", CatalogueScope(), 0):
+            pytest.fail("A removed catalogue cannot open")
+    assert unavailable.value.code == "MATERIAL_CATALOG_UNAVAILABLE"
+    channel = ChannelOrm(id=str(uuid4()), tenant_id=tenant, platform="postbridge",
+                         kind="source", title="Fixture", status="connected")
+    db.add(channel)
+    db.commit()
+
+    source = {"providers": ["cleveland_art"], "queries": ["sculpture"], "rules": OBJECT_RULES}
+    config = {"materials": {"request_key": "retired-source-history", "source": source}}
+    with pytest.raises(MaterialValidationError) as rejected:
+        task(db, tenant, channel.id, config=config)
+    assert rejected.value.code == "MATERIAL_SCHEDULE_INVALID"
+    # Simulate a pre-existing source and a completed selection already visible to its owner.
+    saved = task(db, tenant, channel.id, config={"materials": {
+        **config["materials"], "source": {**source, "providers": ["the_met"]},
+    }})
+    saved.task_config_json = json.dumps(config)
+    past = materials.enqueue(db, saved.id, tenant, occurrence_key="before-retirement")
+    past.status = "completed"
+    snapshot = {"version": past.id, "provider": "cleveland_art", "subject": {"id": "cleveland_art:102"},
+                "frames": [{"asset_id": material["media_asset_id"], "credit": "Fixture archive"}]}
+    past.trace_json = json.dumps({"result": {"material_selection": snapshot}})
+    db.add(MaterialSelectionOrm(id=past.id, tenant_id=tenant, source_task_id=saved.id,
+                                edition_key="historical-edition", snapshot=snapshot))
+    db.commit()
+
+    monkeypatch.setattr(materials, "open_catalogue", lambda *_: pytest.fail("Retired provider must never open"))
+    current = materials.enqueue(db, saved.id, tenant, occurrence_key="after-retirement")
+    db.commit()
+    materials.process(db, current.id)
+    db.refresh(current)
+    assert (current.status, current.error_code) == ("failed", "MATERIAL_CATALOG_UNAVAILABLE")
+    assert agent_internal.get_service_agent_run(past.id, tenant, db)["result"]["material_selection"] == snapshot
+    assert db.get(MaterialSelectionOrm, past.id).snapshot == snapshot
+    assert db.scalar(select(func.count()).select_from(MaterialSelectionOrm)) == 1

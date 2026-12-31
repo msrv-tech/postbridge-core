@@ -18,6 +18,15 @@ from postbridge.services.video_schedules import utc
 MODE = "prepared_editorial"
 INTENT = "prepare_original_editorial"
 POLL = timedelta(minutes=1)
+RETIRED_FICTION = "editorial_fiction"
+FICTION_RETIRED = "VALIDATION_RETIRED_EDITORIAL_FICTION"
+
+
+def require_current_editorial(config):
+    if RETIRED_FICTION in config or "editorial_fiction_contract" in config:
+        from postbridge.domain.errors import ValidationError
+
+        raise ValidationError(FICTION_RETIRED, "Choose the reviewed managed editorial output")
 
 
 def is_prepared(row):
@@ -26,6 +35,7 @@ def is_prepared(row):
 
 def validate_schedule(db, task, *, managed_output=None, actor_verified=False, allow_paused=False):
     config = json.loads(task.task_config_json or "{}")
+    require_current_editorial(config)
     if (get_settings().postbridge_app_mode != "saas" or task.mode != "topic_scout" or task.content_item_id
             or task.max_candidates_per_run != 1 or config.get(INTENT) is not True
             or config.get("search_image_mode") != "generate" or config.get("materials")
@@ -33,19 +43,12 @@ def validate_schedule(db, task, *, managed_output=None, actor_verified=False, al
         raise buffer._error("ORIGINAL_EDITORIAL_REQUIRED", "Choose a hosted original editorial schedule with one generated image")
     route = editorial_media._reviewed_route if actor_verified else editorial_media._route
     _, _, target = route(db, task, allow_paused=True) if allow_paused else route(db, task)
-    from postbridge.services import editorial_fiction
-
     if managed_output:
         from postbridge.integrations.telegram.publisher import MAX_NATIVE_ARTICLE_ATTACHMENTS
 
-        if (editorial_fiction.KEY in config or target.platform != "telegram"
+        if (target.platform != "telegram"
                 or managed_output.max_images > MAX_NATIVE_ARTICLE_ATTACHMENTS):
             raise buffer._error("CONSENT_REQUIRED", "Choose an image count supported by the reviewed native bridge")
-    if editorial_fiction.KEY in config:
-        editorial_fiction.from_config(config)
-        if (target.platform not in editorial_fiction.PUBLISHERS_WITH_EXACT_CAPTIONS
-                or config.get("seed_urls") or config.get("require_source_approval")):
-            raise editorial_fiction.failure("REVIEW_REQUIRED", "Use a reviewed bridge supporting the exact fiction caption")
 
 
 def scheduled_for(task):
@@ -78,7 +81,7 @@ def occurrence(db, tenant_id, task_id, slot):
 
 
 def stage_or_observe(db, task, row, now):
-    if not task.next_run_at:
+    if RETIRED_FICTION in json.loads(task.task_config_json or "{}") or not task.next_run_at:
         return None
     due = utc(task.next_run_at)
     row.next_refill_at = now + POLL
@@ -117,7 +120,7 @@ def stage_or_observe(db, task, row, now):
         return None
     if not receipt.get("run_id"):
         return item.id
-    if (receipt.get("media_job_id") or receipt.get("fiction")) and buffer.register_ready(
+    if receipt.get("media_job_id") and buffer.register_ready(
             db, task.tenant_id, task.id, item.id, ready_before=due):
         row.next_refill_at = due
     elif receipt.get("diagnostic"):
@@ -195,10 +198,7 @@ def require_image_preparation(db, task, item, media_job_id):
             or not editorial_policy_is_current(db, task, receipt)):
         raise buffer._error("POLICY_CHANGED", "The image no longer belongs to the current editorial occurrence")
     validate_schedule(db, task)
-    from postbridge.services import editorial_fiction
-
-    if editorial_fiction.profile_for(task) is not None:
-        raise editorial_fiction.failure("IMAGE_REVIEW_REQUIRED", "Fiction requires the previously reviewed still")
+    require_current_editorial(json.loads(task.task_config_json or "{}"))
     content = db.get(ContentItemOrm, job.content_item_id, populate_existing=True)
     if not matches_draft(job, content, receipt):
         raise buffer._error("ISSUE_CHANGED", "The original editorial draft has changed")

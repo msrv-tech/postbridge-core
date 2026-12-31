@@ -325,26 +325,15 @@ def run_agent_task_task(task_id: str, tenant_id: str, scheduled_for: str | None 
         task_config = orchestrator.parse_task_config(task.task_config_json)
         if "editorial_photo" in task_config:
             return {"diagnostic": "VALIDATION_RETIRED_EDITORIAL_ALBUM"}
+        if prepared_editorial_stock.RETIRED_FICTION in task_config:
+            return {"diagnostic": prepared_editorial_stock.FICTION_RETIRED}
         preparation = None
         if preparation_id:
             preparation = prepared_editorial_stock.acquire(session, task, preparation_id)
             if preparation is None:
                 return {}
-        from postbridge.services import editorial_fiction
-
-
         if "research" in task_config and research_occurrence_id is None:
             return {}  # Discard earlier generic queue messages for this now-keyed task.
-        if research_occurrence_id is None and editorial_fiction.KEY in task_config:
-            if preparation is not None:
-                result = editorial_fiction.prepare_occurrence(session, task, preparation)
-                session.commit()
-                return result
-            if not scheduled_for:
-                return {}
-            from postbridge.services.editorial_media import schedule_ready_draft
-
-            return schedule_ready_draft(session, tenant_id=tenant_id, task_id=task_id, scheduled_for=scheduled_for)
         original_editorial = task_config.get(prepared_editorial_stock.INTENT) is True
         if research_occurrence_id is None and task.mode == "video_autopilot" and not original_editorial:
             # Legacy broker messages also enter the durable occurrence path.
@@ -449,18 +438,17 @@ def process_due_agent_tasks_task() -> int:
         from postbridge.services.editorial_media import STRATEGY as MEDIA_STRATEGY
         from postbridge.services.reviewed_publication import STRATEGY as REVIEWED_STRATEGY
         from postbridge.services.material_selections import MATERIAL_GRAPHS, enqueue
-        from postbridge.services.editorial_fiction import KEY as FICTION
-        from postbridge.services.prepared_editorial_stock import INTENT
+        from postbridge.services.prepared_editorial_stock import INTENT, RETIRED_FICTION
         from postbridge.services.ready_release_buffer import enabled
         task_refs = []
         video_count = 0
         for row in due:
             config = EditorialExecutionService.parse_task_config(getattr(row, "task_config_json", None))
-            if "editorial_photo" in config:
+            if "editorial_photo" in config or RETIRED_FICTION in config:
                 continue
             if research.RESEARCH in config:
                 research.enqueue(session, row.tenant_id, row.id, scheduled_for=row.next_run_at)
-            elif config.get(INTENT) is True or FICTION in config:
+            elif config.get(INTENT) is True:
                 at = row.next_run_at
                 stamp = at.astimezone(UTC) if at.tzinfo else at.replace(tzinfo=UTC)
                 task_refs.append((row.id, row.tenant_id, stamp.isoformat()))

@@ -82,6 +82,9 @@ def create_agent_task(
         from postbridge.services.editorial_writer_transition import ensure_new_writer
 
         ensure_new_writer(session, tenant_id, channel_id, schedule_cron, timezone, task_config)
+    from postbridge.services.prepared_editorial_stock import require_current_editorial
+
+    require_current_editorial(task_config)
     if "research" in task_config:
         from postbridge.agent.research import validate_config
 
@@ -150,10 +153,13 @@ def pause_agent_task(session: Session, *, tenant_id: str, task_id: str) -> Agent
 
 def resume_agent_task(session: Session, *, tenant_id: str, task_id: str) -> AgentTaskOrm:
     from postbridge.services.editorial_writer_transition import ensure_resumable, require_current_writer
+    from postbridge.services.prepared_editorial_stock import require_current_editorial
 
     row = get_agent_task(session, tenant_id=tenant_id, task_id=task_id, lock=True)
     ensure_resumable(session, row)
-    require_current_writer(json.loads(row.task_config_json or "{}"))
+    config = json.loads(row.task_config_json or "{}")
+    require_current_writer(config)
+    require_current_editorial(config)
     row.status = "active"
     if row.mode == "video_autopilot":
         from postbridge.services.video_schedules import VideoTaskConfig, next_production_at

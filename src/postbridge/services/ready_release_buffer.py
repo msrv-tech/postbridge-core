@@ -111,18 +111,6 @@ class ManagedOutputPolicy(BaseModel):
         return self
 
 
-class EditorialOutputWithdrawal(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    replacement_scene_id: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
-    expected_caption_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
-
-
-class EditorialOutputTransition(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    expected_policy_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
-    expected_next_slot: AwareDatetime
-    retain_through: AwareDatetime
-    withdrawal: EditorialOutputWithdrawal | None = None
 
 
 class PreparedEditorialSettings(BaseModel):
@@ -130,9 +118,7 @@ class PreparedEditorialSettings(BaseModel):
     source_mode: Literal["prepared_editorial"]
     horizon: int = Field(ge=1, le=1, strict=True)
     lead_minutes: int = Field(ge=5, le=1440, strict=True)
-    expected_fiction_review_hash: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     managed_output: ManagedOutputPolicy | None = None
-    transition: EditorialOutputTransition | None = None
 
 
 class VerifiedMaterials(BaseModel):
@@ -185,8 +171,6 @@ def configure(session: Session, tenant_id: str, task_id: str, settings: ReadyBuf
     if row and RECEIPT in row.settings:
         payload[RECEIPT] = row.settings[RECEIPT]
     if isinstance(settings, PreparedEditorialSettings):
-        if settings.expected_fiction_review_hash is None:
-            payload.pop("expected_fiction_review_hash")
         if settings.managed_output is None:
             payload.pop("managed_output")
         elif settings.managed_output.producer is None:
@@ -226,8 +210,6 @@ def enabled(session: Session, task: AgentTaskOrm) -> bool:
 
 
 def configure_by_owner(session, tenant_id, task_id, actor, settings):
-    if isinstance(settings, PreparedEditorialSettings) and settings.transition:
-        return transition_editorial_output(session, tenant_id, task_id, actor, settings)
     task = _task(session, tenant_id, task_id, lock=True)
     if task.created_by != actor or task.status == "archived":
         raise _error("CONSENT_REQUIRED", "The current schedule owner is required")
@@ -248,8 +230,6 @@ def configure_by_owner(session, tenant_id, task_id, actor, settings):
 
             validate_schedule(session, task)
         elif isinstance(settings, PreparedEditorialSettings):
-            from postbridge.services import editorial_fiction
-
             managed = settings.managed_output
             prepared_editorial_stock.validate_schedule(session, task, managed_output=managed)
             approval = managed.producer.standing_approval if managed and managed.producer else None
@@ -258,75 +238,8 @@ def configure_by_owner(session, tenant_id, task_id, actor, settings):
 
                 if not task.next_run_at or approval.scheduled_for != utc(task.next_run_at):
                     raise _error("CONSENT_REQUIRED", "Confirm the exact next occurrence for this output")
-            expected = editorial_fiction.readback(task).get("fiction_review_hash")
-            if expected != settings.expected_fiction_review_hash:
-                raise editorial_fiction.failure("REVIEW_REQUIRED", "Review the exact scenes, image and bridge")
         else:
             configured_source(session, task, settings)
-        configure(session, tenant_id, task_id, settings)
-    return status(session, tenant_id, task_id)
-
-
-def transition_editorial_output(session, tenant_id, task_id, actor, settings):
-    """Replace a retired preparation policy only between untouched occurrences."""
-    from postbridge.agent.scheduling import next_run_at_from_cron
-    from postbridge.models.ready_release import ReadyReleaseOutcomeOrm
-    from postbridge.services import editorial_fiction, editorial_media, prepared_editorial_stock
-    from postbridge.services.ready_release_outcomes import outcome_key
-    from postbridge.services.video_schedules import utc
-
-    transition = settings.transition
-    managed = settings.managed_output
-    if not managed or settings.expected_fiction_review_hash or bool(managed.producer) == bool(transition.withdrawal):
-        raise _error("SETTINGS_REQUIRED", "Choose the reviewed producer or the exact replacement draft")
-    approval = managed.producer.standing_approval if managed.producer else None
-    if approval and approval.scheduled_for != transition.expected_next_slot:
-        raise _error("CONSENT_REQUIRED", "Confirm the exact next occurrence for this output")
-
-    task = _task(session, tenant_id, task_id, lock=False)
-    if task.created_by != actor:
-        raise _error("CONSENT_REQUIRED", "The current schedule owner is required")
-    editorial_media._route(session, task, allow_paused=transition.withdrawal is not None)
-    task = _task(session, tenant_id, task_id, lock=True)
-    row = _buffer(session, task)
-    if task.created_by != actor:
-        raise _error("CONSENT_REQUIRED", "The current schedule owner is required")
-    now = datetime.now(UTC)
-    held = task.status == "paused" and transition.withdrawal is not None
-    next_slot = (next_run_at_from_cron(task.schedule_cron, base=now, timezone=task.timezone) if held and task.schedule_cron
-                 else utc(task.next_run_at) if task.next_run_at else None)
-    profile = editorial_fiction.profile_for(task)
-    if ((task.status != "active" and not held) or not prepared_editorial_stock.is_prepared(row)
-            or row.settings.get("managed_output") or profile is None
-            or _policy(task, row) != transition.expected_policy_hash
-            or next_slot != transition.expected_next_slot or next_slot <= now):
-        raise _error("TRANSITION_CHANGED", "Reload the current editorial policy and its next occurrence")
-
-    retained = session.get(ReadyReleaseOutcomeOrm, outcome_key(tenant_id, task_id, transition.retain_through))
-    outstanding = session.scalar(select(ReadyReleaseOutcomeOrm.id).where(
-        ReadyReleaseOutcomeOrm.task_id == task_id, ReadyReleaseOutcomeOrm.tenant_id == tenant_id,
-        ReadyReleaseOutcomeOrm.release_id.is_not(None),
-        ReadyReleaseOutcomeOrm.state.in_(("waiting", "recovering", "verification_required"))).limit(1))
-    if (not retained or retained.state != "delivered" or not retained.release_id
-            or retained.evidence.get("actor_user_id") != actor or utc(retained.slot_at) >= next_slot
-            or outstanding):
-        raise _error("TRANSITION_NOT_DRAINED", "Wait for the retained occurrence and in-flight deliveries")
-    if not editorial_fiction.retained_delivery(
-            session, task, row, profile, retained.release_id, require_all=transition.withdrawal is None):
-        raise _error("TRANSITION_NOT_DRAINED", "An approved scene has no confirmed delivery")
-    if transition.withdrawal is None and session.scalar(select(ReadyReleaseOrm.id).where(ReadyReleaseOrm.task_id == task_id,
-            ReadyReleaseOrm.material["scheduled_for"].as_string() == next_slot.isoformat()).limit(1)):
-        raise _error("TRANSITION_NOT_DRAINED", "Preparation already started for the next occurrence")
-
-    with session.begin_nested():
-        if transition.withdrawal:
-            editorial_fiction.withdraw_occurrence(session, task, profile, row, next_slot, managed, transition.withdrawal)
-        config = json.loads(task.task_config_json)
-        config.pop(editorial_fiction.KEY)
-        task.task_config_json = json.dumps(config, ensure_ascii=False)
-        prepared_editorial_stock.validate_schedule(
-            session, task, managed_output=managed, actor_verified=True, allow_paused=held)
-        session.flush()
         configure(session, tenant_id, task_id, settings)
     return status(session, tenant_id, task_id)
 
@@ -348,13 +261,8 @@ def _update_status(session, row, code, *, stage, attempts, slots_missing, now):
 def status(session: Session, tenant_id: str, task_id: str, *, include_outcome=True) -> dict:
     task = _task(session, tenant_id, task_id, lock=False)
     row = _buffer(session, task, refresh=False)
-    fiction = {}
-    if include_outcome:
-        from postbridge.services import editorial_fiction
-
-        fiction = editorial_fiction.readback(task)
     if row is None:
-        return {"enabled": False, **fiction}
+        return {"enabled": False}
     policy = _policy(task, row)
     eligible = _eligible(session, row, policy) if task.status == "active" else []
     if row.settings.get("source_mode") == "prepared_editorial":
@@ -364,7 +272,7 @@ def status(session: Session, tenant_id: str, task_id: str, *, include_outcome=Tr
     from postbridge.services.editorial_writer_transition import RECEIPT
 
     visible_settings = {key: value for key, value in row.settings.items() if key != RECEIPT}
-    result = {**fiction, "enabled": True, "horizon": row.settings["horizon"], "settings": visible_settings, "materials_ready": len(eligible),
+    result = {"enabled": True, "horizon": row.settings["horizon"], "settings": visible_settings, "materials_ready": len(eligible),
         "preparing": sum(item.status == "preparing" for item in eligible),
         "issues_ready": sum(item.status == "ready" for item in eligible),
         "last_shortage": row.last_shortage if task.status == "active" else None, "updated_at": row.updated_at}
@@ -372,16 +280,6 @@ def status(session: Session, tenant_id: str, task_id: str, *, include_outcome=Tr
         result[RECEIPT] = row.settings[RECEIPT]
     if row.settings.get("source_mode") == "prepared_editorial":
         result["materials_ready"] = result["issues_ready"]
-        if fiction and row.settings.get("expected_fiction_review_hash") == fiction["fiction_review_hash"]:
-            from postbridge.agent.scheduling import next_run_at_from_cron
-            from postbridge.services.prepared_editorial_stock import scheduled_for
-
-            next_slot = scheduled_for(task)
-            if task.status == "paused" and task.schedule_cron:
-                due = next_run_at_from_cron(task.schedule_cron, base=datetime.now(UTC), timezone=task.timezone)
-                next_slot = due.isoformat() if due else None
-            if next_slot:
-                result["transition_source"] = {"expected_policy_hash": policy, "expected_next_slot": next_slot}
         if row.settings.get("managed_output"):
             result["awaiting_review"] = sum(
                 item.status == "preparing" and item.material.get("managed_output") is True for item in eligible)
@@ -639,12 +537,8 @@ def permits_editorial_delivery(session, task, *, release_id, content_id, target_
 
         if not editorial_policy_is_current(session, task, item.issue["production_receipt"]):
             return False
-        from postbridge.services.editorial_fiction import current_scene
-        from postbridge.models.domain import ContentItemOrm
-
-        try:
-            current_scene(session, task, row, item, session.get(ContentItemOrm, content_id, populate_existing=True))
-        except PostbridgeError:
+        receipt = item.issue["production_receipt"]
+        if receipt.get("fiction") or receipt.get("fiction_index"):
             return False
     issue = item.issue["snapshot"]
     return (assigned == scheduled and assigned <= now < deadline and issue["kind"] == "editorial"
