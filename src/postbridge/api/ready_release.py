@@ -5,7 +5,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from sqlalchemy.orm import Session
 
@@ -16,7 +16,9 @@ from postbridge.domain.errors import PostbridgeError, ValidationError
 from postbridge.services.ready_release_buffer import PreparedEditorialSettings, PreparedVideoSettings, ReadyBufferSettings, SourceProbe, configure_by_owner, status
 from postbridge.services.ready_release_handoff import approve_video_claim, read_video_claim
 from postbridge.services.prepared_video_stock import StockReview, read_review, resolve_review
-from postbridge.services import managed_editorial_output, managed_output_policy, managed_recurring_input, ready_release_buffer
+from postbridge.services import (
+    managed_editorial_output, managed_output_policy, managed_photo_ingress, managed_recurring_input, ready_release_buffer,
+)
 from postbridge.services.managed_policy_contract import ApprovalChange, ContextRead, Materialization, OwnerReceiptRead, ScopeBinding
 from postbridge.services.managed_output_topic_index import ManagedTopicIndexRequest
 
@@ -113,6 +115,31 @@ def read_ready_recurring_context(task_id: UUID, claim_id: UUID, body: managed_re
     try:
         result = managed_recurring_input.read_context(session, tenant_id, str(task_id), claim_id, body)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    except PostbridgeError as exc:
+        return _failure(request, exc, claim=True)
+
+
+PHOTO_INGRESS_PATH = PATH + "/producer-inputs/{claim_id}/photo-ingress"
+
+
+@router.post(PHOTO_INGRESS_PATH + "/read", include_in_schema=False)
+def read_ready_photo_ingress(task_id: UUID, claim_id: UUID, body: managed_photo_ingress.EntryRequest, request: Request,
+                             tenant_id: str = Depends(_authenticated_service_tenant),
+                             session: Session = Depends(get_db_session)):
+    try:
+        result = managed_photo_ingress.read_entry(session, tenant_id, str(task_id), claim_id, body)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    except PostbridgeError as exc:
+        return _failure(request, exc, claim=True)
+
+
+@router.post(PHOTO_INGRESS_PATH + "/jpeg", include_in_schema=False)
+def read_ready_photo_jpeg(task_id: UUID, claim_id: UUID, body: managed_photo_ingress.EntryRequest, request: Request,
+                          tenant_id: str = Depends(_authenticated_service_tenant),
+                          session: Session = Depends(get_db_session)):
+    try:
+        data, checksum = managed_photo_ingress.read_entry(session, tenant_id, str(task_id), claim_id, body, jpeg=True)
+        return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store", "X-Material-SHA256": checksum})
     except PostbridgeError as exc:
         return _failure(request, exc, claim=True)
 

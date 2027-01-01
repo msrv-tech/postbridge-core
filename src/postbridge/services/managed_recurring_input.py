@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime
 import json
+from types import SimpleNamespace
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -11,6 +12,7 @@ from sqlalchemy import or_, select
 
 from postbridge.models.ready_release import ReadyReleaseBufferOrm, ReadyReleaseOrm
 from postbridge.services import managed_output_policy as policy
+from postbridge.services import managed_photo_ingress as ingress
 from postbridge.services import managed_policy_contract as wire
 from postbridge.services.topic_novelty import lock_channel
 from postbridge.services.video_publication import fingerprint
@@ -49,6 +51,15 @@ class ContextRequest(wire.Model):
     claim_sha256: wire.Digest
 
 
+class PhotoIngressReadback(wire.Model):
+    claim: RecurringClaim
+    producer: wire.PolicyProducer
+    authority_bindings: Annotated[list[wire.ScopeBinding], Field(min_length=1, max_length=8)]
+    material_selection: wire.MaterialSelection
+    disclosure_by_language: dict[wire.Locale, str]
+    entry: ingress.PhotoIngressEntry
+
+
 class RenderInput(wire.Model):
     format: Literal["native_album"]
     item_id: UUID
@@ -71,6 +82,7 @@ class RecurringReceipt(wire.Model):
     verification_receipt_sha256: wire.Digest
     valid_until: AwareDatetime
     item: Annotated[RenderInput | PhotoInput, Field(discriminator="format")]
+    photo_ingress_ack_sha256: wire.Digest | None = None
 
 
 class InputResult(wire.Model):
@@ -107,7 +119,11 @@ def claim_preparation(db, tenant, task_id, *, now):
         release_id=item.id, source_channel_id=task.channel_id, actor_user_id=task.created_by, scope_sha256=consent.scope_sha256,
         source=source, format=scope["format"], deadline_at=min(deadline, consent.valid_until or deadline), selection=selection)
     reserved = {"policy_material_selection_id": material["material_selection_id"]} if material else {}
-    item.issue = {**item.issue, **reserved, STATE: {"claim": _json(claim), "material": material}}
+    local = {"claim": _json(claim), "material": material}
+    if claim.source.photo_ingress_scope_sha256:
+        entry = ingress.create_entry(db, claim, material, now=now)
+        local[ingress.KEY] = {"entry": _json(entry)}
+    item.issue = {**item.issue, **reserved, STATE: local}
     db.flush()
     return claim, True
 
@@ -131,23 +147,32 @@ def _context(db, tenant, task_id, claim_id, claim_sha256, *, lock):
     if claim.selection:
         policy._require(material and fingerprint(_json(wire.MaterialSelection.model_validate(material)))
                         == claim.selection.selection_sha256, "MATERIALS_CHANGED", "The committed photo proof has changed")
-    return task, {"claim": _json(claim), "producer": scope["producer"], "authority_bindings": scope["authority_bindings"],
-                  "material_selection": material, "disclosure_by_language": scope["disclosure_by_language"]}
+    return task, state, claim, {"claim": _json(claim), "producer": scope["producer"], "authority_bindings": scope["authority_bindings"],
+                                "material_selection": material, "disclosure_by_language": scope["disclosure_by_language"]}
 
 
-def read_context(db, tenant, task_id, claim_id, body):
-    """Return a current committed claim only to the scoped Hosted peer."""
+def _authorized_context(db, tenant, task_id, claim_id, claim_sha256):
     from postbridge.services.material_selections import _assert_actor, material_error
 
-    task, _ = _context(db, tenant, task_id, claim_id, body.claim_sha256, lock=False)
+    task, _, claim, context = _context(db, tenant, task_id, claim_id, claim_sha256, lock=False)
+    material = context["material_selection"]
     db.expunge(task)
     db.rollback()
     try:
         _assert_actor(task)
+        if claim.source.photo_ingress_scope_sha256 and material["source_actor_id"] != task.created_by:
+            _assert_actor(SimpleNamespace(tenant_id=tenant, created_by=material["source_actor_id"]))
     except httpx.HTTPError:
         raise material_error("MATERIAL_AUTH_SERVICE_UNAVAILABLE", "Workspace access could not be verified") from None
     # Authorization took place outside the database transaction. Check for local drift again.
-    _, context = _context(db, tenant, task_id, claim_id, body.claim_sha256, lock=True)
+    return _context(db, tenant, task_id, claim_id, claim_sha256, lock=True)
+
+
+def read_context(db, tenant, task_id, claim_id, body):
+    """Return a current committed claim only to the scoped Hosted peer."""
+    _, state, claim, context = _authorized_context(db, tenant, task_id, claim_id, body.claim_sha256)
+    if claim.source.photo_ingress_scope_sha256:
+        context["photo_ingress_ack"] = _json(ingress.check_source_ack(state))
     return context
 
 
@@ -165,6 +190,13 @@ def accept_verified_receipt(db, tenant, task_id, receipt, *, now):
         "ISSUE_CHANGED", "Recurring input receipt is stale or outside the current claim")
 
     payload = _json(receipt)
+    expected_ack = None
+    if claim.source.photo_ingress_scope_sha256:
+        ack = ingress.check_source_ack(state)
+        policy._require(ack.item_id == receipt.item.item_id and ack.copy_sha256 == fingerprint(_json(receipt.item.output_copy)),
+                        "MATERIALS_CHANGED", "The source result differs from the acknowledged photo and copy")
+        expected_ack = fingerprint(_json(ack))
+    policy._require(receipt.photo_ingress_ack_sha256 == expected_ack, "ISSUE_CHANGED", "The photo acknowledgement differs")
     if prior := state.get("receipt"):
         policy._require(prior == payload, "ISSUE_CHANGED", "The recurring input receipt cannot be replaced")
         return wire.RecurringInputBinding.model_validate(state["binding"])
@@ -200,7 +232,7 @@ def accept_verified_receipt(db, tenant, task_id, receipt, *, now):
 
     binding = wire.RecurringInputBinding(claim_id=claim.claim_id, claim_sha256=receipt.claim_sha256,
         receipt_id=receipt.receipt_id, receipt_sha256=fingerprint(payload), input_sha256=fingerprint([receipt.claim_sha256, _json(candidate)]),
-        valid_until=receipt.valid_until)
+        valid_until=receipt.valid_until, photo_ingress_ack_sha256=expected_ack)
     release.issue = {**release.issue, STATE: {**state, "receipt": payload, "binding": _json(binding),
         "item_key": item_key, "data_sha256": data_sha256}}
     db.flush()

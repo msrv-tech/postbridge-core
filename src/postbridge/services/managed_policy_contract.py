@@ -51,6 +51,7 @@ class RecurringInputSource(ManagedProducerIdentity):
     output_schema_sha256: Digest
     authority_scope_id: ScopeID
     authority_revision: Revision
+    photo_ingress_scope_sha256: Digest | None = None
 
 
 class ProducerPolicy(Model):
@@ -66,6 +67,8 @@ class ProducerPolicy(Model):
     def distinct(self):
         if len(set(self.scope_ids)) != len(self.scope_ids) or len(set(self.languages)) != len(self.languages):
             raise ValueError("Use distinct authority scopes and locales")
+        if self.recurring_input_source and self.recurring_input_source.photo_ingress_scope_sha256 and self.format != "native_photo":
+            raise ValueError("A photo ingress scope requires native_photo")
         return self
 
 
@@ -189,6 +192,7 @@ class RecurringInputBinding(Model):
     receipt_sha256: Digest
     input_sha256: Digest
     valid_until: AwareDatetime
+    photo_ingress_ack_sha256: Digest | None = None
 
 
 class PolicyContext(PolicyPreparation):
@@ -228,6 +232,8 @@ class PolicyContext(PolicyPreparation):
         if bool(self.recurring_input) != bool(self.producer.recurring_input_source):
             raise ValueError("A recurring producer requires its exact source receipt")
         if self.recurring_input:
+            if bool(self.recurring_input.photo_ingress_ack_sha256) != bool(self.producer.recurring_input_source.photo_ingress_scope_sha256):
+                raise ValueError("The occurrence must bind its reviewed photo ingress acknowledgement")
             if self.recurring_input.valid_until > self.deadline_at:
                 raise ValueError("The source receipt cannot outlive the occurrence")
             if self.producer.format == "native_album" and (

@@ -220,7 +220,7 @@ def _index_standing_output(db, tenant, task_id, body, now, *, proof=None):
     if proof:
         frozen_input = SimpleNamespace(id=candidate["release_id"], task_id=task.id,
             policy_hash=buffer._policy(task, row), material={"scheduled_for": window},
-            issue={"production_receipt": candidate, "policy_context": item.issue.get("policy_context") if item else None})
+            issue={**(item.issue if item else {}), "production_receipt": candidate})
         frozen = _snapshot(db, task, frozen_input, verify_frames=True)
         scope = policy_runtime.check_proof(db, task, row, frozen_input, body, proof, frozen, now=now)
         policy_runtime.reserve_origins(db, task, frozen_input, proof)
@@ -228,10 +228,10 @@ def _index_standing_output(db, tenant, task_id, body, now, *, proof=None):
                                      or scope["limits"]["hard_max_gt_per_slot"] is not None):
             db.rollback()
             raise buffer._error("TOPIC_INDEX_PENDING", "No bounded topic index action is authorized for this slot")
-        frozen_context = frozen_input.issue["policy_context"]
+        frozen_context = policy_runtime._bound_context(frozen_input)
         db.rollback()
         task, row, policy, _, item, candidate = _stage_context(db, tenant, task_id, body, now=now, lock=True)
-        if not item or item.issue.get("policy_context") != frozen_context:
+        if not item or policy_runtime._bound_context(item) != frozen_context:
             raise buffer._error("ISSUE_CHANGED", "The committed producer input changed before indexing")
         content, _ = _draft(db, task, str(body.content_item_id))
         if frozen["draft_hash"] != draft_hash(content):

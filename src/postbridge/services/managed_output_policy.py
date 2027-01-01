@@ -569,9 +569,17 @@ def _bound_context(item):
     raw = item.issue.get("policy_context") if item else None
     _require(raw, "PRODUCTION_PENDING", "The scheduled occurrence has no approved producer input")
     try:
-        return wire.PolicyContext.model_validate(raw)
+        context = wire.PolicyContext.model_validate(raw)
     except InvalidWire:
         raise buffer._error("ISSUE_CHANGED", "The committed producer context is invalid") from None
+    if context.recurring_input and context.recurring_input.photo_ingress_ack_sha256:
+        from postbridge.services.managed_photo_ingress import check_source_ack, document
+        from postbridge.services.managed_recurring_input import STATE
+
+        ack = check_source_ack(item.issue.get(STATE))
+        _require(fingerprint(document(ack)) == context.recurring_input.photo_ingress_ack_sha256,
+                 "ISSUE_CHANGED", "The committed photo ingress acknowledgement has changed")
+    return context
 
 
 def _input_digest(context):

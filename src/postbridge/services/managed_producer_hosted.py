@@ -8,7 +8,8 @@ from pydantic import ValidationError
 from postbridge.config import get_settings
 from postbridge.domain.errors import PostbridgeError
 from postbridge.models.ready_release import ReadyReleaseOrm
-from postbridge.services import managed_editorial_output, managed_recurring_input as recurring, ready_release_buffer as buffer
+from postbridge.services import managed_editorial_output, managed_photo_ingress as photo, managed_recurring_input as recurring
+from postbridge.services import ready_release_buffer as buffer
 from postbridge.services.prepared_editorial_stock import occurrence
 from postbridge.services.video_publication import fingerprint
 from postbridge.services.video_schedules import utc
@@ -38,6 +39,31 @@ _INPUT_SHORTAGES = {
     "expired": "READY_BUFFER_DEADLINE_MISSED",
     "rejected": "READY_BUFFER_MATERIALS_CHANGED",
 }
+
+
+def _prepare_photo_source(session_factory, claim):
+    """Complete private intake before sending the existing recurring MCP request."""
+    with session_factory() as db:
+        request = photo.start_offer(db, claim, now=datetime.now(UTC))
+        db.commit()
+    ack = None
+    if request is not None:
+        path = "/producer-photo-ingresses"
+        payload = photo.document(request)
+        if request.op == "offer":
+            _post(path, payload, timeout=8)
+        raw = _post(path, {**payload, "op": "read"}, timeout=6)
+        try:
+            result = photo.PhotoIngressResult.model_validate(raw)
+        except ValidationError:
+            return None
+        if result.state != "acknowledged":
+            return None
+        ack = result.ack
+    with session_factory() as db:
+        first = photo.start_source(db, claim, ack, now=datetime.now(UTC))
+        db.commit()
+    return first
 
 
 def _prepare_recurring(session_factory, tenant_id, task_id, claim, *, first):
@@ -107,6 +133,13 @@ def prepare_in_window(session_factory, tenant_id, task_id):
             return
 
     if claim is not None:
+        if claim.source.photo_ingress_scope_sha256:
+            try:
+                first = _prepare_photo_source(session_factory, claim)
+            except PostbridgeError:
+                return
+            if first is None:
+                return
         request = _prepare_recurring(session_factory, tenant_id, task_id, claim, first=first)
         if request is None:
             return

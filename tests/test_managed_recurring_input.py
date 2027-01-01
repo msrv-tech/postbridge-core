@@ -90,17 +90,19 @@ class RefillBroker:
 
 @pytest.fixture
 def configured(hosted, monkeypatch):
-    def create(count):
+    def create(count, *, photo_ingress_scope=None, disclosure="Fixture series"):
         tenant, task, _, _, _, _, _ = _source(count)
         due = (datetime.now(UTC) + timedelta(minutes=10)).replace(second=0, microsecond=0)
         due += timedelta(minutes=(-due.minute) % 5)
         client = TestClient(app)
         url = f"/internal/service/agent/tasks/{task}/ready-buffer"
         body = _settings(count)
-        body["managed_output"]["disclosure_by_language"] = {"en": "Fixture series"}
+        body["managed_output"]["disclosure_by_language"] = {"en": disclosure}
         recurring_source = {"installation_id": str(uuid4()), "installation_revision": 5, "tool": "next_editorial_input",
             "tool_fingerprint": "1" * 64, "input_schema_sha256": "2" * 64, "output_schema_sha256": "3" * 64,
             "authority_scope_id": "fixture-reviewed-input", "authority_revision": 3}
+        if photo_ingress_scope is not None:
+            recurring_source["photo_ingress_scope_sha256"] = photo_ingress_scope
         owner_source_task = catalogue_id = None
         with SESSION_LOCAL() as db:
             task_row = db.get(AgentTaskOrm, task)
