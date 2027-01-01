@@ -20,7 +20,7 @@ import AgentSectionLayout from '../components/AgentSectionLayout'
 import MaterialSelectionRules from '../components/MaterialSelectionRules'
 import MaterialScheduleSources, { unavailableMaterialSourceCount } from '../components/MaterialScheduleSources'
 import MaterialScheduleEditor from '../components/MaterialScheduleEditor'
-import { editableMaterialRules, materialEditorCapabilities, materialRequestKey } from '../materialSchedule'
+import { editableMaterialRules, materialEditorCapabilities, materialRequestKey, retiredMaterialObjectRules } from '../materialSchedule'
 import { customMcpSourcesUpdatedEvent } from '../adapters/customMcp'
 import ReadyReleaseBuffer, { supportsReadyReleaseBuffer } from '../components/ReadyReleaseBuffer'
 import { isBillingEnabled } from '../adapters/billing'
@@ -34,6 +34,13 @@ function isAgentEditorialChannel(channel) {
 
 function isLegacyAlbumTask(task) {
   return Object.hasOwn(task?.task_config || {}, 'editorial_photo')
+}
+
+function isRetiredObjectTask(task, tasks) {
+  const materials = task?.task_config?.materials
+  const draftSourceId = materials?.draft?.source_task_id
+  const draftSource = draftSourceId ? tasks.find(item => item.id === draftSourceId) : null
+  return retiredMaterialObjectRules(materials?.source?.rules || draftSource?.task_config?.materials?.source?.rules)
 }
 
 function formatDate(value, locale) {
@@ -400,7 +407,7 @@ export default function TopicScout() {
 
   const handleRunTask = async (taskId) => {
     const task = tasks.find(item => item.id === taskId)
-    if (!workspaceId || !task || isLegacyAlbumTask(task)) return
+    if (!workspaceId || !task || isLegacyAlbumTask(task) || isRetiredObjectTask(task, tasks)) return
     if (!canUseAgentSearch) {
       setError(t('topicScout.errors.paidOnly'))
       return
@@ -438,7 +445,8 @@ export default function TopicScout() {
   }
 
   const handleResumeTask = async (taskId) => {
-    if (!workspaceId || isLegacyAlbumTask(tasks.find(task => task.id === taskId))) return
+    const task = tasks.find(item => item.id === taskId)
+    if (!workspaceId || !task || isLegacyAlbumTask(task) || isRetiredObjectTask(task, tasks)) return
     setUpdatingTaskId(taskId)
     setError('')
     try {
@@ -784,7 +792,9 @@ export default function TopicScout() {
                         <Link to={`/workspaces/${encodeURIComponent(workspaceId)}/content`} className="btn btn-secondary btn-small">
                           {t('topicScout.legacyAlbum.openContent')}
                         </Link>
-                      </> : <>
+                      </> : isRetiredObjectTask(task, tasks) ? (
+                        <p className="muted" style={{ margin: 0 }}>{t('materialSelection.retiredObject')}</p>
+                      ) : <>
                         <button
                           type="button"
                           className="btn btn-secondary btn-small"
@@ -808,7 +818,7 @@ export default function TopicScout() {
                         >
                           {updatingTaskId === task.id ? t('common.savingShort') : t('common.pause')}
                         </button>
-                      ) : !isLegacyAlbumTask(task) && (
+                      ) : !isLegacyAlbumTask(task) && !isRetiredObjectTask(task, tasks) && (
                         <button
                           type="button"
                           className="btn btn-secondary btn-small"

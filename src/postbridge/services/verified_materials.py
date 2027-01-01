@@ -103,21 +103,19 @@ def legacy_editions(record, facts, theme):
     if record.place and (year := facts.get("date.year")) is not None:
         place = normalize_text(record.place)
         yield sha256(f"{normalize_text(theme)}:{place}:{year}".encode()).hexdigest()
-    if record.subject:
-        yield sha256(f"object:{record.subject.id}".encode()).hexdigest()
 
 
 def is_verified(bundle):
     return (bundle.get("verified_materials") or {}).get("version") == SNAPSHOT if bundle else False
 
 
-def has_retired_video_source(bundle):
+def has_retired_object(bundle):
     """Recognize preserved legacy metadata without treating it as executable input."""
     return bool(bundle and bundle.get("subject") and not is_verified(bundle))
 
 
 def require_current_video_evidence(bundle):
-    if has_retired_video_source(bundle):
+    if has_retired_object(bundle):
         raise ValidationError(code="VIDEO_MATERIAL_REVIEW_REQUIRED",
                               message="Choose a new selection with verified material evidence")
 

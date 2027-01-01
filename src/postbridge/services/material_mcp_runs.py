@@ -90,11 +90,9 @@ def _prepared_stock(work):
 
 def _topic(headline, records, *, with_urls):
     record = records[0]
-    subject = record.subject
     year = verified_materials.evidence_facts(record).get("date.year") if (
         record.verified_evidence and "object_type" in record.verified_evidence) else record.year
-    return Topic(subject.title if subject else headline, place=record.place or "", year=year,
-                 object_id=subject.id if subject else None,
+    return Topic(headline, place=record.place or "", year=year,
                  urls=tuple(item.record_url for item in records) if with_urls else ())
 
 
@@ -122,7 +120,7 @@ def _pick(work, policy, identity, deadline_ms, search, history, image_only, loca
         # A duplicate that every valid subset would include can be rejected before I/O.
         all_required = is_mcp(search.source) and (len(records) == narrowed.min_frames
                                                  or len({record.record_url for record in records}) == 1)
-        topic = _topic(headline, records, with_urls=bool(match_sources or records[0].subject or all_required))
+        topic = _topic(headline, records, with_urls=bool(match_sources or all_required))
         if is_mcp(search.source) and not match_sources and not index_checked:
             decision, plan = comparison.index_plan(topic)
             if plan is not None:

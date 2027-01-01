@@ -1,5 +1,9 @@
 export const MATERIAL_RULES_VERSION = 'material_rules.v2'
 
+export function retiredMaterialObjectRules(rules) {
+  return rules?.material_type === 'catalogued_object'
+}
+
 export const materialRuleLimits = {
   required_facts: { min: 1, max: 12 },
   date_precision: { min: 0, max: 4 },

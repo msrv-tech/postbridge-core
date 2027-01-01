@@ -80,7 +80,11 @@ def source_authorizes_stock(source, snapshot):
 def _evidence_matches(db, row, source, consumer_buffer, probe, revision, image_only, used):
     from postbridge.services.material_selections import _utc
 
+    from postbridge.services.verified_materials import has_retired_object
+
     snapshot = row.snapshot
+    if has_retired_object(snapshot):
+        return False
     frames = snapshot["frames"]
     if (row.id in used or snapshot["source_revision"] != revision or snapshot["provider"] != probe.source_id
             or not frames or (image_only and len(frames) != 1)):

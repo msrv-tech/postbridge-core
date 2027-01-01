@@ -11,7 +11,6 @@ from sqlalchemy import func, select
 
 from postbridge.agent.tools import fingerprint_text, upsert_content_embedding
 from postbridge.api import agent_internal
-from postbridge.domain.errors import ValidationError as MaterialValidationError
 from postbridge.integrations.material_catalog import CatalogError, CatalogueScope
 from postbridge.models.domain import (
     AgentRunOrm, ChannelOrm, ContentItemOrm, MaterialSelectionOrm, MediaAssetOrm, PublicationTargetOrm, VideoAgentExecutionOrm,
@@ -39,34 +38,14 @@ OBJECT_RULES = dict(material_type="catalogued_object", group_by="object", date_p
 
 class OpenCollections:
     def __init__(self):
-        self.requests = []
-        self.downloads = []
         self.photos = Catalogue({"garden": (1901, "Paris"), "station": (1904, "Paris")})
 
-    def json(self, url, params=None):
-        self.requests.append((url, params))
-        if url.endswith("/v1.1/search"):
-            assert params["q"] == "sculpture" and "departmentId" not in params
-            return {"objectIDs": [101]}
-        if url.endswith("/v1/objects/101"):
-            return {"objectID": 101, "title": "Small horse", "objectName": "Figurine", "medium": "Bronze",
-                "objectURL": "https://www.metmuseum.org/art/collection/search/101", "objectDate": "ca. 330–320 BCE",
-                "objectBeginDate": -330, "objectEndDate": -320, "isPublicDomain": True,
-                "primaryImageSmall": "https://images.metmuseum.org/CRDImages/gr/fixture.jpg"}
-        pytest.fail(f"Unexpected catalogue call: {url}")
-
-    def image(self, url):
-        self.downloads.append(url)
-        return self.photos.download(SimpleNamespace(reference=url))
-
     def open(self, name, scope, deadline):
-        if name == "the_met" and scope.material_type == "archival_photo":
-            return nullcontext(self.photos)
-        return nullcontext(materials.CATALOGUES[name](self, scope))
+        assert name == "the_met" and scope.material_type == "archival_photo"
+        return nullcontext(self.photos)
 
 
-@pytest.mark.parametrize("profile", ["archival", "object"], ids=["archival-two-localized-editions", "legacy-met"])
-def test_rules_on_normal_replenishment_and_video_admission(speech, publication, monkeypatch, profile):
+def test_archive_rules_on_normal_replenishment_and_video_admission(speech, publication, monkeypatch):
     db, tenant, _, _, channels = publication
     factory = video_tasks.SESSION_LOCAL
     monkeypatch.setattr(video_batch_tasks, "SESSION_LOCAL", factory)
@@ -82,22 +61,16 @@ def test_rules_on_normal_replenishment_and_video_admission(speech, publication, 
                 "copy": {"signature_by_language": signatures, "description_suffix_by_language": signatures},
         "expected_bridges": {b["id"]: b["settings_hash"] for b in bridges},
         "language_bridge_ids": {"ru": [first.id], "en": [second.id]}}
-    if profile == "object":
-        source = task(db, tenant, first.source_channel_id, config={"materials": {"request_key": str(uuid4()),
-            "source": {"providers": ["the_met"], "queries": ["sculpture"], "rules": OBJECT_RULES}}})
-        probes = [{"source_id": "the_met", "query": "sculpture"}]
-        expected_dates = ["ca. 330–320 BCE"]
-    else:
-        source = selector(db, tenant, first.source_channel_id, provider="the_met",
-                          queries=["garden", "station"], place="Paris")
-        config = json.loads(source.task_config_json)
-        policy = config["materials"]["source"]
-        policy["provider"] = policy.pop("providers")[0]
-        source.task_config_json = json.dumps(config)
-        assert materials._policy_revision(policy) == materials._policy_revision({**policy,
-            "rules": materials.LEGACY_RULES.model_dump()})
-        probes = [{"source_id": "the_met", "query": query} for query in ("garden", "station")]
-        expected_dates = ["1901", "1904"]
+    source = selector(db, tenant, first.source_channel_id, provider="the_met",
+                      queries=["garden", "station"], place="Paris")
+    config = json.loads(source.task_config_json)
+    policy = config["materials"]["source"]
+    policy["provider"] = policy.pop("providers")[0]
+    source.task_config_json = json.dumps(config)
+    assert materials._policy_revision(policy) == materials._policy_revision({**policy,
+        "rules": materials.LEGACY_RULES.model_dump()})
+    probes = [{"source_id": "the_met", "query": query} for query in ("garden", "station")]
+    expected_dates = ["1901", "1904"]
     schedule = task(db, tenant, first.source_channel_id, mode="video_autopilot", cron="*/15 * * * *",
         config=video_config(source, language="ru", narration=True, variants=[{"language": "en", "voice": "Charon"}],
                             auto_publication=approval, production_lead_minutes=5))
@@ -113,7 +86,6 @@ def test_rules_on_normal_replenishment_and_video_admission(speech, publication, 
     gateway = video_autopilot.gateway_json
 
     def fake_gateway(path, body, correlation):
-        assert profile == "archival", "The retired input must never reach generation"
         if path.endswith("/completions"):
             ctx = json.loads(body["messages"][-1]["content"])
             order = ctx.get("required_asset_order")
@@ -158,23 +130,6 @@ def test_rules_on_normal_replenishment_and_video_admission(speech, publication, 
         bundle = execution.input_snapshot["material_selection"]
         assert bundle["edition_key"] not in selection_ids
         selection_ids.add(bundle["edition_key"])
-        if profile == "object":
-            subject = bundle["subject"]
-            assert subject["id"] == "the_met:101"
-            assert subject["date"] == {"text": date, "start_year": -330, "end_year": -320, "precision": "approximate"}
-            assert all(frame["subject_id"] == subject["id"] and frame["rights_evidence"] for frame in bundle["frames"])
-            assert "verified_materials" not in bundle
-            job_count = select(func.count()).select_from(VideoProductionJobOrm).where(VideoProductionJobOrm.tenant_id == tenant)
-            jobs_before = db.scalar(job_count)
-            video_schedule_tasks.prepare_video_agent_run.run(run_id)
-            db.expire_all()
-            run = db.get(AgentRunOrm, run_id)
-            assert (run.status, run.error_code) == ("failed", "VIDEO_MATERIAL_REVIEW_REQUIRED")
-            assert execution.batch_id is None and execution.project_id is None
-            assert db.scalar(job_count) == jobs_before
-            assert db.scalar(select(func.count()).select_from(PublicationTargetOrm)) == 0
-            assert len(collections.downloads) == 1
-            return
         assert bundle["year"] == int(date) and bundle["place"] == "Paris" and "subject" not in bundle
         subtitle_count = len(commands)
         _run_video(factory, tenant, run_id)
@@ -233,10 +188,10 @@ def test_rules_reject_partial_or_mixed_profiles_and_incompatible_sources():
             materials.SelectionPolicy.model_validate({**base, "rules": rules})
     assert not materials.supports_material_type("wikimedia_commons", "catalogued_object")
     assert materials.supports_material_type("wikimedia_commons", "archival_photo")
-    assert materials.supports_material_type("the_met", "catalogued_object")
+    assert not materials.supports_material_type("the_met", "catalogued_object")
 
 
-def test_retired_builtin_cleveland_cannot_search_and_keeps_saved_history(state, monkeypatch):
+def test_retired_builtin_cleveland_cannot_search_and_keeps_saved_history(state):
     from importlib.util import find_spec
 
     db, tenant, _, material, _ = state
@@ -252,16 +207,9 @@ def test_retired_builtin_cleveland_cannot_search_and_keeps_saved_history(state, 
     db.add(channel)
     db.commit()
 
-    source = {"providers": ["cleveland_art"], "queries": ["sculpture"], "rules": OBJECT_RULES}
-    config = {"materials": {"request_key": "retired-source-history", "source": source}}
-    with pytest.raises(MaterialValidationError) as rejected:
-        task(db, tenant, channel.id, config=config)
-    assert rejected.value.code == "MATERIAL_SCHEDULE_INVALID"
-    # Simulate a pre-existing source and a completed selection already visible to its owner.
-    saved = task(db, tenant, channel.id, config={"materials": {
-        **config["materials"], "source": {**source, "providers": ["the_met"]},
-    }})
-    saved.task_config_json = json.dumps(config)
+    # Keep an original subject receipt independently of the current source policy.
+    saved = task(db, tenant, channel.id, config={"materials": {"request_key": "retired-source-history",
+        "source": {"providers": ["the_met"], "queries": ["published holdings"]}}})
     past = materials.enqueue(db, saved.id, tenant, occurrence_key="before-retirement")
     past.status = "completed"
     snapshot = {"version": past.id, "provider": "cleveland_art", "subject": {"id": "cleveland_art:102"},
@@ -271,12 +219,6 @@ def test_retired_builtin_cleveland_cannot_search_and_keeps_saved_history(state, 
                                 edition_key="historical-edition", snapshot=snapshot))
     db.commit()
 
-    monkeypatch.setattr(materials, "open_catalogue", lambda *_: pytest.fail("Retired provider must never open"))
-    current = materials.enqueue(db, saved.id, tenant, occurrence_key="after-retirement")
-    db.commit()
-    materials.process(db, current.id)
-    db.refresh(current)
-    assert (current.status, current.error_code) == ("failed", "MATERIAL_CATALOG_UNAVAILABLE")
     assert agent_internal.get_service_agent_run(past.id, tenant, db)["result"]["material_selection"] == snapshot
     assert db.get(MaterialSelectionOrm, past.id).snapshot == snapshot
     assert db.scalar(select(func.count()).select_from(MaterialSelectionOrm)) == 1

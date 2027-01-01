@@ -160,6 +160,10 @@ def resume_agent_task(session: Session, *, tenant_id: str, task_id: str) -> Agen
     config = json.loads(row.task_config_json or "{}")
     require_current_writer(config)
     require_current_editorial(config)
+    if materials := config.get("materials"):
+        from postbridge.services.material_selections import require_current_object_source
+
+        require_current_object_source(materials.get("source"))
     row.status = "active"
     if row.mode == "video_autopilot":
         from postbridge.services.video_schedules import VideoTaskConfig, next_production_at

@@ -166,7 +166,7 @@ class ActiveOccurrence:
 
     def claim(self, *, timestamp=None):
         from postbridge.services.material_selections import (
-            SOURCE_GRAPH, SelectionPolicy, _policy_revision, _ready, validate_buffer_probes,
+            SOURCE_GRAPH, SelectionPolicy, _policy_revision, _ready, retired_object_policy, validate_buffer_probes,
         )
         from postbridge.services.material_stock import active_refill
         from postbridge.services.ready_release_refill import configured_source
@@ -199,7 +199,7 @@ class ActiveOccurrence:
             self.close(owner, state, "MATERIAL_PROBE_STALE", stamp)
             return None
         config = json.loads(task.task_config_json or "{}").get("materials", {}).get("source")
-        if not config or task.mode != "topic_scout":
+        if not config or retired_object_policy(config) or task.mode != "topic_scout":
             self.close(owner, state, "MATERIAL_PROBE_STALE", stamp)
             return False
         policy = SelectionPolicy.model_validate(config)
@@ -255,7 +255,7 @@ class ActiveOccurrence:
                 self.write(owner, {**state, "status": "closed", "result": code})
 
     def validate(self, task, consumer, owner, state, stamp):
-        from postbridge.services.material_selections import SOURCE_GRAPH, _policy_revision
+        from postbridge.services.material_selections import SOURCE_GRAPH, _policy_revision, retired_object_policy
         from postbridge.services.ready_release_refill import configured_source
 
         if not owner or state.get("status") != "active":
@@ -267,7 +267,7 @@ class ActiveOccurrence:
                 or state["source_actor_id"] != task.created_by):
             raise OccurrenceStopped()
         config = json.loads(task.task_config_json).get("materials", {}).get("source")
-        if not config or state["source_revision"] != _policy_revision(config):
+        if not config or retired_object_policy(config) or state["source_revision"] != _policy_revision(config):
             raise OccurrenceStopped()
         if self.consumer_id:
             occurrence = state["occurrence"]

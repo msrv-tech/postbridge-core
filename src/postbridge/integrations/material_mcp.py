@@ -16,7 +16,7 @@ from pydantic import ValidationError
 
 from postbridge.config import get_settings
 from postbridge.integrations.material_catalog import (
-    CatalogError, CatalogItemRejected, CatalogueDate, CatalogueSubject, MaterialRecord,
+    CatalogError, CatalogueDate, MaterialRecord,
 )
 from postbridge.integrations.open_material_http import MAX_IMAGE_BYTES, MAX_METADATA_BYTES
 
@@ -142,6 +142,8 @@ def _candidate_records(source, candidate, scope, rejected):
         dating = CatalogueDate.model_validate({key: value for key, value in date.items() if key != "evidence"})
         archive = scope.material_type == "archival_photo"
         generic = scope.material_type == "verified"
+        if not (archive or generic):
+            raise ValueError("Choose a supported material policy")
         if generic and len({fact["kind"] for fact in candidate["facts"]}) != len(candidate["facts"]):
             raise ValueError("Verified facts must be unambiguous")
         if archive:
@@ -150,9 +152,6 @@ def _candidate_records(source, candidate, scope, rejected):
                     or int(exact_year[1]) != dating.start_year or dating.start_year != dating.end_year
                     or dating.precision != "exact"):
                 raise ValueError("An archival record needs verified place and exact CE year")
-        subject = None if archive or generic else CatalogueSubject(
-            id=record_ref, record_url=candidate["record_url"], fact_source_url=candidate["record_url"],
-            title=candidate["title"], creator=candidate["creator"], object_type=candidate["object_type"], date=dating)
     except (ValueError, ValidationError):
         rejected("MATERIAL_FACTS_UNVERIFIED")
         return
@@ -168,7 +167,7 @@ def _candidate_records(source, candidate, scope, rejected):
             record = MaterialRecord(reference=file_ref, record_url=candidate["record_url"], image_url=file["image_url"],
                 title=candidate["title"], creator=candidate["creator"], credit=file["credit"], license=file["license_url"],
                 year=dating.start_year if archive else None, place=place["label"] if place else None,
-                catalog_date=dating.text, subject=subject, origin_url=candidate["record_url"],
+                catalog_date=dating.text, origin_url=candidate["record_url"],
                 rights_evidence=file["rights_evidence"]["url"][:240],
                 verified_evidence={"record_id": record_id, "file_id": file["file_id"], "record_ref": record_ref,
                     "date": date, "place": place, "facts": candidate["facts"], "rights": file["rights_evidence"],

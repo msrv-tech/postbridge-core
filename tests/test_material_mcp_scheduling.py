@@ -23,7 +23,6 @@ from postbridge.models.ready_release import ReadyReleaseBufferOrm, ReadyReleaseO
 from postbridge.services import material_selections as materials, ready_release_buffer as buffer
 from postbridge.services.video_auto_publication import schedule_bridges
 from postbridge.workers import ready_release_tasks, video_tasks
-from tests.test_editorial_material_rules import OBJECT_RULES
 from tests.test_material_selections import Catalogue, setup_catalogue, task, video_config
 from tests.test_ready_release_buffer import ready_database  # noqa: F401
 from tests.test_video_autopilot import auto  # noqa: F401
@@ -33,6 +32,9 @@ from tests.test_video_publication import publication  # noqa: F401
 from tests.test_video_studio import error, state  # noqa: F401
 
 EXAMPLES = json.loads((Path(__file__).parent / "fixtures/material_mcp_wire_r2.json").read_text())
+VERIFIED_OBJECT_RULES = {"version": "material_rules.v2",
+    "required_facts": ["record.identity", "title", "object_type", "date.text"], "date_precision": ["range"],
+    "group_by": ["record.identity"], "repeat_key": ["record.identity"]}
 
 
 @pytest.fixture
@@ -58,10 +60,11 @@ def ordinary(ready_database, hosted):
 def _source(db, tenant, channel, profile, **updates):
     example = EXAMPLES[f"synthetic-{profile}"]
     source_id = example["readback"]["source_id"]
-    descriptor = example["context_response"]["source_descriptor"]
+    descriptor = deepcopy(example["context_response"]["source_descriptor"])
     settings = {"providers": [source_id], "mcp_sources": {source_id: descriptor}, "queries": ["published holdings"]}
     if profile == "objects":
-        settings.update(rules=OBJECT_RULES)
+        descriptor["verified_fact_fields"] = VERIFIED_OBJECT_RULES["required_facts"]
+        settings.update(rules=VERIFIED_OBJECT_RULES, min_frames=1, max_frames=1)
     else:
         settings.update(places=["Example City"], year_from=1900, year_to=1940, min_frames=2, max_frames=2)
     settings.update(updates)
@@ -103,8 +106,10 @@ class Bridge:
         assert request.headers["X-Core-Event-Token"] == "fixture-event"
         body = json.loads(request.content)
         if request.url.path.endswith("/authorize-material-run"):
-            self.membership.append(body["actor_id"])
-            return httpx.Response(403 if body["actor_id"] in self.revoked else 200)
+            allowed = body["actor_id"] not in self.revoked
+            if "stock_source" not in body:
+                self.membership.append(body["actor_id"])
+            return httpx.Response(200 if allowed else 403, json={"authorized": allowed, "source_authorized": allowed})
         assert request.url.path.startswith("/internal/agent/material-source-probes/")
         id = request.url.path.rsplit("/", 1)[-1]
         assert wire.schema_validator("Probe").is_valid(body)
@@ -164,7 +169,8 @@ def test_same_committed_object_is_read_back_with_pinned_query_and_reused_for_two
     run = db.get(AgentRunOrm, run_id)
     assert (run.status, run.error_code) == ("completed", None)
     snapshot = db.get(MaterialSelectionOrm, run_id).snapshot
-    assert snapshot["subject"]["date"]["text"] == "ca. 1880–1895"
+    assert "subject" not in snapshot
+    assert snapshot["verified_materials"]["frame_facts"][0]["facts"]["date.text"] == "ca. 1880–1895"
     assert snapshot["frames"][0]["verified_evidence"]["rights"]["pointer"].endswith("/license")
     assert "asset_ref" not in json.dumps(snapshot)
     assert [body["op"] for _, body, _ in bridge.probes] == ["search", "asset"]
