@@ -30,25 +30,38 @@ def _post(path, payload, *, timeout):
 
 def prepare_in_window(session_factory, tenant_id, task_id):
     now = datetime.now(UTC)
+    from postbridge.services import managed_output_policy as policy_runtime
+
     with session_factory() as db:
         try:
-            context = managed_editorial_output.producer_context(db, tenant_id, task_id, now=now)
+            task = buffer._task(db, tenant_id, task_id, lock=False)
+            row, managed = managed_editorial_output._current(db, task)
+            if managed.policy:
+                request = policy_runtime.pin_preparation(db, tenant_id, task_id, now=now)
+                _, release_id = occurrence(db, tenant_id, task_id, utc(task.next_run_at).isoformat())
+                db.commit()
+                expected_decision = policy_runtime.DECISION
+            else:
+                context = managed_editorial_output.producer_context(db, tenant_id, task_id, now=now)
+                approval = context["producer"].get("standing_approval")
+                if not approval or datetime.fromisoformat(approval["scheduled_for"]) != datetime.fromisoformat(context["scheduled_for"]):
+                    return
+                _, release_id = occurrence(db, tenant_id, task_id, context["scheduled_for"])
+                slot = db.get(ReadyReleaseOrm, release_id)
+                if (not slot or slot.policy_hash != context["policy_hash"] or slot.status not in {"preparing", "ready"}
+                        or (slot.material.get(managed_editorial_output.KEY)
+                            and not slot.issue["production_receipt"].get("producer_artifact_sha256"))):
+                    return
+                request = {key: context[key] for key in ("tenant_id", "task_id", "scheduled_for", "policy_hash")}
+                request["purpose"] = "scheduled"
+                expected_decision = "standing_approved"
         except PostbridgeError:
             return
-        approval = context["producer"].get("standing_approval")
-        if not approval or datetime.fromisoformat(approval["scheduled_for"]) != datetime.fromisoformat(context["scheduled_for"]):
-            return
-        _, release_id = occurrence(db, tenant_id, task_id, context["scheduled_for"])
-        slot = db.get(ReadyReleaseOrm, release_id)
-        if (not slot or slot.policy_hash != context["policy_hash"] or slot.status not in {"preparing", "ready"}
-                or (slot.material.get(managed_editorial_output.KEY)
-                    and not slot.issue["production_receipt"].get("producer_artifact_sha256"))):
-            return
-    request = {key: context[key] for key in ("tenant_id", "task_id", "scheduled_for", "policy_hash")}
-    receipt = _post("/producer-preparations", {**request, "purpose": "scheduled"}, timeout=35)
+
+    receipt = _post("/producer-preparations", request, timeout=35)
     now = datetime.now(UTC)
     if not receipt or (receipt.get("state"), receipt.get("decision"), receipt.get("release_id"),
-                       receipt.get("run_id")) != ("ready", "standing_approved", release_id, release_id):
+                       receipt.get("run_id")) != ("ready", expected_decision, release_id, release_id):
         return
     with session_factory() as db:
         # The ordinary refill poll remains active until this acknowledgement is durable.
@@ -58,11 +71,17 @@ def prepare_in_window(session_factory, tenant_id, task_id):
         except PostbridgeError:
             return
         slot = db.get(ReadyReleaseOrm, release_id, populate_existing=True)
-        due = datetime.fromisoformat(context["scheduled_for"])
-        if (utc(task.next_run_at) != due or now >= due or buffer._policy(task, row) != context["policy_hash"]
-                or not slot or slot.status != "ready" or slot.policy_hash != context["policy_hash"]
-                or slot.issue.get("decision") != "standing_approved"):
+        due = datetime.fromisoformat(request["scheduled_for"])
+        if (utc(task.next_run_at) != due or now >= due or buffer._policy(task, row) != request["policy_hash"]
+                or not slot or slot.status != "ready" or slot.policy_hash != request["policy_hash"]
+                or slot.issue.get("decision") != expected_decision):
             return
+        if expected_decision == policy_runtime.DECISION:
+            saved = slot.issue["production_receipt"]
+            proof = saved["policy_preparation"]
+            if any(receipt.get(key) != proof[key] for key in ("proof_id", "proof_sha256")) or (
+                    receipt.get("content_item_id") != saved["content_item_id"]):
+                return
         slot.issue = {**slot.issue, "producer_acknowledged": True}
         row.next_refill_at = due
         db.commit()
@@ -74,3 +93,20 @@ def authorize_delivery(task, item, snapshot):
         "policy_hash": item.policy_hash, "release_id": item.id}, timeout=4)
     if result != {"approved": True, "release_id": item.id, "policy_hash": item.policy_hash}:
         raise buffer._error("CONSENT_REQUIRED", "The managed producer or approved output is no longer authorized")
+
+
+def authorize_policy_slot(task, item, snapshot):
+    from pydantic import ValidationError
+
+    from postbridge.services.managed_output_policy import admission_request
+    from postbridge.services.managed_policy_contract import SlotAdmission
+
+    request = admission_request(task, item, snapshot)
+    result = _post("/producer-admission", request.model_dump(mode="json", exclude_none=True), timeout=4)
+    try:
+        receipt = SlotAdmission.model_validate(result)
+    except ValidationError:
+        raise buffer._error("CONSENT_REQUIRED", "The managed output is unavailable for this slot") from None
+    if receipt.model_dump(mode="json", exclude={"approved"}, exclude_none=True) != request.model_dump(
+            mode="json", exclude_none=True):
+        raise buffer._error("CONSENT_REQUIRED", "The managed output slot admission does not match")

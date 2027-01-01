@@ -88,6 +88,27 @@ def _scope(db, task, body):
         "scheduled_for": slot_time, "policy_hash": buffer._policy(task, row),
         "content_item_id": content.id, "draft_hash": stock.draft_hash(content), "topic_sha256": digest,
     }
+    if policy.policy:
+        from postbridge.models.ready_release import ReadyReleaseOrm
+        from postbridge.services import managed_output_policy
+        from postbridge.services.managed_policy_contract import ProofRead
+
+        consent, approved = managed_output_policy.current(db, task, row, now=now)
+        _, release_id = stock.occurrence(db, task.tenant_id, task.id, slot_time)
+        occurrence = db.get(ReadyReleaseOrm, release_id, populate_existing=True)
+        binding = occurrence.issue.get("policy_index") if occurrence and occurrence.policy_hash == scope["policy_hash"] else None
+        if body.op == "preview" and not binding:
+            return scope, history, topic
+        if (not binding or binding["content_item_id"] != content.id or binding["draft_hash"] != scope["draft_hash"]
+                or binding["preparation"]["consent_id"] != str(consent.consent_id)
+                or binding["preparation"]["policy_revision"] != consent.policy_revision):
+            raise buffer._error("CONSENT_REQUIRED", "A current producer proof must authorize this topic index")
+        limits = approved["limits"]
+        scope["policy_metered"] = limits["max_metered_actions_per_slot"] == 1 and limits["hard_max_gt_per_slot"] is None
+        scope["producer_policy"] = ProofRead(tenant_id=task.tenant_id, task_id=task.id,
+            scheduled_for=due, policy_hash=scope["policy_hash"], consent_id=consent.consent_id,
+            policy_revision=consent.policy_revision, release_id=release_id,
+            proof_id=binding["preparation"]["proof_id"], proof_sha256=binding["preparation"]["proof_sha256"]).model_dump(mode="json")
     return scope, history, topic
 
 
@@ -178,6 +199,8 @@ def execute(db, tenant, task_id, body, *, expected_standing=None):
     elif plan is None or body.op == "read":
         return _response(decision, digest)
     else:
+        if scope.get("policy_metered") is False:
+            return _response(decision, digest, code="MATERIAL_TOPIC_INDEX_BUDGET_DENIED")
         model, texts = plan
         digests = _select_managed_digests(texts, model, len(texts))
         if len(digests) != len(texts) or not digests:

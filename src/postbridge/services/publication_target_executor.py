@@ -484,13 +484,24 @@ class PublicationTargetExecutor:
         from postbridge.services.video_delivery_state import DeliveryPending, VideoDeliveryContext
         receipt = None
         if not video_approval:
+            authorize = None
             try:
-                if prepared_media is None:
+                if editorial_media_approval:
+                    from postbridge.services.managed_output_policy import authorize_dispatch
+
+                    try:
+                        authorize = authorize_dispatch(self.session, target, content, text_attempt_id)
+                    except PostbridgeError as exc:
+                        pre_dispatch_failed(exc)
+                        raise
+                if authorize:
+                    begin_text_dispatch(self.session, target_id, text_attempt_id, authorize=authorize)
+                elif prepared_media is None:
                     begin_text_dispatch(self.session, target_id, text_attempt_id)
                 else:
                     begin_text_dispatch(self.session, target_id, text_attempt_id, prepared_media=prepared_media)
             except PostbridgeError as exc:
-                if manages_prepared_media:
+                if manages_prepared_media or authorize:
                     pre_dispatch_failed(exc)
                 raise
             if target.platform == "facebook" and post.article_media is not None:

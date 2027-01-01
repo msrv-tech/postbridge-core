@@ -5,7 +5,7 @@ from hashlib import sha256
 from types import SimpleNamespace
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 from typing import Literal
 
@@ -13,7 +13,8 @@ from postbridge.domain.models import PostPayload
 from postbridge.integrations.media_download import media_urls, read_article_media
 from postbridge.models.domain import AgentRunOrm, ContentItemOrm, PublicationPlanOrm
 from postbridge.models.ready_release import ReadyReleaseOrm
-from postbridge.services import editorial_media, ready_release_buffer as buffer
+from postbridge.services import editorial_media, managed_output_policy as policy_runtime, ready_release_buffer as buffer
+from postbridge.services.managed_policy_contract import StageProof
 from postbridge.services.postbridge_workspace_content import SOURCE_TYPE, _load_extra
 from postbridge.services.video_publication import fingerprint
 from postbridge.services.video_schedules import utc
@@ -30,6 +31,13 @@ class ManagedOutputPreparation(BaseModel):
     scheduled_for: AwareDatetime
     expected_policy_hash: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     producer_artifact_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    policy_preparation: StageProof | None = None
+
+    @model_validator(mode="after")
+    def exclusive_approvals(self):
+        if self.policy_preparation and (self.producer_artifact_sha256 or not self.expected_policy_hash):
+            raise ValueError("Choose exactly one producer authorization and its current policy")
+        return self
 
 
 def _current(db, task, item=None):
@@ -132,16 +140,20 @@ def is_preparation(db, task_id, release_id):
 def _response(item):
     issue = item.issue or {}
     state = "awaiting_review" if item.status == "preparing" else item.status
-    return {"run_id": item.id, "release_id": item.id, "state": state,
-            "review_hash": issue["review_hash"], "decision": issue.get("decision"),
-            "output_set": issue["candidate"]["managed_output"], "content_item_id": issue["candidate"]["content_item_id"]}
+    response = {"run_id": item.id, "release_id": item.id, "state": state,
+                "review_hash": issue["review_hash"], "decision": issue.get("decision"),
+                "output_set": issue["candidate"]["managed_output"], "content_item_id": issue["candidate"]["content_item_id"]}
+    if issue.get("decision") == policy_runtime.DECISION:
+        proof = issue["production_receipt"]["policy_preparation"]
+        response.update(proof_id=proof["proof_id"], proof_sha256=proof["proof_sha256"])
+    return response
 
 
 def producer_context(db, tenant, task_id, *, now=None):
     task = buffer._task(db, tenant, task_id, lock=False)
     row, policy = _current(db, task)
-    if not policy.producer:
-        raise buffer._error("CONSENT_REQUIRED", "No managed producer is approved for the schedule")
+    if not policy.producer or policy.policy:
+        raise buffer._error("CONSENT_REQUIRED", "No exact-review managed producer is approved for the schedule")
     due = utc(task.next_run_at)
     now = now or datetime.now(UTC)
     if not due - timedelta(minutes=row.settings["lead_minutes"]) <= now < due:
@@ -169,11 +181,15 @@ def _stage_context(db, tenant, task_id, body, *, now, lock):
     candidate = {"kind": "editorial", KEY: True, "content_item_id": str(body.content_item_id),
                  "artifact_id": str(body.artifact_id), "release_id": slot_id}
     if body.producer_artifact_sha256 is not None:
-        approval = policy.producer.standing_approval if policy.producer else None
+        approval = getattr(policy.producer, "standing_approval", None)
         if (body.expected_policy_hash is None or approval is None
                 or approval.scheduled_for != requested or approval.artifact_sha256 != body.producer_artifact_sha256):
             raise buffer._error("CONSENT_REQUIRED", "Confirm the exact producer output and its rights")
         candidate["producer_artifact_sha256"] = body.producer_artifact_sha256
+    if policy.policy and not body.policy_preparation:
+        raise buffer._error("CONSENT_REQUIRED", "Stage this occurrence through its verified producer proof")
+    if body.policy_preparation:
+        candidate["policy_preparation"] = body.policy_preparation.model_dump(mode="json")
     item = db.get(ReadyReleaseOrm, slot_id, populate_existing=True)
     if item is not None and item.policy_hash != buffer._policy(task, row):
         raise buffer._error("POLICY_CHANGED", "The preparation has another policy")
@@ -187,7 +203,7 @@ def _stage_context(db, tenant, task_id, body, *, now, lock):
     return task, row, policy, slot_id, item, candidate
 
 
-def _index_standing_output(db, tenant, task_id, body, now):
+def _index_standing_output(db, tenant, task_id, body, now, *, proof=None):
     from postbridge.services import managed_output_topic_index as index
     from postbridge.services.prepared_editorial_stock import draft_hash
     from postbridge.services.topic_novelty import exact_text_digest
@@ -201,6 +217,31 @@ def _index_standing_output(db, tenant, task_id, body, now):
     decision = history.compare(topic)["decision"]
     if decision == "repeat":
         return
+    if proof:
+        frozen_input = SimpleNamespace(id=candidate["release_id"], task_id=task.id,
+            policy_hash=buffer._policy(task, row), material={"scheduled_for": window},
+            issue={"production_receipt": candidate, "policy_context": item.issue.get("policy_context") if item else None})
+        frozen = _snapshot(db, task, frozen_input, verify_frames=True)
+        scope = policy_runtime.check_proof(db, task, row, frozen_input, body, proof, frozen, now=now)
+        policy_runtime.reserve_origins(db, task, frozen_input, proof)
+        if decision == "pending" and (scope["limits"]["max_metered_actions_per_slot"] != 1
+                                     or scope["limits"]["hard_max_gt_per_slot"] is not None):
+            db.rollback()
+            raise buffer._error("TOPIC_INDEX_PENDING", "No bounded topic index action is authorized for this slot")
+        frozen_context = frozen_input.issue["policy_context"]
+        db.rollback()
+        task, row, policy, _, item, candidate = _stage_context(db, tenant, task_id, body, now=now, lock=True)
+        if not item or item.issue.get("policy_context") != frozen_context:
+            raise buffer._error("ISSUE_CHANGED", "The committed producer input changed before indexing")
+        content, _ = _draft(db, task, str(body.content_item_id))
+        if frozen["draft_hash"] != draft_hash(content):
+            raise buffer._error("ISSUE_CHANGED", "The verified draft changed before indexing")
+        index_binding = {"preparation": candidate["policy_preparation"], "content_item_id": content.id,
+                         "draft_hash": frozen["draft_hash"]}
+        if item.issue.get("policy_index") not in (None, index_binding):
+            raise buffer._error("ISSUE_CHANGED", "The occurrence already has another verified index binding")
+        item.issue = {**item.issue, "policy_index": index_binding}
+        db.commit()
 
     policy_hash = buffer._policy(task, row)
     expected_draft = draft_hash(content)
@@ -213,7 +254,8 @@ def _index_standing_output(db, tenant, task_id, body, now):
         frozen_input = SimpleNamespace(task_id=task.id, policy_hash=policy_hash,
             material={"scheduled_for": window}, issue={"production_receipt": candidate})
         frozen = _snapshot(db, task, frozen_input, verify_frames=True)
-        _assert_standing_output(db, frozen_input, policy, frozen)
+        if proof is None:
+            _assert_standing_output(db, frozen_input, policy, frozen)
         expected_draft = frozen["draft_hash"]
 
     request = index.ManagedTopicIndexRequest(actor_user_id=body.actor_user_id, content_item_id=body.content_item_id,
@@ -230,8 +272,11 @@ def _index_standing_output(db, tenant, task_id, body, now):
 def stage(db, tenant, task_id, body, *, now=None):
     from postbridge.services.prepared_editorial_stock import stage_or_observe
 
-    if body.producer_artifact_sha256 is not None:
-        _index_standing_output(db, tenant, task_id, body, now or datetime.now(UTC))
+    proof = None
+    if body.policy_preparation:
+        proof = policy_runtime.proof_read(db, tenant, task_id, body, now=now or datetime.now(UTC))
+    if body.producer_artifact_sha256 is not None or proof is not None:
+        _index_standing_output(db, tenant, task_id, body, now or datetime.now(UTC), proof=proof)
     # Recheck the window and exact standing scope under the ordinary stage lock.
     now = now or datetime.now(UTC)
     task, row, policy, slot_id, item, candidate = _stage_context(db, tenant, task_id, body, now=now, lock=True)
@@ -244,19 +289,28 @@ def stage(db, tenant, task_id, body, *, now=None):
         if not item or item.status != "preparing" or item.issue["production_receipt"] != {"kind": "editorial"}:
             raise buffer._error("ISSUE_CHANGED", "The slot already has a preparation")
         item.material = {**item.material, KEY: True}
-        item.issue = {"production_receipt": candidate}
+        metadata = {key: item.issue[key] for key in ("policy_context", "policy_index", "policy_input_arguments_sha256",
+                    "policy_material_selection_id") if proof and key in item.issue}
+        item.issue = {**metadata, "production_receipt": candidate}
         frozen = _snapshot(db, task, item, verify_frames=True)
         item.material = {**item.material, "asset_ids": [entry["asset_id"] for entry in frozen[KEY]]}
         item.issue = {**item.issue, "candidate": frozen, "review_hash": fingerprint(frozen)}
-        if body.producer_artifact_sha256 is None:
+        if body.producer_artifact_sha256 is None and proof is None:
             buffer._update_status(db, row, "READY_BUFFER_REVIEW_REQUIRED", stage="approval", attempts=0,
                                   slots_missing=1, now=now)
         else:
-            _assert_standing_output(db, item, policy, frozen)
+            origins = None
+            if proof:
+                policy_runtime.check_proof(db, task, row, item, body, proof, frozen, now=now)
+                origins = policy_runtime.reserve_origins(db, task, item, proof)
+            else:
+                _assert_standing_output(db, item, policy, frozen)
             _require_fresh(db, task, frozen)
             item.status = "ready"
             item.issue = {**item.issue, "snapshot": frozen, "hash": fingerprint(frozen),
-                          "decision": "standing_approved"}
+                          "decision": policy_runtime.DECISION if proof else "standing_approved"}
+            if origins is not None:
+                item.issue = {**item.issue, "policy_origins": origins}
             buffer._update_status(db, row, None, stage="approval", attempts=0, slots_missing=0, now=now)
     return _response(item)
 
@@ -332,7 +386,7 @@ def resolve_review(db, tenant, task_id, release_id, body):
 
 
 def _assert_standing_output(db, item, policy, snapshot):
-    approval = policy.producer.standing_approval if policy.producer else None
+    approval = getattr(policy.producer, "standing_approval", None)
     content = db.get(ContentItemOrm, snapshot["content_item_id"])
     if (approval is None or approval.scheduled_for != datetime.fromisoformat(item.material["scheduled_for"])
             or item.issue["production_receipt"].get("producer_artifact_sha256") != approval.artifact_sha256
@@ -345,7 +399,7 @@ def _assert_standing_output(db, item, policy, snapshot):
 def approved_snapshot(db, task, receipt, material, *, dispatch=False):
     item = _find(db, task, receipt["release_id"])
     decision = item.issue.get("decision")
-    if item.material != material or item.issue["production_receipt"] != receipt or decision not in {"approved", "standing_approved"}:
+    if item.material != material or item.issue["production_receipt"] != receipt or decision not in {"approved", "standing_approved", policy_runtime.DECISION}:
         raise buffer._error("ISSUE_CHANGED", "This exact output needs owner review")
     snapshot = _snapshot(db, task, item, allow_plan=dispatch)
     if fingerprint(snapshot) != item.issue["review_hash"]:
@@ -356,6 +410,13 @@ def approved_snapshot(db, task, receipt, material, *, dispatch=False):
         _, policy = _current(db, task, item)
         _assert_standing_output(db, item, policy, snapshot)
         authorize_delivery(task, item, snapshot)
+    if decision == policy_runtime.DECISION:
+        from postbridge.services.managed_producer_hosted import authorize_policy_slot
+
+        row, _ = _current(db, task, item)
+        policy_runtime.current(db, task, row)
+        if not dispatch:
+            authorize_policy_slot(task, item, snapshot)
     if not dispatch:
         _require_fresh(db, task, snapshot)
     return snapshot

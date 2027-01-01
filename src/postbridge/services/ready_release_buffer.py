@@ -14,6 +14,7 @@ from postbridge.config import get_settings
 from postbridge.domain.errors import PostbridgeError, ValidationError
 from postbridge.models.domain import AgentRunOrm, AgentTaskOrm, ChannelOrm, MediaAssetOrm, VideoAgentExecutionOrm
 from postbridge.models.ready_release import ReadyReleaseBufferOrm, ReadyReleaseOrm
+from postbridge.services.managed_policy_contract import PolicyProducer, RegisteredLocalRender, VerifiedMaterial
 from postbridge.services.video_publication import fingerprint
 
 
@@ -76,7 +77,11 @@ class ManagedOutputPolicy(BaseModel):
     disclosure_by_language: dict[str, Annotated[str, Field(
         min_length=1, max_length=120, pattern=r"^[^\r\n]+$")]] = Field(default_factory=dict)
 
-    producer: ManagedProducerScope | None = None
+    producer: ManagedProducerScope | PolicyProducer | None = None
+
+    @property
+    def policy(self):
+        return self.producer if isinstance(self.producer, (VerifiedMaterial, RegisteredLocalRender)) else None
 
     @field_validator("disclosure_by_language")
     @classmethod
@@ -95,7 +100,11 @@ class ManagedOutputPolicy(BaseModel):
     def ordered_limits(self):
         if self.min_images > self.max_images:
             raise ValueError("The minimum number of images exceeds the maximum")
-        approval = self.producer.standing_approval if self.producer else None
+        if self.policy and (self.max_images > 8 or
+                (self.policy.format == "native_photo" and (self.min_images, self.max_images) != (1, 1)) or
+                (self.policy.format == "native_album" and self.min_images < 2)):
+            raise ValueError("Choose the exact native image format and limits")
+        approval = self.producer.standing_approval if isinstance(self.producer, ManagedProducerScope) else None
         if approval:
             from postbridge.i18n.service import get_i18n
 
@@ -167,16 +176,24 @@ def configure(session: Session, tenant_id: str, task_id: str, settings: ReadyBuf
     row = session.get(ReadyReleaseBufferOrm, task.id)
     from postbridge.services.editorial_writer_transition import RECEIPT
 
-    payload = settings.model_dump(mode="json", exclude={"transition"})
-    if row and RECEIPT in row.settings:
-        payload[RECEIPT] = row.settings[RECEIPT]
+    payload = settings.model_dump(mode="json", by_alias=True, exclude={"transition"})
+    from postbridge.services.managed_output_policy import REVISION as POLICY_REVISION
+
+    if row:
+        for key in (RECEIPT, POLICY_REVISION):
+            if key in row.settings:
+                payload[key] = row.settings[key]
     if isinstance(settings, PreparedEditorialSettings):
         if settings.managed_output is None:
             payload.pop("managed_output")
         elif settings.managed_output.producer is None:
             payload["managed_output"].pop("producer")
-        elif settings.managed_output.producer.standing_approval is None:
-            payload["managed_output"]["producer"].pop("standing_approval")
+        else:
+            managed = settings.managed_output
+            if isinstance(managed.producer, ManagedProducerScope) and managed.producer.standing_approval is None:
+                payload["managed_output"]["producer"].pop("standing_approval")
+        if settings.managed_output and settings.managed_output.policy:
+            payload["managed_output"]["producer"].pop("policy_consent", None)
     if row and row.active and row.channel_id == task.channel_id and row.settings == payload:
         return
     if row is None:
@@ -216,7 +233,12 @@ def configure_by_owner(session, tenant_id, task_id, actor, settings):
     if settings is None:
         row = _buffer(session, task)
         if row:
+            from postbridge.services.managed_output_policy import KEY as POLICY_KEY
+
             row.active = False
+            if POLICY_KEY in row.settings:
+                row.settings = {key: value for key, value in row.settings.items() if key != POLICY_KEY}
+                row.policy_epoch = str(uuid4())
             session.flush()
     else:
         from postbridge.services import prepared_editorial_stock
@@ -232,6 +254,8 @@ def configure_by_owner(session, tenant_id, task_id, actor, settings):
         elif isinstance(settings, PreparedEditorialSettings):
             managed = settings.managed_output
             prepared_editorial_stock.validate_schedule(session, task, managed_output=managed)
+            if managed and managed.policy:
+                raise _error("CONSENT_REQUIRED", "Use the authenticated managed producer consent action")
             approval = managed.producer.standing_approval if managed and managed.producer else None
             if approval:
                 from postbridge.services.video_schedules import utc
@@ -271,11 +295,16 @@ def status(session: Session, tenant_id: str, task_id: str, *, include_outcome=Tr
         eligible = [item for item in eligible if matches_slot(item, scheduled_for(task))]
     from postbridge.services.editorial_writer_transition import RECEIPT
 
-    visible_settings = {key: value for key, value in row.settings.items() if key != RECEIPT}
+    from postbridge.services.managed_output_policy import KEY as POLICY_KEY, REVISION as POLICY_REVISION
+
+    visible_settings = {key: value for key, value in row.settings.items()
+                        if key not in {RECEIPT, POLICY_KEY, POLICY_REVISION}}
     result = {"enabled": True, "horizon": row.settings["horizon"], "settings": visible_settings, "materials_ready": len(eligible),
         "preparing": sum(item.status == "preparing" for item in eligible),
         "issues_ready": sum(item.status == "ready" for item in eligible),
         "last_shortage": row.last_shortage if task.status == "active" else None, "updated_at": row.updated_at}
+    if POLICY_KEY in row.settings:
+        result["policy_consent"] = row.settings[POLICY_KEY]["receipt"]
     if include_outcome and RECEIPT in row.settings:
         result[RECEIPT] = row.settings[RECEIPT]
     if row.settings.get("source_mode") == "prepared_editorial":

@@ -99,6 +99,10 @@ def _load_json_object(raw: str | None, default: Any) -> Any:
 
 def _agent_run_public_dict(row, session=None) -> dict[str, Any]:
     trace = _load_json_object(getattr(row, "trace_json", None), {})
+    if isinstance(trace, dict):
+        trace.pop("private_material_asset_binding", None)
+    if row.graph_name in {"managed_producer_owner_consent", "managed_producer_materialization"}:
+        trace = {}
     result_raw = getattr(row, "result_json", None)
     result = _load_json_object(result_raw, {})
     if not result and isinstance(trace, dict):

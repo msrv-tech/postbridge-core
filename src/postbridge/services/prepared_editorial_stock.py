@@ -112,7 +112,7 @@ def stage_or_observe(db, task, row, now):
         return None
     if item.status == "ready":
         receipt = item.issue["production_receipt"]
-        if not receipt.get("producer_artifact_sha256") or item.issue.get("producer_acknowledged") is True:
+        if not (receipt.get("producer_artifact_sha256") or receipt.get("policy_preparation")) or item.issue.get("producer_acknowledged") is True:
             row.next_refill_at = due
         return None
     receipt = item.issue["production_receipt"]

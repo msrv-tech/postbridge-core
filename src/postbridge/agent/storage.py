@@ -1830,11 +1830,12 @@ def cleanup_agent_runtime(
     review_body_cutoff = now - timedelta(days=review_body_days)
     fingerprint_cutoff = now - timedelta(days=fingerprint_days)
 
-    # Video occurrences retain their production/billing provenance with the video project.
+    # Durable publication and billing receipts outlive diagnostic trace retention.
+    from postbridge.services.managed_output_policy import APPROVAL_GRAPH, MATERIAL_GRAPH
     from postbridge.services.material_selections import MATERIAL_GRAPHS
     from postbridge.services.reviewed_publication import ADAPT_GRAPH
 
-    protected = ("video_autopilot", ADAPT_GRAPH, *MATERIAL_GRAPHS)
+    protected = ("video_autopilot", ADAPT_GRAPH, APPROVAL_GRAPH, MATERIAL_GRAPH, *MATERIAL_GRAPHS)
     trace_runs_stmt = select(AgentRunOrm).where(AgentRunOrm.created_at < trace_cutoff, AgentRunOrm.graph_name.not_in(protected))
     runs_stmt = select(AgentRunOrm).where(AgentRunOrm.created_at < review_cutoff, AgentRunOrm.graph_name.not_in(protected))
     reviews_stmt = select(ReviewQueueItemOrm).where(ReviewQueueItemOrm.created_at < review_cutoff)

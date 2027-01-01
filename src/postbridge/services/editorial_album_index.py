@@ -48,6 +48,7 @@ def context(db, tenant, task_id, run_id, body):
     entries = context_entries(db, run_id, slot, batch)
     return {**{key: slot[key] for key in ("tenant_id", "task_id", "channel_id", "actor_id", "slot_at_ms", "policy_hash")},
             **({"managed_topic_index": True} if len(batch["digests"]) > MAX_ENTRIES else {}),
+            **({"producer_policy": slot["producer_policy"]} if slot.get("producer_policy") else {}),
             "run_id": run_id, "batch": {**{key: batch[key] for key in ("id", "model", "deadline_at_ms")},
                                        "entries": entries}}
 

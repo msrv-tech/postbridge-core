@@ -142,9 +142,15 @@ def _pick(work, policy, identity, deadline_ms, search, history, image_only, loca
                                  first=search.first, deadline=local_deadline, check_topic=check_topic, rejected=rejected)
 
     result = None
+    bindings = None
     try:
         if is_mcp(search.source):
-            result = choose(McpCatalogue(identity, deadline_ms, scope, reject))
+            catalogue = McpCatalogue(identity, deadline_ms, scope, reject)
+            result = choose(catalogue)
+            if result and policy.verified_rules and not work.consumer_id:
+                bindings = {record.reference: {"probe_id": catalogue.id, "deadline_at_ms": deadline_ms,
+                            "asset_ref": catalogue.records[record.reference][1]["asset_ref"]}
+                            for record, _, _, _ in result[2]}
         else:
             with materials.open_catalogue(search.source, scope, local_deadline) as catalogue:
                 result = choose(catalogue)
@@ -160,7 +166,7 @@ def _pick(work, policy, identity, deadline_ms, search, history, image_only, loca
         attempt["status"] = "topic_repeat"
     if not result and attempt["status"] == "insufficient" and FILE_REPEAT in rejected:
         attempt["status"] = FILE_REPEAT
-    return result, attempt
+    return result, attempt, bindings
 
 
 def _record_novelty(attempt, decision):
@@ -168,7 +174,7 @@ def _record_novelty(attempt, decision):
     attempt["topic_novelty"] = decision
 
 
-def _finalize(work, ordinal, identity, deadline_ms, search, result, attempt):
+def _finalize(work, ordinal, identity, deadline_ms, search, result, attempt, bindings):
     db = work.db
     _, _, _, state, _ = work.current(lock=False)
     _authorize(*work.actors(state))
@@ -217,6 +223,8 @@ def _finalize(work, ordinal, identity, deadline_ms, search, result, attempt):
         materials._finish(run)
         trace = json.loads(run.trace_json or "{}")
         outcome = {"result": {"catalogue_attempts": attempts, "material_selection": snapshot, "topic_novelty": decision}}
+        if bindings:
+            outcome["private_material_asset_binding"] = bindings
         if not consumer:
             if not search.first and len(queries) == 1:
                 snapshot["source_search"] = {"query": queries[0], "actor_id": task.created_by}
@@ -289,8 +297,8 @@ def _run(work):
             limit = min(overall_deadline, monotonic() + 30)
             if not work.consumer_id and not is_mcp(search.source):
                 limit = provider_deadlines.setdefault((search.source, search.phase), limit)
-            result, attempt = _pick(work, policy, identity, deadline_ms, search, history, image_only, limit)
-            if result and _finalize(work, ordinal, identity, deadline_ms, search, result, attempt):
+            result, attempt, bindings = _pick(work, policy, identity, deadline_ms, search, history, image_only, limit)
+            if result and _finalize(work, ordinal, identity, deadline_ms, search, result, attempt, bindings):
                 return
             if attempt["status"] == SOURCE_OVERLOADED:
                 _authorize(*actors)

@@ -80,7 +80,7 @@ def retry_is_proven_safe(session, target):
     return text_delivery_state(session, target.id).get("outcome") in SAFE_OUTCOMES
 
 
-def begin_text_dispatch(session, target_id, attempt_id, *, prepared_media: tuple[str, str] | None = None):
+def begin_text_dispatch(session, target_id, attempt_id, *, prepared_media: tuple[str, str] | None = None, authorize=None):
     if prepared_media is not None:
         from postbridge.services.publication_media_lifecycle import lock_publication_media_scope, start_provider_media_lease
 
@@ -94,6 +94,12 @@ def begin_text_dispatch(session, target_id, attempt_id, *, prepared_media: tuple
         session.rollback()
         raise ValidationError(code="VALIDATION_PUBLICATION_CLAIM_LOST",
                               message="Publication claim changed before dispatch", details={"target_id": target_id})
+    if authorize is not None:
+        try:
+            authorize(session, target)
+        except Exception:
+            session.rollback()
+            raise
     if prepared_media is not None:
         if target.tenant_id != tenant_id:
             session.rollback()
@@ -201,7 +207,14 @@ def _assert_buffered_editorial_retry(session, target):
     release_id = snapshot.get("ready_release_id")
     if not release_id:
         return
+    from postbridge.models.ready_release import ReadyReleaseOrm
     from postbridge.services.ready_release_buffer import permits_editorial_delivery
+
+    release = session.get(ReadyReleaseOrm, release_id, populate_existing=True)
+    if release and (release.issue or {}).get("policy_dispatch_attempt"):
+        raise ValidationError(code="VALIDATION_PUBLICATION_RECONCILIATION_REQUIRED",
+                              message="The approved occurrence is already bound to a publication attempt",
+                              details={"target_id": target.id})
     task = session.get(AgentTaskOrm, snapshot.get("task_id"))
     if (target.retry_count or target.external_post_id or not task or task.tenant_id != target.tenant_id
             or task.status != "active"
