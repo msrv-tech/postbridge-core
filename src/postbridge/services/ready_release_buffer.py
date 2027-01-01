@@ -193,7 +193,10 @@ def configure(session: Session, tenant_id: str, task_id: str, settings: ReadyBuf
             if isinstance(managed.producer, ManagedProducerScope) and managed.producer.standing_approval is None:
                 payload["managed_output"]["producer"].pop("standing_approval")
         if settings.managed_output and settings.managed_output.policy:
-            payload["managed_output"]["producer"].pop("policy_consent", None)
+            producer = payload["managed_output"]["producer"]
+            producer.pop("policy_consent", None)
+            if producer.get("recurring_input_source") is None:
+                producer.pop("recurring_input_source", None)
     if row and row.active and row.channel_id == task.channel_id and row.settings == payload:
         return
     if row is None:

@@ -289,8 +289,10 @@ def stage(db, tenant, task_id, body, *, now=None):
         if not item or item.status != "preparing" or item.issue["production_receipt"] != {"kind": "editorial"}:
             raise buffer._error("ISSUE_CHANGED", "The slot already has a preparation")
         item.material = {**item.material, KEY: True}
+        from postbridge.services.managed_recurring_input import STATE as RECURRING_INPUT_STATE
+
         metadata = {key: item.issue[key] for key in ("policy_context", "policy_index", "policy_input_arguments_sha256",
-                    "policy_material_selection_id") if proof and key in item.issue}
+                    "policy_material_selection_id", RECURRING_INPUT_STATE) if proof and key in item.issue}
         item.issue = {**metadata, "production_receipt": candidate}
         frozen = _snapshot(db, task, item, verify_frames=True)
         item.material = {**item.material, "asset_ids": [entry["asset_id"] for entry in frozen[KEY]]}

@@ -16,7 +16,7 @@ from postbridge.domain.errors import PostbridgeError, ValidationError
 from postbridge.services.ready_release_buffer import PreparedEditorialSettings, PreparedVideoSettings, ReadyBufferSettings, SourceProbe, configure_by_owner, status
 from postbridge.services.ready_release_handoff import approve_video_claim, read_video_claim
 from postbridge.services.prepared_video_stock import StockReview, read_review, resolve_review
-from postbridge.services import managed_editorial_output, managed_output_policy, ready_release_buffer
+from postbridge.services import managed_editorial_output, managed_output_policy, managed_recurring_input, ready_release_buffer
 from postbridge.services.managed_policy_contract import ApprovalChange, ContextRead, Materialization, OwnerReceiptRead, ScopeBinding
 from postbridge.services.managed_output_topic_index import ManagedTopicIndexRequest
 
@@ -101,6 +101,17 @@ def read_ready_policy_context(task_id: UUID, body: ContextRead, request: Request
                               session: Session = Depends(get_db_session)):
     try:
         result = managed_output_policy.read_context(session, tenant_id, str(task_id), body)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    except PostbridgeError as exc:
+        return _failure(request, exc, claim=True)
+
+
+@router.post(PATH + "/producer-inputs/{claim_id}/context", include_in_schema=False)
+def read_ready_recurring_context(task_id: UUID, claim_id: UUID, body: managed_recurring_input.ContextRequest, request: Request,
+                                 tenant_id: str = Depends(_authenticated_service_tenant),
+                                 session: Session = Depends(get_db_session)):
+    try:
+        result = managed_recurring_input.read_context(session, tenant_id, str(task_id), claim_id, body)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
     except PostbridgeError as exc:
         return _failure(request, exc, claim=True)

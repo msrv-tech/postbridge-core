@@ -77,7 +77,7 @@ def _scope(db, task, settings, authority, *, lock):
         _require(producer.format == "native_album")
     producer_data = producer.model_dump(mode="json", exclude={"policy_consent"}, by_alias=True, exclude_none=True)
     producer_data["languages"] = languages
-    if isinstance(producer, wire.RegisteredLocalRender):
+    if isinstance(producer, wire.RegisteredLocalRender) and not producer.recurring_input_source:
         _require(producer.input_inventory, "CONSENT_REQUIRED", "Choose a reviewed producer input inventory")
         arguments = set()
         for item, public in zip(producer.input_inventory, producer_data["input_inventory"], strict=True):
@@ -248,6 +248,7 @@ def materialize(db, tenant, task_id, body):
     _require(slot and slot.task_id == task_id and slot.status == "preparing" and slot.policy_hash == body.policy_hash
              and slot.issue["production_receipt"] == {"kind": "editorial"}, "ISSUE_CHANGED")
     frozen = _bound_context(slot)
+    _require(not frozen.recurring_input or datetime.now(UTC) < frozen.recurring_input.valid_until, "DEADLINE_MISSED")
     _require(_input_digest(frozen) == body.input_sha256 and frozen.output_copy == body.output_copy,
              "ISSUE_CHANGED", "The materialization is outside the committed producer input")
     ids = list(map(str, body.ordered_asset_ids))
@@ -285,6 +286,7 @@ def materialize(db, tenant, task_id, body):
     slot = db.get(ReadyReleaseOrm, release_id, populate_existing=True, with_for_update=True)
     _require(current_release == release_id and slot and slot.status == "preparing" and slot.policy_hash == body.policy_hash
              and slot.issue["production_receipt"] == {"kind": "editorial"} and _bound_context(slot) == frozen, "ISSUE_CHANGED")
+    _require(not frozen.recurring_input or datetime.now(UTC) < frozen.recurring_input.valid_until, "DEADLINE_MISSED")
     for asset_id, key, size, mime in sorted(stored):
         asset = db.get(MediaAssetOrm, asset_id, populate_existing=True, with_for_update=True)
         _require(asset and (asset.tenant_id, asset.object_key, asset.byte_size, asset.content_type) ==
@@ -352,6 +354,7 @@ def check_proof(db, task, row, item, body, proof, snapshot, *, now):
     materialized = _receipt(db, task, claim_id, MATERIAL_GRAPH)
     stored = (materialized or {}).get("binding") or {}
     context = _bound_context(item)
+    _require(not context.recurring_input or now < context.recurring_input.valid_until, "DEADLINE_MISSED")
     _require(proof.input_sha256 == _input_digest(context) == stored.get("input_sha256")
              and proof.context_binding_sha256 == fingerprint(context.model_dump(mode="json", by_alias=True, exclude_none=True)),
              "ISSUE_CHANGED", "The proof belongs to another occurrence input")
@@ -431,6 +434,8 @@ def _dispatch_scope(db, task, row, item, target, request, *, now, lock):
     from postbridge.services.publication_delivery_state import text_delivery_state
 
     snapshot = item.issue["snapshot"]
+    recurring = _bound_context(item).recurring_input
+    _require(not recurring or now < recurring.valid_until, "DEADLINE_MISSED")
     receipt, _ = current(db, task, row, now=now, lock=lock)
     state = text_delivery_state(db, target.id)
     plan = db.get(PublicationPlanOrm, target.publication_plan_id, populate_existing=True, with_for_update=lock)
@@ -541,6 +546,7 @@ def read_context(db, tenant, task_id, body, *, now=None):
              and [binding.model_dump(mode="json") for binding in frozen.authority_bindings] == scope["authority_bindings"]
              and (frozen.min_images, frozen.max_images) == (scope["min_images"], scope["max_images"])
              and frozen.valid_until == consent.valid_until
+             and (not frozen.recurring_input or now < frozen.recurring_input.valid_until)
              and (body.bridge_id is None or body.bridge_id == frozen.bridge_id) and now < utc(frozen.deadline_at)
              and frozen.target_id is None and frozen.attempt_id is None and frozen.dispatch_state is None,
              "ISSUE_CHANGED", "The active producer scope differs from the committed occurrence")
@@ -569,43 +575,57 @@ def _bound_context(item):
 
 
 def _input_digest(context):
+    if context.recurring_input:
+        return context.recurring_input.input_sha256
     return context.occurrence_input.input_sha256 if context.occurrence_input else None
 
 
-def pin_preparation(db, tenant, task_id, *, now):
+def _preparation_scope(db, tenant, task_id, *, now, lock=True):
     from postbridge.services.prepared_editorial_stock import occurrence
     from postbridge.services.video_schedules import next_run_at_from_cron
 
-    task = buffer._task(db, tenant, task_id, lock=True)
+    task = buffer._task(db, tenant, task_id, lock=lock)
     row = buffer._buffer(db, task)
-    consent, scope = current(db, task, row, now=now, lock=True)
+    consent, scope = current(db, task, row, now=now, lock=lock)
     _require(task.next_run_at is not None, "DEADLINE_MISSED")
     due = utc(task.next_run_at)
     policy_hash = buffer._policy(task, row)
     _, release_id = occurrence(db, tenant, task.id, due.isoformat())
-    item = db.get(ReadyReleaseOrm, release_id, populate_existing=True, with_for_update=True)
+    item = db.get(ReadyReleaseOrm, release_id, populate_existing=True, with_for_update=lock)
     _require(item and item.task_id == task_id and item.policy_hash == policy_hash
              and item.status in {"preparing", "ready"}, "PRODUCTION_PENDING", "No current producer occurrence")
-    if item.issue.get("policy_context"):
-        context = _bound_context(item)
-        return context.model_dump(mode="json", include=set(wire.PolicyPreparation.model_fields))
     request = wire.PolicyPreparation(purpose="scheduled_policy", tenant_id=tenant, task_id=task_id,
         scheduled_for=due, policy_hash=policy_hash, consent_id=consent.consent_id, policy_revision=consent.policy_revision)
     occurrence_context(db, task, row, request, now=now)
     deadline = next_run_at_from_cron(task.schedule_cron, base=due, timezone=task.timezone)
     _require(deadline is not None and now < utc(deadline), "DEADLINE_MISSED")
-    if scope["producer"]["kind"] == "registered_local_render":
+    return task, item, consent, scope, request, deadline
+
+
+def pin_preparation(db, tenant, task_id, *, now):
+    task, item, consent, scope, request, deadline = _preparation_scope(db, tenant, task_id, now=now)
+    if item.issue.get("policy_context"):
+        context = _bound_context(item)
+        _require(not context.recurring_input or now < context.recurring_input.valid_until, "DEADLINE_MISSED")
+        return context.model_dump(mode="json", include=set(wire.PolicyPreparation.model_fields))
+
+    recurring = None
+    if scope["producer"].get("recurring_input_source"):
+        from postbridge.services.managed_recurring_input import resolved_input
+
+        chosen_input, material, copy, recurring = resolved_input(item, now=now)
+    elif scope["producer"]["kind"] == "registered_local_render":
         chosen_input, copy = _inventory_input(db, task, item, consent, scope)
         material = None
     else:
         chosen_input = None
         material, copy = _verified_material_input(db, task, item, scope)
-    context = wire.PolicyContext(**request.model_dump(), release_id=release_id, actor_user_id=task.created_by,
+    context = wire.PolicyContext(**request.model_dump(), release_id=item.id, actor_user_id=task.created_by,
         source_channel_id=task.channel_id, bridge_id=scope["bridge_id"], target_channel_id=scope["target_channel_id"],
         deadline_at=deadline, scope_sha256=consent.scope_sha256, valid_until=consent.valid_until,
         authority_bindings=scope["authority_bindings"], producer=scope["producer"], copy=copy,
         editorial_policy_sha256=scope["editorial_policy_hash"], min_images=scope["min_images"], max_images=scope["max_images"],
-        occurrence_input=chosen_input, material_selection=material)
+        occurrence_input=chosen_input, material_selection=material, recurring_input=recurring)
     identity = ({"policy_input_arguments_sha256": fingerprint(chosen_input["arguments"])} if chosen_input
                 else {"policy_material_selection_id": material["material_selection_id"]})
     item.issue = {**item.issue, **identity, "policy_context": context.model_dump(mode="json", by_alias=True, exclude_none=True)}
@@ -631,7 +651,7 @@ def _inventory_input(db, task, item, consent, scope):
     raise buffer._error("PRODUCTION_PENDING", "No unused verified producer input is available")
 
 
-def _verified_material_input(db, task, item, scope):
+def _verified_material_input(db, task, item, scope, *, derive_copy=True):
     from postbridge.models.domain import MaterialSelectionOrm
     from postbridge.services import material_selections, verified_materials
     from postbridge.services.topic_novelty import lock_channel
@@ -664,12 +684,15 @@ def _verified_material_input(db, task, item, scope):
                 or not asset or asset.tenant_id != task.tenant_id or asset.content_type != "image/jpeg"
                 or not 1 <= asset.byte_size <= 10 * 1024 * 1024):
             continue
-        locale = get_i18n().resolve_locale(explicit=scope["languages"][0])
-        _, text = verified_materials.verified_copy(snapshot, locale.locale.split("-", 1)[0])
-        lines = [text["description"], material_selections.source_lines(snapshot, locale.locale.split("-", 1)[0])]
-        if label := scope["disclosure_by_language"].get(locale.locale):
-            lines.insert(0, label)
-        copy = {"title": text["title"], "caption": "\n\n".join(lines), "language": locale.locale}
+        copy = None
+        if derive_copy:
+            locale = get_i18n().resolve_locale(explicit=scope["languages"][0])
+            language = locale.locale.split("-", 1)[0]
+            _, text = verified_materials.verified_copy(snapshot, language)
+            lines = [text["description"], material_selections.source_lines(snapshot, language)]
+            if label := scope["disclosure_by_language"].get(locale.locale):
+                lines.insert(0, label)
+            copy = {"title": text["title"], "caption": "\n\n".join(lines), "language": locale.locale}
         return {
             "material_selection_id": selection.id, "source_task_id": source_task_id,
             "source_actor_id": binding["source_actor_id"], "source_revision": binding["source_revision"],

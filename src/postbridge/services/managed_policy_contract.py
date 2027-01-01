@@ -39,6 +39,20 @@ class Limits(Model):
     hard_max_gt_per_slot: Annotated[int, Field(ge=1, strict=True)] | None = None
 
 
+class ManagedProducerIdentity(Model):
+    installation_id: UUID
+    installation_revision: Revision
+    tool: Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")]
+    tool_fingerprint: Digest
+
+
+class RecurringInputSource(ManagedProducerIdentity):
+    input_schema_sha256: Digest
+    output_schema_sha256: Digest
+    authority_scope_id: ScopeID
+    authority_revision: Revision
+
+
 class ProducerPolicy(Model):
     scope_ids: Annotated[list[ScopeID], Field(min_length=1, max_length=8)]
     languages: Annotated[list[Locale], Field(min_length=1, max_length=4)]
@@ -46,6 +60,7 @@ class ProducerPolicy(Model):
     valid_until: AwareDatetime | None = None
     limits: Limits = Field(default_factory=Limits)
     policy_consent: ApprovalChange | None = None
+    recurring_input_source: RecurringInputSource | None = None
 
     @model_validator(mode="after")
     def distinct(self):
@@ -58,13 +73,6 @@ class VerifiedMaterial(ProducerPolicy):
     kind: Literal["verified_material"]
     source_task_id: UUID
     source_descriptor_ref: ScopeID
-
-
-class ManagedProducerIdentity(Model):
-    installation_id: UUID
-    installation_revision: Revision
-    tool: Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")]
-    tool_fingerprint: Digest
 
 
 class OutputCopy(Model):
@@ -94,8 +102,9 @@ class RegisteredLocalRender(ProducerPolicy, ManagedProducerIdentity):
 
     @model_validator(mode="after")
     def select_input_source(self):
-        if (self.arguments is None) == (self.input_inventory is None):
-            raise ValueError("Choose one fixed input or a reviewed input inventory")
+        choices = (self.arguments, self.input_inventory, self.recurring_input_source)
+        if sum(choice is not None for choice in choices) != 1:
+            raise ValueError("Choose one fixed input, reviewed inventory or recurring source")
         if self.input_inventory and len({item.input_id for item in self.input_inventory}) != len(self.input_inventory):
             raise ValueError("Inventory entries need distinct identifiers")
         return self
@@ -173,6 +182,15 @@ class MaterialSelection(Model):
     frames: Annotated[list[MaterialFrame], Field(min_length=1, max_length=8)]
 
 
+class RecurringInputBinding(Model):
+    claim_id: UUID
+    claim_sha256: Digest
+    receipt_id: UUID
+    receipt_sha256: Digest
+    input_sha256: Digest
+    valid_until: AwareDatetime
+
+
 class PolicyContext(PolicyPreparation):
     release_id: UUID
     actor_user_id: ActorID
@@ -190,6 +208,7 @@ class PolicyContext(PolicyPreparation):
     max_images: Annotated[int, Field(ge=1, le=8, strict=True)]
     material_selection: MaterialSelection | None = None
     occurrence_input: OccurrenceInput | None = None
+    recurring_input: RecurringInputBinding | None = None
     target_id: RouteID | None = None
     attempt_id: UUID | None = None
     dispatch_state: Literal["not_sent"] | None = None
@@ -206,9 +225,19 @@ class PolicyContext(PolicyPreparation):
             raise ValueError("A native album needs multiple images")
         if sorted(self.producer.scope_ids) != sorted(binding.scope_id for binding in self.authority_bindings):
             raise ValueError("Bind all and only the approved authority scopes")
+        if bool(self.recurring_input) != bool(self.producer.recurring_input_source):
+            raise ValueError("A recurring producer requires its exact source receipt")
+        if self.recurring_input:
+            if self.recurring_input.valid_until > self.deadline_at:
+                raise ValueError("The source receipt cannot outlive the occurrence")
+            if self.producer.format == "native_album" and (
+                    self.occurrence_input is None or self.occurrence_input.input_sha256 != self.recurring_input.input_sha256):
+                raise ValueError("The renderer requires the exact recurring input")
+            if self.producer.format == "native_photo" and self.material_selection is None:
+                raise ValueError("The recurring photo requires a verified selection")
         if self.occurrence_input is not None and not (
-                isinstance(self.producer, RegisteredLocalRender) and self.producer.input_inventory):
-            raise ValueError("A render input must belong to the approved occurrence inventory")
+                isinstance(self.producer, RegisteredLocalRender) and (self.producer.input_inventory or self.recurring_input)):
+            raise ValueError("A render input must come from an approved input source")
         if isinstance(self.producer, RegisteredLocalRender) and self.material_selection is not None:
             raise ValueError("A renderer cannot attach a material selection")
         return self
