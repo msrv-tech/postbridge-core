@@ -20,7 +20,8 @@ from postbridge.services.video_frame_sources import resolve_frame_sources, saved
 from postbridge.services.video_generation_profiles import (
     GOOGLE_IMAGE, GOOGLE_SPEECH, GOOGLE_VOICES, GenerationProfile, generation_profiles, require_generation_profile,
 )
-from postbridge.services.video_media import HEIGHT, WIDTH, MAX_DURATION, MAX_SCENES, MAX_UPLOAD_BYTES, SceneEffect, VideoOutro, inspect_media, video_error
+from postbridge.services.video_media import (HEIGHT, WIDTH, MAX_DURATION, MAX_SCENES, MAX_SCENE_CAPTION_LENGTH,
+    MAX_UPLOAD_BYTES, SceneEffect, VideoOutro, inspect_media, video_error)
 
 
 MAX_STORYBOARD_SCENES = 6
@@ -32,7 +33,7 @@ class VideoScene(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     asset_id: str | None = Field(default=None, min_length=36, max_length=36)
     duration_seconds: float = Field(default=5, ge=1, le=MAX_SCENE_SECONDS)
-    caption: str = Field(default="", max_length=180)
+    caption: str = Field(default="", max_length=MAX_SCENE_CAPTION_LENGTH)
     narration_text: str | None = Field(default=None, max_length=400)
     speech_asset_id: str | None = Field(default=None, min_length=36, max_length=36)
     scene_id: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9:_-]+$")

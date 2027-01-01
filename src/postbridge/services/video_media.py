@@ -17,6 +17,7 @@ from postbridge.domain.errors import ValidationError
 
 MAX_UPLOAD_BYTES = 64 * 1024 * 1024
 MAX_SCENES = 8
+MAX_SCENE_CAPTION_LENGTH = 180
 MAX_DURATION = 45
 WIDTH, HEIGHT, FPS = 1080, 1920, 24
 SEGMENT_ENCODING = (

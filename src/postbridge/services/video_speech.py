@@ -18,7 +18,7 @@ from postbridge.config import get_settings
 from postbridge.infrastructure.media_storage import upload_media_file, delete_media_object
 from postbridge.models.domain import MediaAssetOrm, VideoRevisionOrm, VideoProductionJobOrm, VideoSpeechAssetOrm
 from postbridge.services.video_autopilot import PublicVideoCopy
-from postbridge.services.video_media import FPS, MAX_DURATION, check_outro_duration, video_error
+from postbridge.services.video_media import FPS, MAX_DURATION, MAX_SCENE_CAPTION_LENGTH, check_outro_duration, video_error
 
 
 class VoiceVariantRequest(BaseModel):
@@ -58,13 +58,21 @@ def create_voice_variant(session, tenant_id: str, project_id: str, payload: Voic
     job = session.scalar(select(VideoProductionJobOrm).where(VideoProductionJobOrm.revision_id == source.id)) if source else None
     if not job or job.status != "succeeded":
         raise video_error("VIDEO_NOT_READY", "Choose a completed video version")
-    from postbridge.services.verified_materials import require_current_video_evidence
+    from postbridge.services.verified_materials import is_verified, require_current_video_evidence, verified_copy
 
-    require_current_video_evidence((job.progress_json or {}).get("material_selection"))
+    material_selection = (job.progress_json or {}).get("material_selection")
+    require_current_video_evidence(material_selection)
     source_language = (source.production_options or {}).get("language", "ru")
     # Assets and text come from the immutable selected revision, not client URLs.
     scenes = [{key: value for key, value in scene.items() if key in VideoScene.model_fields and key not in {"speech_asset_id", "regenerate_image", "regenerate_video"}}
               for scene in (job.progress_json or {}).get("scenes", source.scenes)]
+    if is_verified(material_selection):
+        oversized = [scene for scene in scenes if isinstance(caption := scene.get("caption"), str)
+                     and len(caption) > MAX_SCENE_CAPTION_LENGTH]
+        if oversized:
+            localized, _ = verified_copy(material_selection, source_language, oversized)
+            for scene, repaired in zip(oversized, localized, strict=True):
+                scene["caption"] = repaired["caption"]
     source_options = source.production_options or {}
     check_outro_duration({**source_options, "language": payload.language}, scenes)
     profile = (source_options.get("generation_profile") or {}) if platform_mode is None else {}
@@ -78,7 +86,7 @@ def create_voice_variant(session, tenant_id: str, project_id: str, payload: Voic
     project.current_version += 1
     from datetime import UTC, datetime
     project.updated_at = datetime.now(UTC)
-    _add_revision(session, project, create, material_selection=(job.progress_json or {}).get("material_selection"),
+    _add_revision(session, project, create, material_selection=material_selection,
                   frame_sources=source_options.get("frame_sources"), platform_mode=platform_mode)
     revision = session.scalar(select(VideoRevisionOrm).where(VideoRevisionOrm.project_id == project.id,
         VideoRevisionOrm.version == project.current_version))
@@ -93,7 +101,7 @@ def create_voice_variant(session, tenant_id: str, project_id: str, payload: Voic
 
 class LocalizedScene(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    caption: str = Field(max_length=180)
+    caption: str = Field(max_length=MAX_SCENE_CAPTION_LENGTH)
     narration_text: str = Field(min_length=1, max_length=400)
 
 

@@ -17,7 +17,7 @@ from postbridge.ai.urls import join_openai_compatible_path
 from postbridge.config import get_settings
 from postbridge.domain.errors import PostbridgeError
 from postbridge.models.domain import MediaAssetOrm, VideoMaterialOrm, VideoProductionJobOrm
-from postbridge.services.video_media import check_outro_duration, video_error
+from postbridge.services.video_media import MAX_SCENE_CAPTION_LENGTH, check_outro_duration, video_error
 from postbridge.services.video_studio import (
     MAX_SCENE_SECONDS, MAX_STORYBOARD_SCENES, STORYBOARD_DURATION_TOLERANCE_SECONDS, store_video_material,
 )
@@ -31,7 +31,7 @@ class PlannedScene(BaseModel):
     model_config = ConfigDict(extra="forbid")
     asset_id: str | None = Field(default=None, min_length=36, max_length=36)
     duration_seconds: float = Field(ge=1, le=MAX_SCENE_SECONDS)
-    caption: str = Field(default="", max_length=180)
+    caption: str = Field(default="", max_length=MAX_SCENE_CAPTION_LENGTH)
     image_prompt: str | None = Field(default=None, max_length=1200)
     narration_text: str | None = Field(default=None, max_length=400)
     purpose: str | None = Field(default=None, pattern=r"^(hook|demo|benefit|cta)$")

@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from postbridge.domain.errors import ValidationError
 from postbridge.integrations.material_catalog import normalize_text
 from postbridge.integrations.material_mcp import compact
+from postbridge.services.video_media import MAX_SCENE_CAPTION_LENGTH
 
 FactField = Annotated[str, Field(pattern=(
     r"^(?:record\.identity|title|creator|object_type|date\.(?:text|year)|place\.label|facts\.[a-z][a-z0-9_]{0,47})$"
@@ -143,15 +144,28 @@ def _descriptions(bundle, language):
         facts = entry["facts"]
         title = facts["title"]
         date = facts.get("date.text")
-        description = f"{title}. {label} — {date}." if date else title
-        result[entry["asset_id"]] = (title, description)
+        date_note = f"{label} — {date}." if date else ""
+        result[entry["asset_id"]] = title, date_note
     return result
+
+
+def _scene_caption(title, date_note):
+    caption = f"{title}. {date_note}" if date_note else title
+    if len(caption) <= MAX_SCENE_CAPTION_LENGTH:
+        return caption
+    # Verified date text has its own 120-character limit. Keep the date legible
+    # within the scene and leave the full title in narration and publication.
+    suffix = f" {date_note}" if date_note else ""
+    title_budget = MAX_SCENE_CAPTION_LENGTH - len(suffix) - 1
+    return f"{title[:title_budget].rstrip()}…{suffix}"
 
 
 def verified_copy(bundle, language, scenes=()):
     descriptions = _descriptions(bundle, language)
     title = next(iter(descriptions.values()))[0]
-    description = "\n".join(dict.fromkeys(text for _, text in descriptions.values()))
-    localized = [{**scene, "caption": descriptions[scene["asset_id"]][1][:280],
+    description = "\n".join(dict.fromkeys(
+        f"{name}. {date_note}" if date_note else name for name, date_note in descriptions.values()
+    ))
+    localized = [{**scene, "caption": _scene_caption(*descriptions[scene["asset_id"]]),
                   "narration_text": descriptions[scene["asset_id"]][0][:280]} for scene in scenes]
     return localized, {"title": title, "description": description}
